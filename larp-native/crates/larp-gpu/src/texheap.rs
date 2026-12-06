@@ -1,0 +1,305 @@
+//! Host textures for the textures the title places, cut from heaps that
+//! stay.
+//!
+//! A committed texture is an allocation of the graphics kernel's on
+//! Microsoft's runtime, and the title places textures by the thousand a
+//! second while it streams: a capture of a drive had 171,774 of them in
+//! 150 s at 0.31 ms each on the title's render thread, 72% of the time of
+//! its long frames. A texture placed in a heap that
+//! is there already asks the kernel for nothing.
+//!
+//! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
+//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
+//! bytes in two pools of the layer's, by what they may hold
+//! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
+//! one size), and a piece taken back when the host destroys the texture
+//! placed in it (the piece is the texture's private data).
+//!
+//! Whether a heap may be made for a texture is the budget's word
+//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
+//! at or under the target, it may; from there a texture takes free space of
+//! the heaps there are, which `crate::mips` holds free by dropping kept
+//! textures. A texture that finds no room there has a heap made all the
+//! same, counted: it is one the title shows. A texture larger than a heap
+//! has a heap of its own, counted.
+//!
+//! A texture that takes 128 KiB or less at the default 64 KiB is placed
+//! on 4 KiB instead where the host allows it and it then takes less
+//! (`d3d12ma/shim.cpp` `on_4k`): the title streams tens of thousands of
+//! textures smaller than 64 KiB, and at the default each takes that. They
+//! have heaps of their own, so that their coming and going leaves the
+//! larger textures' heaps whole spaces.
+//! Counted with the budget's line (`crate::cardmem`).
+//!
+//! The layer lets a texture go only once the submissions that name
+//! it have finished, so a piece is not taken again while the card may use
+//! it. A piece holds what the texture before it held: the levels a
+//! placement shows are uploaded before they are read
+//! (`crate::texevents`).
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+use windows::core::{HRESULT, Interface};
+
+unsafe extern "C" {
+    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_texture(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
+    fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+}
+
+/// The size of a heap of the pools': textures of up to this are cut from
+/// such heaps (the allocator's own default size for its heaps).
+pub(crate) const BLOCK: u64 = 64 << 20;
+
+/// The allocator and its pools (the shim's `Heaps`), kept for the run.
+struct Allocator(*mut c_void);
+// SAFETY: D3D12 Memory Allocator's allocator is made for use from any
+// thread (its own locks).
+unsafe impl Send for Allocator {}
+// SAFETY: as above.
+unsafe impl Sync for Allocator {}
+
+static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+
+fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+    ALLOCATOR
+        .get_or_init(|| {
+            // SAFETY: plain queries and object creation; the allocator
+            // holds the device and the adapter it is given.
+            let made = unsafe {
+                (|| -> windows::core::Result<Allocator> {
+                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let mut allocator = std::ptr::null_mut();
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    Ok(Allocator(allocator))
+                })()
+            };
+            match made {
+                Ok(allocator) => {
+                    tracing::info!(
+                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                         layer's pools, a heap made while the card's budget allows",
+                        BLOCK >> 20
+                    );
+                    Some(allocator)
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// A host texture of `desc` (the host's layout) in `state`, placed in a
+/// piece of a heap of the allocator's (module comment: whether one may be
+/// made for it). `None`, said once, if the allocator or the host refuses
+/// it.
+#[track_caller]
+pub(crate) fn texture(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let allocator = allocator(host)?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let grow = crate::cardmem::may_grow(BLOCK);
+    // SAFETY: the allocator and the device are live; `desc` is a whole
+    // description the caller holds; the out pointers are ours.
+    let made = unsafe {
+        larp_d3d12ma_texture(
+            allocator.0,
+            host.device.as_raw(),
+            desc,
+            state.0,
+            grow.into(),
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                error = %windows::core::Error::from(made),
+                bytes,
+                "placed textures: a host texture could not be placed in a heap: none is made (said once)"
+            );
+        });
+        return None;
+    }
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & 4 != 0 {
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    crate::made::at("texture placed in a heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// The bytes of the heaps on the card and, of them, those in pieces taken
+/// (the allocator's own counts); `None` before the first texture. A piece
+/// given back is free space of its heap, for the next texture: the heap
+/// itself goes back to the system only when it is empty, so letting
+/// textures go lowers the second figure and, as a rule, not the card's
+/// memory in use.
+pub(crate) fn bytes() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heaps, mut taken) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
+    Some([heaps, taken])
+}
+
+/// The pools' heaps, their count and bytes, and the bytes of all the
+/// allocator's heaps (the rest are heaps of one texture); `None` before
+/// the first texture. A pass over the heaps: for a line, not a frame.
+pub(crate) fn blocks() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe {
+        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
+        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
+    }
+    Some([count, pooled, all])
+}
+
+/// D3D12 Memory Allocator on the host device (stage 1 review: no counterpart in the older
+/// renderer; built against vkd3d-proton's headers): its `Init` on the device and the adapter,
+/// a texture placed in each of the layer's three pools, one of them written and read back
+/// through the card, and each piece given back when the host destroys its texture (vkd3d-proton
+/// releases the `D3D12MA::Allocation` held as the texture's private data).
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+mod tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use windows::core::Interface;
+
+    use crate::gputest::{self, buffer, check, fill, finish, queue, transition, words};
+
+    fn desc(width: u64, height: u32, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the card: run under the GPU lock, --no-default-features (gputest.rs)"]
+    fn device_d3d12ma_places_textures_and_takes_their_pieces_back() {
+        let gpu = gputest::gpu();
+        let (host, device) = (gpu.host, gpu.device());
+        let taken_before = super::bytes().map_or(0, |[_, taken]| taken);
+        // Small enough for 4 KiB placement where the host allows it (pool 2), larger (pool 0),
+        // and a target (pool 1).
+        let small_desc = desc(64, 64, D3D12_RESOURCE_FLAG_NONE);
+        let small = super::texture(host, &small_desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("a small texture placed");
+        assert!(super::ALLOCATOR.get().is_some_and(Option::is_some), "D3D12 Memory Allocator's Init failed");
+        let large = super::texture(host, &desc(1024, 1024, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON)
+            .expect("a large texture placed");
+        let target = super::texture(
+            host,
+            &desc(256, 256, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        )
+        .expect("a target placed");
+        check("three textures placed");
+        let [heaps, taken] = super::bytes().expect("the allocator's counts");
+        let [blocks, pooled, all] = super::blocks().expect("the pools' heaps");
+        eprintln!(
+            "device test: D3D12MA holds {} MB in heaps, {} KB in pieces taken; the pools: {blocks} heaps of {} MB, {} \
+             MB in all heaps",
+            heaps >> 20,
+            taken >> 10,
+            pooled >> 20,
+            all >> 20
+        );
+        // 64 KiB at least for the small one, 4 MiB for the large one, 256 KiB for the target.
+        assert!(taken >= taken_before + (4 << 20) + (256 << 10) + (16 << 10), "pieces taken: {taken}");
+        assert!(blocks >= 3 && pooled >= 3 * super::BLOCK, "a heap in each pool: {blocks} heaps, {pooled} bytes");
+
+        // The small texture holds what is copied into it: words in, through the card, out again.
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: out pointers of ours for one subresource.
+        unsafe { device.GetCopyableFootprints(&small_desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total)) };
+        assert_eq!(footprint.Footprint.RowPitch, 256);
+        let pattern: Vec<u32> = (0..64 * 64).map(|i| 0x9E37_79B9u32.wrapping_mul(i + 1)).collect();
+        let up = buffer(device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        fill(&up, &pattern);
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let direct = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: plain recording on objects that live until `finish` returns; the copy
+        // locations borrow their resources.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let at = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let whole = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&small),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&whole, 0, 0, 0, &at(&up), None);
+            list.ResourceBarrier(&[transition(&small, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyTextureRegion(&at(&back), 0, 0, 0, &whole, None);
+            list.Close().unwrap();
+            direct.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            finish(device, &direct, "a copy into the placed texture and back");
+        }
+        assert!(words(&back, pattern.len()) == pattern, "the placed texture did not hold what was copied into it");
+
+        // Destroyed: the pieces go back to the allocator (vkd3d-proton releases them with the
+        // textures' private data).
+        drop((small, large, target));
+        let given_back = std::time::Instant::now();
+        let left = loop {
+            let [_, now] = super::bytes().unwrap();
+            if now == taken_before || given_back.elapsed() > std::time::Duration::from_secs(2) {
+                break now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(left, taken_before, "pieces not given back when their textures were destroyed");
+        check("the placed textures' destruction");
+    }
+}

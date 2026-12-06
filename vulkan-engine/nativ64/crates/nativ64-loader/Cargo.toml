@@ -1,0 +1,23 @@
+[package]
+name = "nativ64-loader"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Native PE32+ loader for nativ64: maps an image, relocates it and resolves its imports"
+publish = false
+
+[dependencies]
+nativ64 = { path = "../nativ64" }
+nativ64-gpu = { path = "../nativ64-gpu" }
+libc = "0.2"
+# GPL-3.0-or-later: a binary built with the `victory` feature is GPL-3.0-or-later as a whole.
+nativ64-victory = { path = "../nativ64-victory", optional = true }
+
+[features]
+direct-vulkan = ["victory", "nativ64-victory/direct-vulkan"]
+vulkan-client = ["direct-vulkan", "victory-diagnostics", "nativ64-victory/vulkan-client"]
+# VIctory's renderer for `d3d12_xs` and `xg_xs`, chosen at run time with NATIV64_D3D12=victory.
+victory = ["dep:nativ64-victory"]
+# The same with victory-gpu's diagnostics (frame capture); build it into its own target dir.
+victory-diagnostics = ["victory", "nativ64-victory/diagnostics"]

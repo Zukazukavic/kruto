@@ -1,0 +1,26 @@
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -9253,6 +9253,23 @@
+                 assert(count >= VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
+                 return count;
+             }
++            else if (d3d12_device_uses_descriptor_buffers(device) &&
++                    d3d12_device_use_embedded_mutable_descriptors(device))
++            {
++                /* nativ64 bigheap build: the legacy descriptor-buffer path with embedded mutable
++                 * descriptors places a heap's descriptors directly in its own descriptor buffer,
++                 * so nothing but the set layouts' descriptorCount ties it to 1,000,000.
++                 * Expose 2^22 views (VKD3D_BIGHEAP_VIEWS overrides; 0 = stock), within the
++                 * device's update-after-bind limits. */
++                const VkPhysicalDeviceVulkan12Properties *limits = &device->device_info.vulkan_1_2_properties;
++                const char *env = getenv("VKD3D_BIGHEAP_VIEWS");
++                uint32_t count = env ? strtoul(env, NULL, 0) : (1u << 22);
++                count = min(count, limits->maxDescriptorSetUpdateAfterBindSampledImages);
++                count = min(count, limits->maxDescriptorSetUpdateAfterBindStorageImages);
++                count = min(count, limits->maxDescriptorSetUpdateAfterBindStorageBuffers);
++                count = min(count, limits->maxDescriptorSetUpdateAfterBindUniformBuffers);
++                return max(count, (uint32_t)VKD3D_MIN_VIEW_DESCRIPTOR_COUNT);
++            }
+             else
+             {
+                 return VKD3D_MIN_VIEW_DESCRIPTOR_COUNT;

@@ -1,0 +1,23 @@
+[package]
+name = "nativ64-loader"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Native PE32+ loader for nativ64: maps an image, relocates it and resolves its imports"
+publish = false
+
+[dependencies]
+nativ64 = { path = "../nativ64" }
+nativ64-gpu = { path = "../nativ64-gpu" }
+libc = "0.2"
+# GPL-3.0-or-later: a binary built with the `larp` feature is GPL-3.0-or-later as a whole.
+nativ64-larp = { path = "../nativ64-larp", optional = true }
+
+[features]
+# larp's renderer, a second base, chosen at run time with NATIV64_D3D12=larp. Exclusive with
+# `victory`: each base's win32-linux defines the same Win32 symbols. Build it with
+# `--config crates/nativ64-larp/linux-native-larp.toml` into its own target dir.
+larp = ["dep:nativ64-larp"]
+# The same with larp-gpu's diagnostics.
+larp-diagnostics = ["larp", "nativ64-larp/diagnostics"]

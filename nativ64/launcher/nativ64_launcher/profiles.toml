@@ -1,0 +1,192 @@
+# The launcher's built-in profiles: named presets that come with the launcher.
+#
+# They are listed with the user's presets (marked "built-in") and load as a preset does.
+# A preset of the user's with the same name takes the built-in's place in the list. A
+# built-in cannot be deleted or changed from the launcher; saving under its name makes a
+# preset of the user's.
+#
+# One [[profile]] entry per profile:
+#   name     the name shown in the list
+#   played   true: play runs have used it (with this engine and card); false: never
+#   about    one or two plain sentences on what has run, shown as the item's tooltip
+#   base     optional: what the profile starts from before its own values and extra line
+#            { profile = "<name>" }  another built-in profile
+#            { preset = "<name>" }   the user's preset of that name, if there is one
+#                                    (else the table's defaults)
+#   extra    optional: the extra line, as a list of words written as in the extra line
+#            ("VAR=value", or "-u VAR"); joined with spaces, after the base's extra line
+#   [profile.values]
+#            switch id = value, only for the switches that differ from switches.toml's
+#            defaults (the engine and the card are always written). A switch left out
+#            is at its default. Every id and value must be the table's: a test fails on
+#            an unknown id or a value the switch does not offer.
+#
+# Evidence: a comment above each value or group of values gives its mark and where it comes
+# from. The marks: "measured here" (a run or test on this machine with this card and engine
+# showed it), "tuned here on the other card", "tuned here with the D3D12 engine" or "on the
+# other engine" (carried over, not tuned for this engine), "by reading the code", "fork's
+# recommendation", "guess". The D3D12 engine (Direct3D 12 over vkd3d-proton on the old
+# base) was the launcher's default until 2026-12-06, when it was removed; its two profiles
+# went with it, and the values carried over from it keep that mark.
+# Run names (kHqDK7) are run folders; "run 31" and such are the project notes' numbering.
+
+[[profile]]
+name = "Vulkan NVIDIA"
+played = false
+about = "Native Vulkan on the NVIDIA card. This engine has never drawn a title frame: since 2026-12-06 it makes every pipeline the title asks for, but leaves out mesh-shader draws, most of the scene."
+# Nothing is tuned for this engine: it has not drawn a title frame. It starts from the
+# "No ray tracing" preset; the engine ignores ray tracing.
+extra = [
+  # tuned here with the D3D12 engine: the "No ray tracing" preset's extra line.
+  "VICTORY_SKIP_PIPELINES=fdd56d97a806bcca",
+  "VICTORY_WC_NO_BACK_MIN_KB=1024",
+  "VICTORY_SYNC_PRELUDE_TS=1",
+]
+
+[profile.values]
+NATIV64_VICTORY_HOST = "vulkan"
+card = "nvidia"
+# tuned here with the D3D12 engine: the "No ray tracing" preset's values.
+VICTORY_RAYS_MISS = "1"  # Rays miss while ray tracing is off: On
+VICTORY_AMBIENT_FLOOR = "0.3"  # Light estimate floor: 0.3
+NATIV64_WINDOW_SIZE = "1920x1080"  # Window size: 1920x1080
+NVPRESENT_ENABLE_SMOOTH_MOTION = "1"  # Frame generation (NVIDIA Smooth Motion): On
+NATIV64_VICTORY_ALIAS_SPLIT = "1"  # Split write watch: On
+VICTORY_WC_NO_BACK = "1"  # Skip big copy-backs: On
+VICTORY_REAPER = "1"  # Free objects on their own thread: On
+VICTORY_PAGE_WRITES = "1"  # DirectStorage writes into pages: Both
+NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
+captures = "off"  # Frame captures: Off
+VICTORY_CRUMBS = "0"  # Breadcrumbs: Off
+VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
+VICTORY_FETCH_CHECK = "0"  # Fetch check: Off
+VICTORY_SLOT_EVICT_CHECK = "1"  # Check a texture again before letting it go: On
+VICTORY_WINDOW_REACH_KB = "2048"  # Reach past a 4 MiB cell: 2 MiB
+VICTORY_AMBIENT_SPECULAR_NO_DEPTH = "1"  # Reflections: sky bounded where no depth is found: 1 (the fork's default)
+VICTORY_CARD_BEFORE_FAST = "1"  # Card sends taken beside the preparing: On
+NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
+NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
+NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+VICTORY_VIEW_FIRST_MIP = "1"  # Textures: a view that starts past the largest level is read from there: On
+VICTORY_FAIR_DUE = "1"  # Textures: the waiting queue serves its kinds in turns: On
+VICTORY_MIRROR_REREAD = "1"  # Descriptors: a slot is read again once its lock is held: On
+VICTORY_CUT_TABLES = "1"  # Descriptors: tables are made again after a command list is cut: On
+
+[[profile]]
+name = "Vulkan AMD"
+played = false
+about = "Native Vulkan on the AMD card. This engine has never drawn a title frame: since 2026-12-06 it makes every pipeline the title asks for, but leaves out mesh-shader draws, most of the scene."
+# Nothing is tuned for this engine: it has not drawn a title frame. It starts from the
+# "No ray tracing" preset; the engine ignores ray tracing.
+extra = [
+  # tuned here with the D3D12 engine: the "No ray tracing" preset's extra line.
+  "VICTORY_SKIP_PIPELINES=fdd56d97a806bcca",
+  "VICTORY_WC_NO_BACK_MIN_KB=1024",
+  "VICTORY_SYNC_PRELUDE_TS=1",
+]
+
+[profile.values]
+NATIV64_VICTORY_HOST = "vulkan"
+card = "amd"
+# tuned here with the D3D12 engine: the "No ray tracing" preset's values. Smooth Motion stays off
+# on this card: it is NVIDIA's driver layer (by reading the code).
+VICTORY_RAYS_MISS = "1"  # Rays miss while ray tracing is off: On
+VICTORY_AMBIENT_FLOOR = "0.3"  # Light estimate floor: 0.3
+NATIV64_WINDOW_SIZE = "1920x1080"  # Window size: 1920x1080
+NATIV64_VICTORY_ALIAS_SPLIT = "1"  # Split write watch: On
+VICTORY_WC_NO_BACK = "1"  # Skip big copy-backs: On
+VICTORY_REAPER = "1"  # Free objects on their own thread: On
+VICTORY_PAGE_WRITES = "1"  # DirectStorage writes into pages: Both
+NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
+captures = "off"  # Frame captures: Off
+VICTORY_CRUMBS = "0"  # Breadcrumbs: Off
+VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
+VICTORY_FETCH_CHECK = "0"  # Fetch check: Off
+VICTORY_SLOT_EVICT_CHECK = "1"  # Check a texture again before letting it go: On
+VICTORY_WINDOW_REACH_KB = "2048"  # Reach past a 4 MiB cell: 2 MiB
+VICTORY_AMBIENT_SPECULAR_NO_DEPTH = "1"  # Reflections: sky bounded where no depth is found: 1 (the fork's default)
+VICTORY_CARD_BEFORE_FAST = "1"  # Card sends taken beside the preparing: On
+NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
+NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
+NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+VICTORY_VIEW_FIRST_MIP = "1"  # Textures: a view that starts past the largest level is read from there: On
+VICTORY_FAIR_DUE = "1"  # Textures: the waiting queue serves its kinds in turns: On
+VICTORY_MIRROR_REREAD = "1"  # Descriptors: a slot is read again once its lock is held: On
+VICTORY_CUT_TABLES = "1"  # Descriptors: tables are made again after a command list is cut: On
+
+[[profile]]
+name = "larp NVIDIA"
+played = true
+about = "Direct3D 12 over vkd3d-proton on the larp base, NVIDIA card. Played on 2026-12-06 with larp merged with upstream: 60 fps in the world, mouths right, no red lines at seams. The first start builds pipelines for several minutes."
+# Every renderer switch at the table's default. NATIV64_VICTORY_ALIAS_SPLIT and VKD3D_PREFIX
+# stay at their defaults.
+extra = [
+  # run Po51zO: at the title's own cap (30 on Series X) the frame interval was 33.3 ms. 60 is
+  # one of the values larp's settings offer (crates/larp-game/src/settings.rs); not yet played.
+  "LARP_FRAME_RATE=60",
+  # run Po51zO: 55 stalls (up to 3.3 s) in 3 minutes of play with nothing in larp's build
+  # queue; larp frees each pipeline after making it and remakes it from its blob on the
+  # title's thread at its first draw (crates/larp-gpu/src/pipeline/make.rs). Keeping them all
+  # costs about 11 GB of RAM by larp's FAQ; this machine has 186 GB. Not yet played.
+  "LARP_KEEP_ALL=1",
+  # larp's performance panel in the top left corner from the start: frame rate, frame time,
+  # 1% and 0.1% lows, card load and memory (crates/larp-gpu/src/overlay/perf.rs). F9 hides it.
+  "LARP_PERF_OVERLAY=1",
+]
+
+[profile.values]
+NATIV64_VICTORY_HOST = "larp"
+card = "nvidia"
+# measured here with the D3D12 engine: the user's settings that are not the old renderer's.
+NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
+NATIV64_WINDOW_SIZE = "1920x1080"  # Window size: 1920x1080
+NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
+NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
+NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+NVPRESENT_ENABLE_SMOOTH_MOTION = "1"  # Frame generation (NVIDIA Smooth Motion): On
+captures = "off"  # Frame captures: Off
+# by reading the code: in the module this base shares with the old one it only keeps
+# per-page facts for a diagnostics line (crates/nativ64-victory/src/aliases.rs).
+VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
+# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
+# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
+# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
+# 10 minutes under Proton with this setting; not yet seen here.
+VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
+
+[[profile]]
+name = "larp AMD"
+played = true
+about = "Direct3D 12 over vkd3d-proton on the larp base, AMD card. Played on 2026-12-06 with larp merged with upstream: 60 fps in the world, mouths right. One run crashed in a title job after 8 minutes (not yet understood). The first start builds pipelines for several minutes."
+# Every renderer switch at the table's default. NATIV64_VICTORY_ALIAS_SPLIT and VKD3D_PREFIX
+# stay at their defaults.
+extra = [
+  # as on the NVIDIA card (run Po51zO played at the title's 30 cap); not yet played at 60.
+  "LARP_FRAME_RATE=60",
+  # as on the NVIDIA card: every pipeline kept in RAM instead of remade at its first draw.
+  "LARP_KEEP_ALL=1",
+  # larp's performance panel in the top left corner from the start: frame rate, frame time,
+  # 1% and 0.1% lows, card load and memory (crates/larp-gpu/src/overlay/perf.rs). F9 hides it.
+  "LARP_PERF_OVERLAY=1",
+]
+
+[profile.values]
+NATIV64_VICTORY_HOST = "larp"
+card = "amd"
+# measured here with the D3D12 engine: the user's settings that are not the old renderer's.
+NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
+NATIV64_WINDOW_SIZE = "1920x1080"  # Window size: 1920x1080
+NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
+NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
+NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+captures = "off"  # Frame captures: Off
+# Smooth Motion stays off on this card: it is NVIDIA's driver layer (by reading the code).
+# by reading the code: in the module this base shares with the old one it only keeps
+# per-page facts for a diagnostics line (crates/nativ64-victory/src/aliases.rs).
+VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
+# tuned here on the other engine, by reading the code: the mouth defect followed
+# vkd3d-proton's descriptor model with the layout held equal (run kHqDK7); larp's translator
+# is a sibling of the old base's; the fork was played on this card through Proton; and larp's
+# view heap is 1,000,000 views on every card, which the stock legacy path takes, so the
+# default vkd3d-proton build serves.
+VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap

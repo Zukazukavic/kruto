@@ -1,0 +1,3073 @@
+//! `XCRDAPI.dll`: the console's DirectStorage. One export, `DStorageGetFactory`, returns the
+//! factory; files, queues and status arrays hang off it as COM objects (`nativ64::com`).
+//!
+//! Slot orders and the request layout are the console's (they differ from the desktop SDK in
+//! places). Factory: 3 (unused here), 4 OpenFile, 5 CreateStatusArray, 6 (CPU affinity, unused),
+//! 7 SetDebugFlags, 8 SetStagingBufferSize, 9 (unused), 10 CreateQueue, 11..15 unused. File: 3
+//! Close, 4 GetFileInformation. Status array: 3 IsComplete, 4 GetHResult. Queue: 3
+//! EnqueueRequest, 4 EnqueueStatus, 5 EnqueueSignal, 6 Submit, 7 CancelRequestsWithTag, 8 Close,
+//! 9 GetErrorEvent, 10 RetrieveErrorRecord, 11 Query, 12 EnqueueSetEvent (slot 12 follows the
+//! desktop SDK's later interface; unconfirmed on the console).
+//!
+//! Behaviour: `Submit` hands the queued commands to the queue's own thread and returns; the
+//! thread runs each submitted batch in order, one after the other, so status entries, signals,
+//! events and the error event come in the order the title queued them, after `Submit` has
+//! returned (`NATIV64_STORAGE_ASYNC=0`: `Submit` runs them on the calling thread before it
+//! returns). Commands not submitted yet can be cancelled; `Close` drops them and waits for the
+//! submitted ones. A read holds its file object until it has run. A read copies a memory
+//! source or `pread`s a file into the destination address; a status entry gets the first
+//! failure since the previous entry of its batch (or `S_OK`) and is pending from its enqueue;
+//! an event command sets the event. A failed read also goes in the queue's error record and
+//! signals the queue's error event.
+//!
+//! Options bit 0 (zlib): the source is read into a scratch buffer and inflated with `miniz_oxide`
+//! into the destination, which `destination_size` bounds (the request has no separate
+//! uncompressed size). A zlib-wrapped stream (valid header) and a raw deflate stream are both
+//! accepted, and the first of each kind seen is logged. Output larger than the destination fails
+//! with `ERROR_INSUFFICIENT_BUFFER`, corrupt or truncated data with `ERROR_INVALID_DATA`.
+//!
+//! Page destinations (bit 21): `destination` points at the title's list of page numbers, and
+//! the read scatters its bytes to those pages. Which version of the list counts is unknown, so
+//! `NATIV64_STORAGE_PAGES` picks it ([`page_mode`]): `read` (the default) reads the list in
+//! title memory when the read runs, `submit` uses a copy taken at `Submit`, `enqueue` a copy
+//! taken at `EnqueueRequest`. All three versions are kept whatever the mode ([`PageList`]).
+//! [`page_list_counts`] counts the requests, the lists that differ between each pair of
+//! versions, the lists on the enqueuing thread's stack, and the reads that ran without a
+//! `Submit` copy. The first eight of each kind are printed with their first page numbers.
+//!
+//! BCPack (options bits 1..4: the BC format number) is unpacked by a decoder another crate
+//! registers ([`set_bc_decoder`]: the decoder is GPL code and lives in the renderer's tree);
+//! the console's order is zlib first, into `intermediate_size` bytes, then BCPack into
+//! `destination_size`. With no decoder registered such a request fails with `E_NOTIMPL` and
+//! its destination keeps whatever it held, as every one did until 2026-11-29: the title's
+//! packed textures were never loaded. [`bc_counts`] counts both. A batch's BCPack reads of
+//! files are unpacked ahead of their turn on several threads ([`unpack_ahead`],
+//! `NATIV64_STORAGE_UNPACK_THREADS`, 4 unless set): unpacking is most of such a read's time
+//! and they waited one behind the other for it. Each is still written, counted and listed at
+//! its turn, by the queue's thread. [`storage_times`] says how long batches took from their
+//! `Submit` and what unpacking cost.
+//!
+//! A renderer can own the destination of a read ([`set_destination_hooks`]): asked at the
+//! enqueue of each read with an address destination, it says whether the range is the title's
+//! (written as always, between the `kernel_write` calls), its own memory (written with nothing
+//! announced) or no memory to write (the request fails with `E_INVALIDARG`), and keeps a token
+//! with the request that it gets back once the read has run, before any later command of its
+//! queue. [`destination_in_flight`] says whether an enqueued read not yet run or dropped writes
+//! a range.
+//!
+//! Not done (TODO, all fail the request with `E_NOTIMPL`): the further transforms (bits 5..20), physical page sources (bit 23),
+//! and GPU buffer/texture destinations. Page destinations (bit 21) scatter raw or inflated bytes
+//! to the title's 64 KiB XMem pages. Fences: `EnqueueSignal` records
+//! the fence and value ([`signals`]) but signals nothing, as no `ID3D12Fence` exists yet. The
+//! error record is written as failure count, first failure HRESULT, command type, then the
+//! request name (64 bytes) and a copy of the request; the real layout is unconfirmed.
+//! Object IIDs other than the factory's are unknown: creation honours the IID asked for.
+
+use nativ64::com::{
+    release, ComObject, Guid, IUnknownVtbl, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER,
+    HRESULT, S_OK,
+};
+use nativ64::handles::{close_handle, create_event, reset_event, set_event, Handle};
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_void, CStr};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+pub const E_PENDING: HRESULT = 0x8000_000Au32 as i32;
+const ERROR_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as i32;
+const ERROR_PATH_NOT_FOUND: HRESULT = 0x8007_0003u32 as i32;
+const ERROR_ACCESS_DENIED: HRESULT = 0x8007_0005u32 as i32;
+const ERROR_GEN_FAILURE: HRESULT = 0x8007_001Fu32 as i32;
+const ERROR_HANDLE_EOF: HRESULT = 0x8007_0026u32 as i32;
+const ERROR_INSUFFICIENT_BUFFER: HRESULT = 0x8007_007Au32 as i32;
+const ERROR_INVALID_HANDLE: HRESULT = 0x8007_0006u32 as i32;
+const ERROR_INVALID_DATA: HRESULT = 0x8007_000Du32 as i32;
+
+/// `{62959d11-d45f-4884-a0a3-f7862ea243ae}`: the console's factory interface.
+pub const IID_FACTORY_X: Guid = Guid::new(
+    0x6295_9d11,
+    0xd45f,
+    0x4884,
+    [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
+);
+/// `{6924ea0c-c3cd-4826-b10a-f64f4ed927c1}`: the desktop `IDStorageFactory`.
+pub const IID_FACTORY: Guid = Guid::new(
+    0x6924_ea0c,
+    0xc3cd,
+    0x4826,
+    [0xb1, 0x0a, 0xf6, 0x4f, 0x4e, 0xd9, 0x27, 0xc1],
+);
+static FACTORY_IIDS: [Guid; 2] = [IID_FACTORY_X, IID_FACTORY];
+
+// Request options (the console's layout).
+const OPT_ZLIB: u64 = 1;
+const OPT_BCPACK: u64 = 0x1e; // BCPack format (bits 1..4)
+const OPT_TRANSFORMS: u64 = 0xffff << 5;
+const OPT_PAGE_DESTINATION: u64 = 1 << 21;
+const OPT_MEMORY_SOURCE: u64 = 1 << 22;
+const OPT_PHYSICAL_SOURCE: u64 = 1 << 23;
+
+/// `DSTORAGE_REQUEST` as the console's title builds it (0x48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub options: u64,
+    /// A destination address (page numbers with `OPT_PAGE_DESTINATION`).
+    pub destination: *mut c_void,
+    pub page_offset: u64,
+    pub destination_size: u32,
+    /// A file object, or with `OPT_MEMORY_SOURCE` an address.
+    pub source: *const c_void,
+    pub offset: u64,
+    pub source_size: u32,
+    pub intermediate_size: u32,
+    /// Matched by `CancelRequestsWithTag`.
+    pub tag: u64,
+    pub name: *const c_char,
+}
+
+/// The queue description (`DSTORAGE_QUEUE_DESC`, console layout).
+#[repr(C)]
+pub struct QueueDesc {
+    pub source_type: u64,
+    pub capacity: u16,
+    pub priority: i8,
+    pub name: *const c_char,
+    pub unknown: u64,
+}
+
+// ------------------------------------------------------------------ HRESULT helper
+
+fn from_errno(e: i32) -> HRESULT {
+    match e {
+        libc::ENOENT => ERROR_FILE_NOT_FOUND,
+        libc::ENOTDIR => ERROR_PATH_NOT_FOUND,
+        libc::EACCES | libc::EPERM => ERROR_ACCESS_DENIED,
+        libc::EBADF => ERROR_INVALID_HANDLE,
+        _ => ERROR_GEN_FAILURE,
+    }
+}
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ status array
+
+type StatusObj = ComObject<StatusVtbl, Vec<AtomicI32>>;
+
+#[repr(C)]
+pub struct StatusVtbl {
+    unknown: IUnknownVtbl<StatusVtbl, Vec<AtomicI32>>,
+    is_complete: unsafe extern "win64" fn(*mut StatusObj, u32) -> i32,
+    get_hresult: unsafe extern "win64" fn(*mut StatusObj, u32) -> HRESULT,
+}
+
+unsafe extern "win64" fn status_hresult(this: *mut StatusObj, i: u32) -> HRESULT {
+    let entries: &Vec<AtomicI32> = &(*this).data;
+    entries
+        .get(i as usize)
+        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+}
+
+unsafe extern "win64" fn status_is_complete(this: *mut StatusObj, i: u32) -> i32 {
+    i32::from(status_hresult(this, i) != E_PENDING)
+}
+
+static STATUS_VTBL: StatusVtbl = StatusVtbl {
+    unknown: IUnknownVtbl::new(),
+    is_complete: status_is_complete,
+    get_hresult: status_hresult,
+};
+
+// ------------------------------------------------------------------ file
+
+/// The descriptor, `-1` once closed.
+pub struct FileState {
+    fd: AtomicI32,
+}
+
+impl Drop for FileState {
+    fn drop(&mut self) {
+        let fd = self.fd.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            // SAFETY: we own the descriptor.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+    }
+}
+
+type FileObj = ComObject<FileVtbl, FileState>;
+
+#[repr(C)]
+pub struct FileVtbl {
+    unknown: IUnknownVtbl<FileVtbl, FileState>,
+    close: unsafe extern "win64" fn(*mut FileObj),
+    get_file_information: unsafe extern "win64" fn(*mut FileObj, *mut u8) -> HRESULT,
+}
+
+unsafe extern "win64" fn file_close(this: *mut FileObj) {
+    let fd = (*this).data.fd.swap(-1, Ordering::AcqRel);
+    if fd >= 0 {
+        drop(OwnedFd::from_raw_fd(fd));
+    }
+}
+
+/// Fills a `BY_HANDLE_FILE_INFORMATION` (52 bytes): normal attributes, the size, one link.
+unsafe extern "win64" fn file_information(this: *mut FileObj, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let fd = (*this).data.fd.load(Ordering::Acquire);
+    let mut st: libc::stat = std::mem::zeroed();
+    if fd < 0 || libc::fstat(fd, &mut st) != 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    let mut info = [0u8; 52];
+    info[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+    let size = st.st_size as u64;
+    info[36..40].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    info[40..44].copy_from_slice(&(size as u32).to_le_bytes());
+    info[44..48].copy_from_slice(&1u32.to_le_bytes());
+    std::ptr::copy_nonoverlapping(info.as_ptr(), out, info.len());
+    S_OK
+}
+
+static FILE_VTBL: FileVtbl = FileVtbl {
+    unknown: IUnknownVtbl::new(),
+    close: file_close,
+    get_file_information: file_information,
+};
+
+// ------------------------------------------------------------------ queue
+
+/// Which copy of a page destination's list the read writes to (`NATIV64_STORAGE_PAGES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageMode {
+    /// `read` (the default): the list as it is in title memory when the read runs.
+    #[default]
+    Read,
+    /// `submit`: the list as it was when `Submit` handed the read over.
+    Submit,
+    /// `enqueue`: the list as it was at `EnqueueRequest`.
+    Enqueue,
+}
+
+impl PageMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            PageMode::Read => "read",
+            PageMode::Submit => "submit",
+            PageMode::Enqueue => "enqueue",
+        }
+    }
+
+    fn parse(v: &str) -> Option<PageMode> {
+        [PageMode::Read, PageMode::Submit, PageMode::Enqueue]
+            .into_iter()
+            .find(|m| m.name() == v)
+    }
+}
+
+/// `NATIV64_STORAGE_PAGES`, read once: `read` (default), `submit` or `enqueue`. An unknown
+/// value means the default, said once.
+pub fn page_mode() -> PageMode {
+    static MODE: OnceLock<PageMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Some(v) = std::env::var_os("NATIV64_STORAGE_PAGES") else {
+            return PageMode::default();
+        };
+        let v = v.to_string_lossy();
+        PageMode::parse(&v).unwrap_or_else(|| {
+            eprintln!(
+                "nativ64: NATIV64_STORAGE_PAGES={v:?} is not read, submit or enqueue; using {}",
+                PageMode::default().name()
+            );
+            PageMode::default()
+        })
+    })
+}
+
+/// A page destination's list of page numbers as it was at the enqueue, at `Submit`, and when
+/// the read ran.
+struct PageList {
+    /// One page number for each 64 KiB page the request may write ([`page_count`]).
+    at_enqueue: Vec<usize>,
+    /// Taken by `Submit`; `None` if the read ran without one.
+    at_submit: Option<Vec<usize>>,
+    /// The pages the read named, read in place just before it wrote them (as many as it
+    /// wrote); `None` if the read failed before.
+    at_read: Option<Vec<usize>>,
+    /// Whether the list lay inside the enqueuing thread's stack (its TEB's bounds).
+    on_stack: bool,
+}
+
+// Indexes into [`PAGE_LISTS`].
+const PL_RUN: usize = 0;
+const PL_ENQUEUE_SUBMIT: usize = 1;
+const PL_SUBMIT_READ: usize = 2;
+const PL_ENQUEUE_READ: usize = 3;
+const PL_ON_STACK: usize = 4;
+const PL_NO_SUBMIT: usize = 5;
+const PL_ENQUEUED: usize = 6;
+
+/// Since the start, indexed by the `PL_` constants: page-destination requests run; lists that
+/// differ between the enqueue and `Submit`, `Submit` and the read, the enqueue and the read;
+/// lists on the enqueuing thread's stack; reads run without a `Submit` copy; page-destination
+/// requests enqueued (with a renderer that owns the pager none should come).
+static PAGE_LISTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// [`PAGE_LISTS`] and the mode, for a periodic line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageListCounts {
+    pub mode: PageMode,
+    pub requests: u64,
+    pub enqueue_submit: u64,
+    pub submit_read: u64,
+    pub enqueue_read: u64,
+    pub on_stack: u64,
+    pub no_submit: u64,
+    /// Page-destination requests enqueued (counted whether or not they ran).
+    pub enqueued: u64,
+}
+
+pub fn page_list_counts() -> PageListCounts {
+    let n = |i: usize| PAGE_LISTS[i].load(Ordering::Relaxed);
+    PageListCounts {
+        mode: page_mode(),
+        requests: n(PL_RUN),
+        enqueue_submit: n(PL_ENQUEUE_SUBMIT),
+        submit_read: n(PL_SUBMIT_READ),
+        enqueue_read: n(PL_ENQUEUE_READ),
+        on_stack: n(PL_ON_STACK),
+        no_submit: n(PL_NO_SUBMIT),
+        enqueued: n(PL_ENQUEUED),
+    }
+}
+
+/// The first four page numbers of a list, in hex (`none` without the list).
+fn first_pages(list: Option<&[usize]>) -> String {
+    let Some(l) = list else {
+        return "none".into();
+    };
+    let mut s: Vec<String> = l.iter().take(4).map(|p| format!("{p:#x}")).collect();
+    if l.len() > 4 {
+        s.push("…".into());
+    }
+    format!("[{}]", s.join(" "))
+}
+
+/// Whether two lists differ in the pages both name (a read names only those it wrote, the
+/// prefix of the longer list).
+fn differ(a: &[usize], b: &[usize]) -> bool {
+    let n = a.len().min(b.len());
+    a[..n] != b[..n]
+}
+
+/// The calling thread's stack as its TEB records it (`StackLimit`, `StackBase`), if the thread
+/// has one (a title thread: GS holds its TEB; a host thread has none).
+fn stack_bounds() -> Option<(usize, usize)> {
+    const ARCH_GET_GS: libc::c_int = 0x1004;
+    let mut teb: usize = 0;
+    // SAFETY: arch_prctl writes the GS base into `teb`.
+    if unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_GET_GS, &mut teb as *mut usize) } != 0 || teb == 0 {
+        return None;
+    }
+    // SAFETY: GS of a title thread is its TEB, whose NT_TIB holds StackBase at 8 and
+    // StackLimit at 0x10.
+    let (base, limit) = unsafe { (*((teb + 8) as *const usize), *((teb + 0x10) as *const usize)) };
+    (limit < base).then_some((limit, base))
+}
+
+impl PageList {
+    /// The list of a page-destination request, read now (one page number for each 64 KiB page
+    /// the read may write, [`page_count`]).
+    unsafe fn now(r: &Request) -> Vec<usize> {
+        std::slice::from_raw_parts(r.destination.cast::<usize>(), page_count(r)).to_vec()
+    }
+
+    /// At the enqueue: the first copy, and whether the list is on the calling thread's stack.
+    unsafe fn at_enqueue(r: &Request) -> Option<PageList> {
+        if r.options & OPT_PAGE_DESTINATION == 0 || r.destination.is_null() {
+            return None;
+        }
+        let pages = PageList::now(r);
+        let at = r.destination as usize;
+        let end = at + pages.len() * size_of::<usize>();
+        let on_stack = stack_bounds().is_some_and(|(lo, hi)| lo <= at && end <= hi);
+        Some(PageList {
+            at_enqueue: pages,
+            at_submit: None,
+            at_read: None,
+            on_stack,
+        })
+    }
+
+    /// The copy the read writes to in `mode` (for `read`, the caller reads the list in place).
+    /// `submit` without a `Submit` copy falls back to the list in place.
+    fn copy_for(&self, mode: PageMode) -> Option<&[usize]> {
+        match mode {
+            PageMode::Read => None,
+            PageMode::Submit => self.at_submit.as_deref(),
+            PageMode::Enqueue => Some(&self.at_enqueue),
+        }
+    }
+
+    /// After the read: counts the request and how its three copies compare; the first few of
+    /// each kind are said.
+    fn account(&self, r: &Request, mode: PageMode) {
+        let count = |i: usize| PAGE_LISTS[i].fetch_add(1, Ordering::Relaxed) + 1;
+        let request = count(PL_RUN);
+        let read = self.at_read.as_deref();
+        let submit = self.at_submit.as_deref();
+        let kinds = [
+            (PL_ENQUEUE_SUBMIT, submit.is_some_and(|s| s != self.at_enqueue.as_slice()), "enqueue→submit"),
+            (PL_SUBMIT_READ, submit.zip(read).is_some_and(|(s, d)| differ(s, d)), "submit→read"),
+            (PL_ENQUEUE_READ, read.is_some_and(|d| differ(&self.at_enqueue, d)), "enqueue→read"),
+            (PL_ON_STACK, self.on_stack, "on the enqueuing thread's stack"),
+            (PL_NO_SUBMIT, submit.is_none(), "no Submit copy"),
+        ];
+        let mut said = Vec::new();
+        let mut say = false;
+        for (i, hit, what) in kinds {
+            if hit {
+                let n = count(i);
+                say |= n <= 8;
+                said.push(format!("{what} #{n}"));
+            }
+        }
+        if !say {
+            return;
+        }
+        let used = match (mode, submit) {
+            (PageMode::Read, _) => "the list in place at the read",
+            (PageMode::Submit, Some(_)) => "the Submit copy",
+            (PageMode::Submit, None) => "the list in place at the read (no Submit copy)",
+            (PageMode::Enqueue, _) => "the enqueue copy",
+        };
+        eprintln!(
+            "nativ64: DirectStorage page list at {:#x} ({} pages; {}): enqueue {}, submit {}, read {}; the read \
+             used {} (request {request})",
+            r.destination as usize,
+            self.at_enqueue.len(),
+            said.join(", "),
+            first_pages(Some(&self.at_enqueue)),
+            first_pages(submit),
+            first_pages(read),
+            used,
+        );
+    }
+}
+
+/// The 64 KiB pages a page-destination request may write: from `page_offset`, `source_size`
+/// bytes, or up to `destination_size` when inflated (the output size is known only then).
+fn page_count(r: &Request) -> usize {
+    use crate::xmem::PHYSICAL_PAGE;
+    let offset = (r.page_offset as usize) & (PHYSICAL_PAGE - 1);
+    let bytes = if r.options & OPT_ZLIB != 0 {
+        r.destination_size as usize
+    } else {
+        (r.source_size as usize).min(r.destination_size as usize)
+    };
+    (offset + bytes).div_ceil(PHYSICAL_PAGE)
+}
+
+// ------------------------------------------------------------------ destination hooks
+
+mod destinations;
+
+/// Where a read's address destination lies, as the destination hook says at its enqueue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Title memory: written between the `kernel_write` calls, as without hooks.
+    Title,
+    /// The renderer's own memory: written with nothing announced.
+    Own,
+    /// No memory to write: the request fails with `E_INVALIDARG`.
+    Refused,
+}
+
+/// What the hook keeps with a request from its enqueue to its end (dropped if the request never runs).
+pub type Kept = Box<dyn std::any::Any + Send>;
+
+pub struct DestinationHooks {
+    /// At EnqueueRequest, for a request without OPT_PAGE_DESTINATION: where `[at, at + len)` lies.
+    pub enqueue: fn(at: usize, len: usize) -> (Place, Option<Kept>),
+    /// After the request ran (or failed), on the queue's thread, before any later command of its queue.
+    pub ended: fn(kept: Option<Kept>, ok: bool),
+}
+
+static DESTINATION_HOOKS: OnceLock<DestinationHooks> = OnceLock::new();
+
+/// Sets the destination hooks, once for the process: false if they were set already. A read
+/// enqueued before keeps the behaviour of no hooks (its destination is the title's).
+pub fn set_destination_hooks(hooks: DestinationHooks) -> bool {
+    DESTINATION_HOOKS.set(hooks).is_ok()
+}
+
+/// The address ranges of the reads enqueued and not yet run or dropped.
+static IN_FLIGHT: std::sync::LazyLock<Mutex<destinations::Destinations>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn in_flight() -> std::sync::MutexGuard<'static, destinations::Destinations> {
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a read enqueued and not yet run, cancelled or dropped by its queue's close writes
+/// title memory in `[at, at + len)` by address (not a page destination). Takes only the
+/// index's own lock, held for a lookup: a pager may ask under its own lock.
+pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    in_flight().meets(at, len)
+}
+
+/// A read's entry in the in-flight index, removed when it is dropped: after the read has run,
+/// or with the read when it is cancelled or its queue closed.
+struct InFlight((usize, usize));
+
+impl InFlight {
+    fn add(range: (usize, usize)) -> InFlight {
+        in_flight().add(Some(range));
+        InFlight(range)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        in_flight().remove(Some(self.0));
+    }
+}
+
+/// What a read keeps from its enqueue to its end besides the request: the destination hook's
+/// answer and the read's entry in the in-flight index. Both go with the read if it is dropped
+/// unrun: the token is dropped and `ended` is not called.
+#[derive(Default)]
+struct Held {
+    /// `None`: a page destination, or no hooks were set at the enqueue.
+    place: Option<(Place, Option<Kept>)>,
+    /// `None`: a page destination (or a test's read made by hand).
+    in_flight: Option<InFlight>,
+}
+
+impl Held {
+    /// At the enqueue: an address destination is indexed, and the hook asked where it lies.
+    fn at_enqueue(r: &Request) -> Held {
+        if r.options & OPT_PAGE_DESTINATION != 0 {
+            PAGE_LISTS[PL_ENQUEUED].fetch_add(1, Ordering::Relaxed);
+            return Held::default();
+        }
+        let range = (r.destination as usize, r.destination_size as usize);
+        Held {
+            in_flight: Some(InFlight::add(range)),
+            place: DESTINATION_HOOKS.get().map(|h| (h.enqueue)(range.0, range.1)),
+        }
+    }
+
+    /// Where the read writes (`Title` without an answer).
+    fn place(&self) -> Place {
+        self.place.as_ref().map_or(Place::Title, |p| p.0)
+    }
+
+    /// After the read ran: hands the token back to the hook (if it was asked), then takes the
+    /// read out of the index, so a range is in flight until its hook has heard of it.
+    fn ended(self, ok: bool) {
+        let Held { place, in_flight } = self;
+        if let (Some((_, kept)), Some(h)) = (place, DESTINATION_HOOKS.get()) {
+            (h.ended)(kept, ok);
+        }
+        drop(in_flight);
+    }
+}
+
+enum Command {
+    /// A read: the request, its name, a page destination's list, what it holds until its end.
+    Read(Request, String, Option<PageList>, Held),
+    Status(*mut StatusObj, u32),
+    Signal(usize, u64),
+    Event(Handle),
+}
+// SAFETY: the pointers name title memory and our own objects, valid until the title has seen the
+// commands complete.
+unsafe impl Send for Command {}
+
+/// The first failure of a queue since the record was last retrieved.
+#[derive(Clone)]
+struct Failure {
+    hresult: HRESULT,
+    command_type: u32,
+    name: String,
+    request: Option<Request>,
+}
+unsafe impl Send for Failure {}
+
+#[derive(Default)]
+struct QueueInner {
+    pending: Vec<Command>,
+    closed: bool,
+    failures: u32,
+    first: Option<Failure>,
+    signals: Vec<(usize, u64)>,
+}
+
+#[derive(Default)]
+pub struct QueueState {
+    inner: Mutex<QueueInner>,
+    error_event: AtomicUsize,
+    /// `Submit` hands the commands to [`worker`](Self::worker) (see [`asynchronous`]).
+    asynchronous: bool,
+    /// A test's decoder for this queue's BCPack reads, in place of the registered one (one
+    /// test wants none registered, and the tests share the process).
+    #[cfg(test)]
+    decoder: Option<BcDecode>,
+    /// Which copy of a page list a read writes to ([`page_mode`]).
+    pages: PageMode,
+    /// The thread that runs this queue's submitted commands, made at the first `Submit`
+    /// (`None` if it could not be started: the commands then run in `Submit`).
+    worker: OnceLock<Option<Arc<Worker>>>,
+}
+
+impl Drop for QueueState {
+    fn drop(&mut self) {
+        if let Some(Some(w)) = self.worker.get() {
+            w.lock().ended = true;
+            w.changed.notify_all();
+        }
+        let h = *self.error_event.get_mut();
+        if h != 0 {
+            close_handle(h);
+        }
+    }
+}
+
+/// Whether `Submit` returns at once and a thread of the queue runs the commands, in order
+/// (`NATIV64_STORAGE_ASYNC`, on unless `0`), or `Submit` runs them before it returns.
+fn asynchronous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NATIV64_STORAGE_ASYNC").is_none_or(|v| v != "0"))
+}
+
+/// The submitted batches of one queue, which its thread runs one after the other.
+#[derive(Default)]
+struct Worker {
+    state: Mutex<WorkerState>,
+    /// A batch came, a batch finished, or the queue is gone.
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    /// Each with the time of its `Submit`.
+    batches: VecDeque<(std::time::Instant, Vec<Command>)>,
+    /// A batch is running.
+    busy: bool,
+    /// The queue object is gone: the thread ends (no batch can be left, each holds a
+    /// reference to the queue).
+    ended: bool,
+}
+
+impl Worker {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WorkerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The thread: each batch holds a reference to the queue, dropped once it has run, so
+    /// the queue is never touched between batches.
+    fn run(self: Arc<Self>, q: usize) {
+        loop {
+            let batch = {
+                let mut s = self.lock();
+                loop {
+                    if let Some(b) = s.batches.pop_front() {
+                        s.busy = true;
+                        break b;
+                    }
+                    if s.ended {
+                        return;
+                    }
+                    s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let (submitted, batch) = batch;
+            // SAFETY: the batch's reference keeps the queue alive until the release.
+            unsafe {
+                run(q as Q, batch);
+                release::<QueueVtbl, QueueState>(q as Q);
+            }
+            batch_done(submitted);
+            self.lock().busy = false;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Returns once every batch handed over so far has run.
+    fn wait_idle(&self) {
+        let mut s = self.lock();
+        while s.busy || !s.batches.is_empty() {
+            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The queue's worker, started on first use; `None` for a synchronous queue or when no thread
+/// could be started.
+unsafe fn worker(q: Q) -> Option<Arc<Worker>> {
+    let st = &(*q).data;
+    if !st.asynchronous {
+        return None;
+    }
+    st.worker
+        .get_or_init(|| {
+            let w = Arc::new(Worker::default());
+            let thread = w.clone();
+            let at = q as usize;
+            std::thread::Builder::new()
+                .name("nativ64-storage".into())
+                .spawn(move || thread.run(at))
+                .ok()
+                .map(|_| w)
+        })
+        .clone()
+}
+
+/// Returns once the commands submitted to `q` so far have run (at once for a synchronous
+/// queue, whose `Submit` runs them itself).
+unsafe fn wait_idle(q: Q) {
+    let st = &(*q).data;
+    if let Some(Some(w)) = st.worker.get() {
+        w.wait_idle();
+    }
+}
+
+type QueueObj = ComObject<QueueVtbl, QueueState>;
+type Q = *mut QueueObj;
+
+#[repr(C)]
+pub struct QueueVtbl {
+    unknown: IUnknownVtbl<QueueVtbl, QueueState>,
+    enqueue_request: unsafe extern "win64" fn(Q, *const Request),
+    enqueue_status: unsafe extern "win64" fn(Q, *mut StatusObj, u32),
+    enqueue_signal: unsafe extern "win64" fn(Q, *mut c_void, u64),
+    submit: unsafe extern "win64" fn(Q),
+    cancel_requests_with_tag: unsafe extern "win64" fn(Q, u64, u64),
+    close: unsafe extern "win64" fn(Q),
+    get_error_event: unsafe extern "win64" fn(Q) -> Handle,
+    retrieve_error_record: unsafe extern "win64" fn(Q, *mut u8),
+    query: unsafe extern "win64" fn(Q, *mut c_void),
+    enqueue_set_event: unsafe extern "win64" fn(Q, Handle),
+}
+
+fn lock(q: &QueueState) -> std::sync::MutexGuard<'_, QueueInner> {
+    q.inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe fn text(p: *const c_char) -> String {
+    if p.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+/// The file object a read takes its bytes from, if it reads a file.
+fn source_file(r: &Request) -> Option<*mut FileObj> {
+    (r.options & (OPT_MEMORY_SOURCE | OPT_PHYSICAL_SOURCE) == 0 && !r.source.is_null())
+        .then_some(r.source as *mut FileObj)
+}
+
+/// Lets go of what a command holds from its enqueue on: a status array, or a read's file; a
+/// read's [`Held`] goes with it (the hook's token dropped, `ended` not called, the index entry
+/// removed).
+unsafe fn discard(c: Command) {
+    match c {
+        Command::Status(a, _) => {
+            release::<StatusVtbl, Vec<AtomicI32>>(a);
+        }
+        Command::Read(r, ..) => {
+            if let Some(f) = source_file(&r) {
+                release::<FileVtbl, FileState>(f);
+            }
+        }
+        Command::Signal(..) | Command::Event(_) => {}
+    }
+}
+
+unsafe fn push(q: Q, c: Command) {
+    let mut g = lock(&(*q).data);
+    if g.closed {
+        drop(g);
+        discard(c);
+        return;
+    }
+    g.pending.push(c);
+}
+
+unsafe extern "win64" fn q_enqueue_request(q: Q, r: *const Request) {
+    if let Some(r) = r.as_ref() {
+        let name = text(r.name);
+        // The file stays open until the read has run, even if the title lets go of it first.
+        if let Some(f) = source_file(r) {
+            nativ64::com::add_ref::<FileVtbl, FileState>(f);
+        }
+        // The page numbers as they are now (one of three copies, see `PageMode`).
+        let pages = PageList::at_enqueue(r);
+        // Where an address destination lies, and its entry in the in-flight index.
+        let held = Held::at_enqueue(r);
+        push(q, Command::Read(*r, name, pages, held));
+    }
+}
+
+unsafe extern "win64" fn q_enqueue_status(q: Q, a: *mut StatusObj, index: u32) {
+    let Some(entry) = a.as_ref().and_then(|a| a.data.get(index as usize)) else {
+        return;
+    };
+    entry.store(E_PENDING, Ordering::Release);
+    nativ64::com::add_ref::<StatusVtbl, Vec<AtomicI32>>(a);
+    push(q, Command::Status(a, index));
+}
+
+unsafe extern "win64" fn q_enqueue_signal(q: Q, fence: *mut c_void, value: u64) {
+    push(q, Command::Signal(fence as usize, value));
+}
+
+unsafe extern "win64" fn q_enqueue_set_event(q: Q, event: Handle) {
+    push(q, Command::Event(event));
+}
+
+/// Fills `dst` from the request's source: a memory address, or the file at `r.offset`.
+unsafe fn read_source(r: &Request, dst: &mut [u8]) -> Result<(), HRESULT> {
+    let len = dst.len();
+    if r.options & OPT_MEMORY_SOURCE != 0 {
+        std::ptr::copy(r.source as *const u8, dst.as_mut_ptr(), len);
+        return Ok(());
+    }
+    let fd = (*(r.source as *const FileObj))
+        .data
+        .fd
+        .load(Ordering::Acquire);
+    if fd < 0 {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    let mut done = 0usize;
+    while done < len {
+        let n = libc::pread(
+            fd,
+            dst.as_mut_ptr().add(done) as *mut c_void,
+            len - done,
+            (r.offset + done as u64) as libc::off_t,
+        );
+        if n < 0 {
+            if errno() == libc::EINTR {
+                continue;
+            }
+            if errno() == libc::EFAULT {
+                nativ64::kernel_write::faulted(dst.as_ptr() as usize + done, len - done);
+            }
+            return Err(from_errno(errno()));
+        }
+        if n == 0 {
+            return Err(ERROR_HANDLE_EOF);
+        }
+        done += n as usize;
+    }
+    Ok(())
+}
+
+/// True when `data` starts with a valid zlib header (deflate method, 32 KiB window at most,
+/// header check divisible by 31, no preset dictionary).
+fn has_zlib_header(data: &[u8]) -> bool {
+    match data {
+        [cmf, flg, ..] => {
+            cmf & 0x0f == 8 && cmf >> 4 <= 7 && flg & 0x20 == 0 && {
+                (u32::from(*cmf) << 8 | u32::from(*flg)) % 31 == 0
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Inflates `src` into `dst` and returns the output size. A zlib-wrapped stream is detected by its
+/// header; anything else is raw deflate (a raw stream that happens to look like a zlib header and
+/// fails as such is retried raw). Output beyond `dst` is `ERROR_INSUFFICIENT_BUFFER`; corrupt or
+/// truncated data is `ERROR_INVALID_DATA`.
+fn inflate(src: &[u8], dst: &mut [u8]) -> Result<usize, HRESULT> {
+    use miniz_oxide::inflate::{decompress_slice_iter_to_slice, TINFLStatus};
+    static LOGGED: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    let zlib = has_zlib_header(src);
+    let run = |dst: &mut [u8], wrapped: bool| {
+        decompress_slice_iter_to_slice(dst, std::iter::once(src), wrapped, false)
+    };
+    let mut res = run(dst, zlib);
+    let mut wrapped = zlib;
+    if zlib && res.is_err() {
+        if let Ok(n) = run(dst, false) {
+            res = Ok(n);
+            wrapped = false;
+        }
+    }
+    match res {
+        Ok(n) => {
+            LOGGED[usize::from(wrapped)].call_once(|| {
+                eprintln!(
+                    "nativ64: DirectStorage compressed data is {}",
+                    if wrapped {
+                        "zlib-wrapped"
+                    } else {
+                        "raw deflate"
+                    }
+                );
+            });
+            Ok(n)
+        }
+        Err(TINFLStatus::HasMoreOutput) => Err(ERROR_INSUFFICIENT_BUFFER),
+        Err(_) => Err(ERROR_INVALID_DATA),
+    }
+}
+
+/// Unpacks BCPack data of BC format `bc` into `out` (exactly its length): false if the data
+/// is not valid. See [`set_bc_decoder`].
+pub type BcDecode = fn(bc: u8, source: &[u8], out: &mut [u8]) -> bool;
+
+static BC_DECODER: std::sync::OnceLock<BcDecode> = std::sync::OnceLock::new();
+
+/// Registers the BCPack decoder (once; later calls change nothing). Without one, requests
+/// with a BC format in their options fail with `E_NOTIMPL`.
+pub fn set_bc_decoder(decode: BcDecode) {
+    let _ = BC_DECODER.set(decode);
+}
+
+/// BCPack requests since the start: unpacked, their bytes, refused for want of a decoder,
+/// and failed as invalid data.
+static BC_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// See [`BC_COUNTS`].
+pub fn bc_counts() -> [u64; 4] {
+    BC_COUNTS.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+static BC_LOG: std::sync::OnceLock<Mutex<std::io::LineWriter<std::fs::File>>> = std::sync::OnceLock::new();
+
+/// Starts a list of the BCPack requests in the file at `path` (once; later calls change
+/// nothing), one line each, tab-separated: number, BC format, options, the source file (`-`
+/// for a memory source), its offset, bytes read, bytes between, bytes out, the page offset,
+/// the tag, `ok` or `failed`, the request's name. With it a texture the title read can be
+/// unpacked again from the title's files outside a run.
+pub fn set_bc_log(path: &std::path::Path) -> std::io::Result<()> {
+    let file = std::fs::File::create(path)?;
+    let _ = BC_LOG.set(Mutex::new(std::io::LineWriter::new(file)));
+    Ok(())
+}
+
+/// One line of [`set_bc_log`]'s list.
+///
+/// # Safety
+/// `r` is a request being run: its source is a file object unless the memory option is set,
+/// and its name is null or a C string.
+unsafe fn bc_log(r: &Request, n: u64, done: bool) {
+    use std::io::Write;
+    let Some(log) = BC_LOG.get() else { return };
+    let source = if r.options & OPT_MEMORY_SOURCE != 0 || r.source.is_null() {
+        "-".to_owned()
+    } else {
+        let fd = (*(r.source as *const FileObj)).data.fd.load(Ordering::Acquire);
+        std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "?".to_owned())
+    };
+    let name = if r.name.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::ffi::CStr::from_ptr(r.name).to_string_lossy()
+    };
+    let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(
+        log,
+        "{n}\t{}\t{:#x}\t{source}\t{}\t{}\t{}\t{}\t{}\t{:#x}\t{}\t{name}",
+        (r.options & OPT_BCPACK) >> 1,
+        r.options,
+        r.offset,
+        r.source_size,
+        r.intermediate_size,
+        r.destination_size,
+        r.page_offset,
+        r.tag,
+        if done { "ok" } else { "failed" },
+    );
+}
+
+/// Counts a BCPack request (`done`: unpacked), and says so at the first, the fourth and every
+/// power of two after: a refused or failed one leaves a texture with whatever its memory held.
+fn bc_count(done: bool, r: &Request) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = if done {
+        BC_COUNTS[1].fetch_add(u64::from(r.destination_size), Relaxed);
+        BC_COUNTS[0].fetch_add(1, Relaxed) + 1
+    } else if BC_DECODER.get().is_none() {
+        BC_COUNTS[2].fetch_add(1, Relaxed) + 1
+    } else {
+        BC_COUNTS[3].fetch_add(1, Relaxed) + 1
+    };
+    // SAFETY: called for a request being run (`execute`).
+    unsafe { bc_log(r, n, done) };
+    if n <= 4 || n.is_power_of_two() {
+        let [ok, bytes, refused, failed] = bc_counts();
+        eprintln!(
+            "nativ64: DirectStorage BCPack requests since the start: {ok} unpacked ({} MB), {refused} refused (no decoder), {failed} failed as invalid data; this one: options {:#x}, {} bytes read, {} between, {} out",
+            bytes >> 20,
+            r.options,
+            r.source_size,
+            r.intermediate_size,
+            r.destination_size
+        );
+    }
+}
+
+/// A BCPack request's bytes, or its failure and whether the decoder refused the data (such a
+/// request is counted as failed; a read or an inflate that failed is not counted).
+type Unpacked = Result<Vec<u8>, (HRESULT, bool)>;
+
+/// The bytes a BCPack request writes, from the bytes it read: inflated first into
+/// `intermediate_size` bytes if the zlib option is set (the console's order), then unpacked
+/// into `destination_size` bytes. Counts nothing ([`bc_counted`]).
+fn unpacked(r: &Request, bc: u8, decode: BcDecode, source: Vec<u8>) -> Unpacked {
+    let packed = if r.options & OPT_ZLIB != 0 {
+        let mut packed = vec![0u8; r.intermediate_size as usize];
+        let written = inflate(&source, &mut packed).map_err(|hr| (hr, false))?;
+        packed.truncate(written);
+        packed
+    } else {
+        source
+    };
+    let mut out = vec![0u8; r.destination_size as usize];
+    if decode(bc, &packed, &mut out) {
+        Ok(out)
+    } else {
+        Err((ERROR_INVALID_DATA, true))
+    }
+}
+
+/// Reads a BCPack request's source and unpacks it ([`unpacked`]).
+///
+/// # Safety
+/// `r`'s source is a file object or readable memory of `source_size` bytes.
+unsafe fn read_unpacked(r: &Request, bc: u8, decode: BcDecode) -> Unpacked {
+    let started = std::time::Instant::now();
+    let mut source = vec![0u8; r.source_size as usize];
+    read_source(r, &mut source).map_err(|hr| (hr, false))?;
+    let out = unpacked(r, bc, decode, source);
+    UNPACK_TIMES[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+/// Counts and lists a BCPack request by how its unpacking went, at its turn in the batch, and
+/// gives its bytes or failure.
+fn bc_counted(r: &Request, bytes: Unpacked) -> Result<Vec<u8>, HRESULT> {
+    match bytes {
+        Ok(bytes) => {
+            bc_count(true, r);
+            Ok(bytes)
+        }
+        Err((hr, refused)) => {
+            if refused {
+                bc_count(false, r);
+            }
+            Err(hr)
+        }
+    }
+}
+
+/// Microseconds since the start: reading and unpacking BCPack requests, summed over the
+/// threads that did it; of the queues' threads waiting for requests unpacked ahead; then the
+/// requests unpacked ahead of their turn and the groups they were unpacked in.
+static UNPACK_TIMES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Batches run by the queues' threads since the start, the microseconds from each one's
+/// `Submit` to its last command summed, and the longest; then the same three since the last
+/// call of [`storage_times`].
+static BATCH_TIMES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// A batch submitted at `submitted` has run.
+fn batch_done(submitted: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = submitted.elapsed().as_micros() as u64;
+    for at in [0, 3] {
+        BATCH_TIMES[at].fetch_add(1, Relaxed);
+        BATCH_TIMES[at + 1].fetch_add(us, Relaxed);
+        BATCH_TIMES[at + 2].fetch_max(us, Relaxed);
+    }
+}
+
+/// How long the title waits for what it reads, and what unpacking costs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageTimes {
+    /// Batches the queues' threads ran since the start, the microseconds from `Submit` to
+    /// the batch's last command summed over them, and the longest.
+    pub batches: [u64; 3],
+    /// The same since the call before.
+    pub lately: [u64; 3],
+    /// Microseconds of reading and unpacking BCPack requests, over all threads.
+    pub unpack_us: u64,
+    /// Microseconds the queues' threads waited for requests unpacked ahead of their turn.
+    pub ahead_wait_us: u64,
+    /// Requests unpacked ahead of their turn, and the groups they came in.
+    pub ahead: [u64; 2],
+    /// Threads a group is unpacked on ([`unpack_threads`]).
+    pub threads: usize,
+}
+
+/// See [`StorageTimes`]. Each call starts the `lately` figures again.
+pub fn storage_times() -> StorageTimes {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = |i: usize| BATCH_TIMES[i].load(Relaxed);
+    let u = |i: usize| UNPACK_TIMES[i].load(Relaxed);
+    StorageTimes {
+        batches: [b(0), b(1), b(2)],
+        lately: [3, 4, 5].map(|i| BATCH_TIMES[i].swap(0, Relaxed)),
+        unpack_us: u(0),
+        ahead_wait_us: u(1),
+        ahead: [u(2), u(3)],
+        threads: unpack_threads(),
+    }
+}
+
+/// On how many threads a batch's BCPack requests are unpacked ahead of their turn
+/// (`NATIV64_STORAGE_UNPACK_THREADS`, 1 to 16; 4 unless set; 1: none ahead, each is unpacked
+/// by the queue's thread at its turn, as before). Unpacking is most of a packed read's time
+/// (a 4 MiB BC7 texture: 100 ms of one thread), and a batch's requests waited one behind the
+/// other for it.
+fn unpack_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("NATIV64_STORAGE_UNPACK_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(4, |n| n.clamp(1, 16))
+    })
+}
+
+/// Source and destination bytes of the requests one group unpacks ahead, at most (what it
+/// holds in memory at once), and the fewest destination bytes worth starting threads for.
+const AHEAD_BYTES: usize = 96 << 20;
+const AHEAD_LEAST: usize = 128 << 10;
+
+/// The BC format and decoder of a read that can be unpacked ahead of its turn: a BCPack read
+/// of a file, which nothing a command before it does can change. (A memory source may be what
+/// an earlier read of the batch writes.)
+fn ahead_kind(r: &Request) -> Option<u8> {
+    if r.options & (OPT_TRANSFORMS | OPT_PHYSICAL_SOURCE | OPT_MEMORY_SOURCE) != 0 {
+        return None;
+    }
+    let bc = ((r.options & OPT_BCPACK) >> 1) as u8;
+    (bc != 0 && !r.destination.is_null() && !r.source.is_null()).then_some(bc)
+}
+
+/// A request handed to a thread that unpacks ahead.
+struct Job(usize, Request, u8, BcDecode);
+// SAFETY: the thread reads the request's file (its descriptor, with `pread`) and nothing else
+// the request points at; the batch holds the file object until the read's turn.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+/// Unpacks the BCPack file reads of `cmds` from `from` on ahead of their turn with `decode`,
+/// on `threads` threads (this one among them), as many as [`AHEAD_BYTES`] allow, and puts
+/// each one's bytes or failure in `ahead` at its command's place. Nothing is written,
+/// counted or listed: the queue's thread does that at each read's turn. Does nothing for a
+/// lone request or a group too small to be worth its threads.
+///
+/// # Safety
+/// The reads of `cmds` are a batch being run (each holds its file object).
+unsafe fn unpack_ahead(
+    cmds: &[Option<Command>],
+    from: usize,
+    ahead: &mut [Option<Unpacked>],
+    decode: BcDecode,
+    threads: usize,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if threads < 2 {
+        return;
+    }
+    let (mut jobs, mut held, mut out) = (Vec::new(), 0usize, 0usize);
+    for (at, c) in cmds.iter().enumerate().skip(from) {
+        let Some(Command::Read(r, _, _, destination)) = c else { continue };
+        let Some(bc) = ahead_kind(r) else { continue };
+        if destination.place() == Place::Refused {
+            continue;
+        }
+        let bytes = r.source_size as usize + r.intermediate_size as usize + r.destination_size as usize;
+        if !jobs.is_empty() && held + bytes > AHEAD_BYTES {
+            break;
+        }
+        held += bytes;
+        out += r.destination_size as usize;
+        jobs.push(Job(at, *r, bc, decode));
+    }
+    if jobs.len() < 2 || out < AHEAD_LEAST {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(Job(at, r, bc, decode)) = jobs.get(next.fetch_add(1, Relaxed)) {
+            // SAFETY: a file read of the batch (`ahead_kind`), see `Job`.
+            done.push((*at, unsafe { read_unpacked(r, *bc, *decode) }));
+        }
+        done
+    };
+    let done: Vec<(usize, Unpacked)> = std::thread::scope(|s| {
+        let others: Vec<_> = (1..threads.min(jobs.len()))
+            .filter_map(|_| std::thread::Builder::new().name("nativ64-unpack".into()).spawn_scoped(s, work).ok())
+            .collect();
+        let mut done = work();
+        for t in others {
+            match t.join() {
+                Ok(d) => done.extend(d),
+                // The decoder panicked on that thread: what it had taken is unpacked at its turn.
+                Err(_) => {}
+            }
+        }
+        done
+    });
+    UNPACK_TIMES[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    UNPACK_TIMES[2].fetch_add(done.len() as u64, Relaxed);
+    UNPACK_TIMES[3].fetch_add(1, Relaxed);
+    for (at, bytes) in done {
+        ahead[at] = Some(bytes);
+    }
+}
+
+/// Runs one read: memory or file source into the destination address, inflated when the zlib
+/// option is set. The request carries no uncompressed size, so `destination_size` is the limit
+/// and the inflated size may be smaller. A page destination writes the pages its list names:
+/// in `PageMode::Read` the list in title memory now, as many entries as the bytes cover;
+/// otherwise the copy `mode` picks from `list`. The list in place is kept in `list.at_read`.
+/// `decode`: the BCPack decoder, if there is one. `ahead`: a BCPack read's bytes or failure,
+/// if it was unpacked ahead of its turn ([`unpack_ahead`]). `place`: where an address
+/// destination lies ([`Place`], `Title` without hooks).
+unsafe fn execute(
+    r: &Request,
+    list: Option<&mut PageList>,
+    mode: PageMode,
+    decode: Option<BcDecode>,
+    ahead: Option<Unpacked>,
+    place: Place,
+) -> Result<(), HRESULT> {
+    if place == Place::Refused {
+        // No memory to write: nothing is read.
+        return Err(E_INVALIDARG);
+    }
+    if r.options & (OPT_TRANSFORMS | OPT_PHYSICAL_SOURCE) != 0 {
+        // TODO: transforms and physical sources.
+        return Err(E_NOTIMPL);
+    }
+    let bc = ((r.options & OPT_BCPACK) >> 1) as u8;
+    let unpack = if bc == 0 {
+        None
+    } else {
+        match decode {
+            Some(decode) => Some(decode),
+            None => {
+                bc_count(false, r);
+                return Err(E_NOTIMPL);
+            }
+        }
+    };
+    if r.destination.is_null() || r.source.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    let len = r.source_size as usize;
+    if r.options & OPT_PAGE_DESTINATION != 0 {
+        use crate::xmem::{write_pages, PHYSICAL_PAGE};
+        let cap = r.destination_size as usize;
+        if r.options & OPT_ZLIB == 0 && bc == 0 && len > cap {
+            return Err(ERROR_INSUFFICIENT_BUFFER);
+        }
+        let bytes = if let Some(decode) = unpack {
+            bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?
+        } else {
+            let mut bytes = vec![0u8; len];
+            read_source(r, &mut bytes)?;
+            if r.options & OPT_ZLIB != 0 {
+                let mut out = vec![0u8; cap];
+                let written = inflate(&bytes, &mut out)?;
+                out.truncate(written);
+                bytes = out;
+            }
+            bytes
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let offset = (r.page_offset as usize) & (PHYSICAL_PAGE - 1);
+        let count = (offset + bytes.len()).div_ceil(PHYSICAL_PAGE);
+        // The title supplies one XMem page number per physical destination page; read in
+        // place now, as before copies were taken (`destination` is not null, checked above).
+        let in_place = std::slice::from_raw_parts(r.destination.cast::<usize>(), count);
+        let pages: &[usize] = match list {
+            None => in_place,
+            Some(l) => {
+                l.at_read = Some(in_place.to_vec());
+                let l = &*l;
+                match l.copy_for(mode) {
+                    None => l.at_read.as_deref().unwrap_or(in_place),
+                    Some(copy) => match copy.get(..count) {
+                        Some(p) => p,
+                        None => return Err(E_INVALIDARG),
+                    },
+                }
+            }
+        };
+        return write_pages(pages, offset, &bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidInput {
+                E_INVALIDARG
+            } else {
+                ERROR_GEN_FAILURE
+            }
+        });
+    }
+    // The destination is title memory, written by the kernel (`pread`) or by us (inflate, a
+    // memory source): bracketed for a hook that guards it (`nativ64::kernel_write`). Memory
+    // the renderer owns is written with nothing announced.
+    let write = |at: usize, len: usize, f: &mut dyn FnMut() -> Result<(), HRESULT>| match place {
+        Place::Own => f(),
+        _ => nativ64::kernel_write::around(at, len, f),
+    };
+    let at = r.destination as usize;
+    if let Some(decode) = unpack {
+        let out = bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?;
+        return write(at, out.len(), &mut || {
+            std::ptr::copy_nonoverlapping(out.as_ptr(), at as *mut u8, out.len());
+            Ok(())
+        });
+    }
+    if r.options & OPT_ZLIB != 0 {
+        let mut scratch = vec![0u8; len];
+        read_source(r, &mut scratch)?;
+        let cap = r.destination_size as usize;
+        return write(at, cap, &mut || {
+            inflate(&scratch, std::slice::from_raw_parts_mut(at as *mut u8, cap)).map(|_| ())
+        });
+    }
+    if len > r.destination_size as usize {
+        return Err(ERROR_INSUFFICIENT_BUFFER);
+    }
+    write(at, len, &mut || {
+        read_source(r, std::slice::from_raw_parts_mut(at as *mut u8, len))
+    })
+}
+
+unsafe fn record_failure(q: &QueueState, f: Failure) {
+    let first = {
+        let mut g = lock(q);
+        g.failures += 1;
+        if g.first.is_none() {
+            g.first = Some(f);
+            true
+        } else {
+            false
+        }
+    };
+    if first {
+        let h = q.error_event.load(Ordering::Acquire);
+        if h != 0 {
+            set_event(h);
+        }
+    }
+}
+
+/// Hands the queued commands to the queue's worker (or runs them, for a synchronous queue).
+/// Each read's page list is copied now, before the reads can run.
+unsafe extern "win64" fn q_submit(q: Q) {
+    let mut cmds = std::mem::take(&mut lock(&(*q).data).pending);
+    if cmds.is_empty() {
+        return;
+    }
+    for c in &mut cmds {
+        if let Command::Read(r, _, Some(l), _) = c {
+            if l.at_submit.is_none() {
+                l.at_submit = Some(PageList::now(r));
+            }
+        }
+    }
+    match worker(q) {
+        Some(w) => {
+            // The batch's reference to the queue, dropped by the worker once it has run.
+            nativ64::com::add_ref::<QueueVtbl, QueueState>(q);
+            w.lock().batches.push_back((std::time::Instant::now(), cmds));
+            w.changed.notify_all();
+        }
+        None => run(q, cmds),
+    }
+}
+
+/// Runs submitted commands in order: reads, then status entries, signals and events as they
+/// come. A status entry gets the first failure since the previous entry of the batch.
+///
+/// BCPack reads of files are unpacked ahead of their turn, several at once
+/// ([`unpack_ahead`]); each is still written, counted and listed at its turn.
+unsafe fn run(q: Q, cmds: Vec<Command>) {
+    let mut first_failure: Option<HRESULT> = None;
+    let mut cmds: Vec<Option<Command>> = cmds.into_iter().map(Some).collect();
+    let mut ahead: Vec<Option<Unpacked>> = Vec::new();
+    ahead.resize_with(cmds.len(), || None);
+    let decode = BC_DECODER.get().copied();
+    #[cfg(test)]
+    let decode = (*q).data.decoder.or(decode);
+    for at in 0..cmds.len() {
+        if let Some(decode) = decode {
+            if ahead[at].is_none() && matches!(&cmds[at], Some(Command::Read(r, ..)) if ahead_kind(r).is_some()) {
+                unpack_ahead(&cmds, at, &mut ahead, decode, unpack_threads());
+            }
+        }
+        let Some(c) = cmds[at].take() else { continue };
+        match c {
+            Command::Read(r, name, mut list, held) => {
+                let mode = (*q).data.pages;
+                let result = execute(&r, list.as_mut(), mode, decode, ahead[at].take(), held.place());
+                // The renderer hears of its read before anything later of the queue runs (a
+                // status entry, an event) and before the range leaves the in-flight index.
+                held.ended(result.is_ok());
+                if let Some(l) = &list {
+                    l.account(&r, mode);
+                }
+                if let Some(f) = source_file(&r) {
+                    release::<FileVtbl, FileState>(f);
+                }
+                if let Err(hr) = result {
+                    first_failure.get_or_insert(hr);
+                    record_failure(
+                        &(*q).data,
+                        Failure {
+                            hresult: hr,
+                            command_type: 0,
+                            name,
+                            request: Some(r),
+                        },
+                    );
+                }
+            }
+            Command::Status(a, i) => {
+                let entries: &Vec<AtomicI32> = &(*a).data;
+                if let Some(e) = entries.get(i as usize) {
+                    e.store(first_failure.take().unwrap_or(S_OK), Ordering::Release);
+                }
+                release::<StatusVtbl, Vec<AtomicI32>>(a);
+            }
+            Command::Signal(fence, value) => {
+                // TODO: signal the ID3D12Fence once fences exist.
+                lock(&(*q).data).signals.push((fence, value));
+            }
+            Command::Event(h) => {
+                set_event(h);
+            }
+        }
+    }
+}
+
+/// Drops the commands not yet submitted whose tag matches `tag & mask == value`; status
+/// entries are left to the title's own bookkeeping. Submitted commands run.
+unsafe extern "win64" fn q_cancel(q: Q, mask: u64, value: u64) {
+    let mut g = lock(&(*q).data);
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for c in std::mem::take(&mut g.pending) {
+        match &c {
+            Command::Read(r, ..) if r.tag & mask == value => dropped.push(c),
+            _ => kept.push(c),
+        }
+    }
+    g.pending = kept;
+    drop(g);
+    dropped.into_iter().for_each(|c| discard(c));
+}
+
+/// Drops what was not submitted, and returns once what was submitted has run (it writes
+/// title memory).
+unsafe extern "win64" fn q_close(q: Q) {
+    let mut g = lock(&(*q).data);
+    g.closed = true;
+    let pending = std::mem::take(&mut g.pending);
+    drop(g);
+    pending.into_iter().for_each(|c| discard(c));
+    wait_idle(q);
+}
+
+unsafe extern "win64" fn q_error_event(q: Q) -> Handle {
+    let st = &(*q).data;
+    let h = st.error_event.load(Ordering::Acquire);
+    if h != 0 {
+        return h;
+    }
+    let fresh = create_event(None, true, lock(st).first.is_some());
+    match st
+        .error_event
+        .compare_exchange(0, fresh, Ordering::AcqRel, Ordering::Acquire)
+    {
+        Ok(_) => fresh,
+        Err(existing) => {
+            close_handle(fresh);
+            existing
+        }
+    }
+}
+
+/// Size of the error record written by `RetrieveErrorRecord`.
+pub const ERROR_RECORD_SIZE: usize = 80 + size_of::<Request>();
+
+unsafe extern "win64" fn q_error_record(q: Q, out: *mut u8) {
+    if out.is_null() {
+        return;
+    }
+    let (failures, first) = {
+        let mut g = lock(&(*q).data);
+        (std::mem::take(&mut g.failures), g.first.take())
+    };
+    let mut rec = [0u8; ERROR_RECORD_SIZE];
+    rec[0..4].copy_from_slice(&failures.to_le_bytes());
+    if let Some(f) = first {
+        rec[4..8].copy_from_slice(&f.hresult.to_le_bytes());
+        rec[8..12].copy_from_slice(&f.command_type.to_le_bytes());
+        let n = f.name.len().min(63);
+        rec[12..12 + n].copy_from_slice(&f.name.as_bytes()[..n]);
+        if let Some(r) = f.request {
+            std::ptr::copy_nonoverlapping(
+                &r as *const Request as *const u8,
+                rec[80..].as_mut_ptr(),
+                size_of::<Request>(),
+            );
+        }
+    }
+    std::ptr::copy_nonoverlapping(rec.as_ptr(), out, rec.len());
+    let h = (*q).data.error_event.load(Ordering::Acquire);
+    if h != 0 {
+        reset_event(h);
+    }
+}
+
+unsafe extern "win64" fn q_query(_q: Q, _info: *mut c_void) {
+    // TODO: DSTORAGE_QUEUE_INFO (layout unconfirmed); nothing is written.
+}
+
+static QUEUE_VTBL: QueueVtbl = QueueVtbl {
+    unknown: IUnknownVtbl::new(),
+    enqueue_request: q_enqueue_request,
+    enqueue_status: q_enqueue_status,
+    enqueue_signal: q_enqueue_signal,
+    submit: q_submit,
+    cancel_requests_with_tag: q_cancel,
+    close: q_close,
+    get_error_event: q_error_event,
+    retrieve_error_record: q_error_record,
+    query: q_query,
+    enqueue_set_event: q_enqueue_set_event,
+};
+
+/// The fences and values recorded by `EnqueueSignal` and run through `Submit` (diagnostics).
+///
+/// # Safety
+/// `q` is a live queue object.
+pub unsafe fn signals(q: *mut c_void) -> Vec<(usize, u64)> {
+    lock(&(*(q as Q)).data).signals.clone()
+}
+
+// ------------------------------------------------------------------ factory
+
+type FactoryObj = ComObject<FactoryVtbl, ()>;
+type F = *mut FactoryObj;
+type Out = *mut *mut c_void;
+
+#[repr(C)]
+pub struct FactoryVtbl {
+    unknown: IUnknownVtbl<FactoryVtbl, ()>,
+    unused3: unsafe extern "win64" fn(F) -> HRESULT,
+    open_file: unsafe extern "win64" fn(F, *const u16, *const Guid, Out) -> HRESULT,
+    create_status_array:
+        unsafe extern "win64" fn(F, u32, *const c_char, *const Guid, Out) -> HRESULT,
+    unused6: unsafe extern "win64" fn(F) -> HRESULT,
+    set_debug_flags: unsafe extern "win64" fn(F, u32),
+    set_staging_buffer_size: unsafe extern "win64" fn(F, u32) -> HRESULT,
+    unused9: unsafe extern "win64" fn(F) -> HRESULT,
+    create_queue: unsafe extern "win64" fn(F, *const QueueDesc, *const Guid, Out) -> HRESULT,
+    unused11: unsafe extern "win64" fn(F) -> HRESULT,
+    unused12: unsafe extern "win64" fn(F) -> HRESULT,
+    unused13: unsafe extern "win64" fn(F) -> HRESULT,
+    unused14: unsafe extern "win64" fn(F) -> HRESULT,
+    unused15: unsafe extern "win64" fn(F) -> HRESULT,
+}
+
+unsafe extern "win64" fn f_unused(_: F) -> HRESULT {
+    E_NOTIMPL
+}
+
+/// The IID list of a new object: the one asked for (so `QueryInterface` agrees with creation).
+fn iids_for(iid: *const Guid) -> &'static [Guid] {
+    if iid.is_null() {
+        &[]
+    } else {
+        // SAFETY: non-null, a GUID from the title. A few bytes leak per object.
+        Box::leak(Box::new([unsafe { *iid }]))
+    }
+}
+
+unsafe fn put<V: 'static, T: 'static>(out: Out, obj: *mut ComObject<V, T>) -> HRESULT {
+    *out = obj as *mut c_void;
+    S_OK
+}
+
+unsafe extern "win64" fn f_open_file(
+    _: F,
+    path: *const u16,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    let Some(p) = nativ64::handles::name_w(path) else {
+        return E_INVALIDARG;
+    };
+    let host = nativ64::paths::map_read_path(&p);
+    let Ok(c) = std::ffi::CString::new(host.as_os_str().as_encoded_bytes()) else {
+        return E_INVALIDARG;
+    };
+    let fd = libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return from_errno(errno());
+    }
+    let obj = FileObj::create(
+        &FILE_VTBL,
+        iids_for(iid),
+        FileState {
+            fd: AtomicI32::new(fd),
+        },
+    );
+    put(out, obj)
+}
+
+unsafe extern "win64" fn f_status_array(
+    _: F,
+    capacity: u32,
+    _name: *const c_char,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    put(out, StatusObj::create(&STATUS_VTBL, iids_for(iid), entries))
+}
+
+unsafe extern "win64" fn f_set_debug_flags(_: F, _flags: u32) {}
+
+unsafe extern "win64" fn f_set_staging(_: F, _size: u32) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn f_create_queue(
+    _: F,
+    desc: *const QueueDesc,
+    iid: *const Guid,
+    out: Out,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut state = QueueState::default();
+    state.asynchronous = asynchronous();
+    state.pages = page_mode();
+    put(out, QueueObj::create(&QUEUE_VTBL, iids_for(iid), state))
+}
+
+static FACTORY_VTBL: FactoryVtbl = FactoryVtbl {
+    unknown: IUnknownVtbl::new(),
+    unused3: f_unused,
+    open_file: f_open_file,
+    create_status_array: f_status_array,
+    unused6: f_unused,
+    set_debug_flags: f_set_debug_flags,
+    set_staging_buffer_size: f_set_staging,
+    unused9: f_unused,
+    create_queue: f_create_queue,
+    unused11: f_unused,
+    unused12: f_unused,
+    unused13: f_unused,
+    unused14: f_unused,
+    unused15: f_unused,
+};
+
+static FACTORY: OnceLock<usize> = OnceLock::new();
+
+/// The singleton factory; the process keeps its first reference.
+fn factory() -> F {
+    *FACTORY.get_or_init(|| FactoryObj::create(&FACTORY_VTBL, &FACTORY_IIDS, ()) as usize) as F
+}
+
+nativ64::win32! {
+    module "xcrdapi";
+
+    Native fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        *out = std::ptr::null_mut();
+        if iid.is_null() {
+            return E_POINTER;
+        }
+        // The factory answers for its own IIDs only (not for IUnknown on this entry point).
+        if !FACTORY_IIDS.contains(&*iid) {
+            return E_NOINTERFACE;
+        }
+        nativ64::com::query_interface::<FactoryVtbl, ()>(factory(), iid, out as *mut F)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe fn vt<V>(o: *mut c_void) -> &'static V {
+        &**(o as *const &V)
+    }
+
+    /// `Submit`, then waits until the queue's worker has run what it was given.
+    unsafe fn submit(q: Q) {
+        (vt::<QueueVtbl>(q as *mut c_void).submit)(q);
+        wait_idle(q);
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    struct Env {
+        factory: F,
+        queue: Q,
+        status: *mut StatusObj,
+    }
+
+    unsafe fn env() -> Env {
+        let mut f: *mut c_void = std::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(&IID_FACTORY_X, &mut f), S_OK);
+        let factory = f as F;
+        let desc = QueueDesc {
+            source_type: 0,
+            capacity: 64,
+            priority: 0,
+            name: std::ptr::null(),
+            unknown: 1,
+        };
+        let mut q = std::ptr::null_mut();
+        assert_eq!(
+            (vt::<FactoryVtbl>(f).create_queue)(factory, &desc, std::ptr::null(), &mut q),
+            S_OK
+        );
+        let mut s = std::ptr::null_mut();
+        assert_eq!(
+            (vt::<FactoryVtbl>(f).create_status_array)(
+                factory,
+                4,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut s
+            ),
+            S_OK
+        );
+        Env {
+            factory,
+            queue: q as Q,
+            status: s as *mut StatusObj,
+        }
+    }
+
+    fn request(
+        dst: &mut [u8],
+        source: *const c_void,
+        options: u64,
+        offset: u64,
+        size: u32,
+    ) -> Request {
+        Request {
+            options,
+            destination: dst.as_mut_ptr() as *mut c_void,
+            page_offset: 0,
+            destination_size: dst.len() as u32,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 7,
+            name: c"test".as_ptr(),
+        }
+    }
+
+    #[test]
+    fn factory_singleton_and_refs() {
+        unsafe {
+            let mut a: *mut c_void = std::ptr::null_mut();
+            let mut b: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DStorageGetFactory(&IID_FACTORY, &mut a), S_OK);
+            assert_eq!(DStorageGetFactory(&IID_FACTORY_X, &mut b), S_OK);
+            assert_eq!(a, b);
+            let bad = Guid::new(1, 2, 3, [4; 8]);
+            assert_eq!(DStorageGetFactory(&bad, &mut b), E_NOINTERFACE);
+            assert!(b.is_null());
+            assert_eq!(
+                DStorageGetFactory(&IID_FACTORY, std::ptr::null_mut()),
+                E_POINTER
+            );
+            let before = (*(a as F)).ref_count();
+            let v = vt::<FactoryVtbl>(a);
+            assert_eq!((v.unknown.add_ref)(a as F), before + 1);
+            assert_eq!((v.unknown.release)(a as F), before);
+            assert_eq!((v.unused3)(a as F), E_NOTIMPL);
+            assert_eq!((v.set_staging_buffer_size)(a as F, 32 << 20), S_OK);
+            (v.set_debug_flags)(a as F, 1);
+            (v.unknown.release)(a as F);
+        }
+    }
+
+    #[test]
+    fn memory_and_file_requests_complete() {
+        unsafe {
+            let e = env();
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+
+            let path = std::env::temp_dir().join(format!("nativ64-ds-{}.bin", std::process::id()));
+            let data: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+            std::fs::write(&path, &data).unwrap();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                S_OK
+            );
+            let fobj = file as *mut FileObj;
+            let mut info = [0u8; 52];
+            assert_eq!(
+                (vt::<FileVtbl>(file).get_file_information)(fobj, info.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(u32::from_le_bytes(info[40..44].try_into().unwrap()), 5000);
+
+            let src = *b"hello memory";
+            let mut m = [0u8; 16];
+            let mut f = [0u8; 100];
+            let r1 = request(
+                &mut m,
+                src.as_ptr() as *const c_void,
+                OPT_MEMORY_SOURCE,
+                0,
+                12,
+            );
+            let r2 = request(&mut f, file as *const c_void, 0, 4000, 100);
+            (qv.enqueue_request)(e.queue, &r1);
+            (qv.enqueue_request)(e.queue, &r2);
+            (qv.enqueue_status)(e.queue, e.status, 2);
+            assert_eq!((sv.is_complete)(e.status, 2), 0);
+            assert_eq!((sv.get_hresult)(e.status, 2), E_PENDING);
+            assert_eq!((*e.status).ref_count(), 2);
+            submit(e.queue);
+            assert_eq!((sv.is_complete)(e.status, 2), 1);
+            assert_eq!((sv.get_hresult)(e.status, 2), S_OK);
+            assert_eq!((sv.get_hresult)(e.status, 9), E_INVALIDARG);
+            assert_eq!((*e.status).ref_count(), 1);
+            assert_eq!(&m[..12], b"hello memory");
+            assert_eq!(&f[..], &data[4000..4100]);
+
+            // A read past the end of the file fails the next status entry.
+            let mut big = [0u8; 200];
+            let r3 = request(&mut big, file as *const c_void, 0, 4950, 200);
+            (qv.enqueue_request)(e.queue, &r3);
+            (qv.enqueue_status)(e.queue, e.status, 3);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 3), ERROR_HANDLE_EOF);
+
+            // Signals are recorded; events are set.
+            let ev = create_event(None, true, false);
+            (qv.enqueue_signal)(e.queue, 0x1000 as *mut c_void, 5);
+            (qv.enqueue_set_event)(e.queue, ev);
+            submit(e.queue);
+            assert_eq!(signals(e.queue as *mut c_void), vec![(0x1000, 5)]);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0);
+            close_handle(ev);
+
+            // Closed files fail; cancel drops by tag.
+            (vt::<FileVtbl>(file).close)(fobj);
+            (qv.enqueue_request)(e.queue, &r2);
+            (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            (qv.enqueue_request)(e.queue, &r2);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 1), ERROR_INVALID_HANDLE);
+
+            // Close discards what is queued, releasing the status reference.
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.close)(e.queue);
+            assert_eq!((*e.status).ref_count(), 1);
+
+            assert_eq!((vt::<FileVtbl>(file).unknown.release)(fobj), 0);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// A BCPack request's bytes: inflated first into `intermediate_size` bytes when the zlib
+    /// option is set, then handed to the decoder with the BC format of options bits 1..4, which
+    /// fills `destination_size` bytes; data the decoder refuses is `ERROR_INVALID_DATA`.
+    #[test]
+    fn bcpack_is_inflated_then_unpacked() {
+        // A stand-in decoder: each byte of the source twice, plus the format number.
+        fn double(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
+            if out.len() != 2 * source.len() {
+                return false;
+            }
+            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+                o.fill(s.wrapping_add(bc));
+            }
+            true
+        }
+        let log = std::env::temp_dir().join(format!("nativ64-bc-log-{}.tsv", std::process::id()));
+        set_bc_log(&log).unwrap();
+        let packed: Vec<u8> = (0..64u8).collect();
+        let zipped = miniz_oxide::deflate::compress_to_vec_zlib(&packed, 6);
+        let mut dst = vec![0u8; 128];
+        let mut r = request(&mut dst, std::ptr::null(), OPT_ZLIB | 7 << 1, 0, zipped.len() as u32);
+        r.intermediate_size = 64;
+        let out = bc_counted(&r, unpacked(&r, 7, double, zipped.clone())).unwrap();
+        assert_eq!(out.len(), 128);
+        assert_eq!(&out[..4], &[7, 7, 8, 8]);
+        // Without the zlib option the source is the packed data itself.
+        let mut r = request(&mut dst, std::ptr::null(), 3 << 1, 0, 64);
+        assert_eq!(bc_counted(&r, unpacked(&r, 3, double, packed.clone())).unwrap()[126], 63 + 3);
+        // The decoder refuses: invalid data.
+        r.destination_size = 100;
+        assert_eq!(bc_counted(&r, unpacked(&r, 3, double, packed)).unwrap_err(), ERROR_INVALID_DATA);
+        // An inflate that fails is the request's failure, and no line of the list.
+        let mut r = request(&mut dst, std::ptr::null(), OPT_ZLIB | 5 << 1, 0, 4);
+        r.intermediate_size = 64;
+        assert_eq!(unpacked(&r, 5, double, vec![0xff; 4]).unwrap_err(), (ERROR_INVALID_DATA, false));
+        assert_eq!(bc_counted(&r, Err((ERROR_INVALID_DATA, false))).unwrap_err(), ERROR_INVALID_DATA);
+        // Each request has its line in the list: format, sizes, verdict.
+        let listed = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        let line = |format: &str, verdict: &str| {
+            listed.lines().any(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                f.len() == 12 && f[1] == format && f[3] == "-" && f[10] == verdict
+            })
+        };
+        assert!(line("7", "ok") && line("3", "ok") && line("3", "failed"), "{listed}");
+        assert!(!listed.lines().any(|l| l.split('\t').nth(1) == Some("5")), "{listed}");
+    }
+
+    /// A batch whose BCPack reads were unpacked ahead writes each read's bytes to its own
+    /// destination, and a status entry still gets the first failure of the reads before it
+    /// alone.
+    #[test]
+    fn a_batch_unpacked_ahead_writes_and_reports_as_one_run_in_order() {
+        fn double(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
+            if out.len() != 2 * source.len() || source.first() == Some(&0xee) {
+                return false;
+            }
+            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+                o.fill(s.wrapping_add(bc));
+            }
+            true
+        }
+        const PIECE: usize = 48 << 10;
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            (*e.queue).data.decoder = Some(double);
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let path = std::env::temp_dir().join(format!("nativ64-ds-ahead-run-{}.bin", std::process::id()));
+            let mut data = Vec::new();
+            for k in 0..5u8 {
+                data.extend(std::iter::repeat_n(if k == 2 { 0xee } else { 10 + k }, PIECE));
+            }
+            std::fs::write(&path, &data).unwrap();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!((fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file), S_OK);
+            let before = storage_times().ahead;
+            let mut dst: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; 2 * PIECE]).collect();
+            // Reads 0, 1 and 2 (refused), a status entry, reads 3 and 4, a status entry.
+            for k in 0..5usize {
+                let r = request(&mut dst[k], file, 7 << 1, (k * PIECE) as u64, PIECE as u32);
+                (qv.enqueue_request)(e.queue, &r);
+                if k == 2 || k == 4 {
+                    (qv.enqueue_status)(e.queue, e.status, (k / 2 - 1) as u32);
+                }
+            }
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), ERROR_INVALID_DATA);
+            assert_eq!((sv.get_hresult)(e.status, 1), S_OK);
+            for k in [0usize, 1, 3, 4] {
+                assert!(dst[k].iter().all(|&b| b == 10 + k as u8 + 7), "read {k}");
+            }
+            assert!(dst[2].iter().all(|&b| b == 0), "the refused read wrote nothing");
+            let after = storage_times().ahead;
+            assert!(after[0] >= before[0] + 5 && after[1] > before[1], "{before:?} {after:?}");
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// A batch's BCPack reads of files are unpacked ahead of their turn on several threads,
+    /// each one's bytes at its own command's place; a memory source, a read without a BC
+    /// format and the other commands are left for their turn; data the decoder refuses is that
+    /// read's failure alone. A lone request, one thread, or too few bytes: nothing ahead.
+    #[test]
+    fn bcpack_file_reads_are_unpacked_ahead_in_their_places() {
+        // A stand-in decoder: each source byte twice, plus the format; refuses a source of 0xee.
+        fn double(bc: u8, source: &[u8], out: &mut [u8]) -> bool {
+            if out.len() != 2 * source.len() || source.first() == Some(&0xee) {
+                return false;
+            }
+            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+                o.fill(s.wrapping_add(bc));
+            }
+            true
+        }
+        const PIECE: usize = 16 << 10;
+        unsafe {
+            let e = env();
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let path = std::env::temp_dir().join(format!("nativ64-ds-ahead-{}.bin", std::process::id()));
+            // Piece k holds the byte k; piece 5 is the one the decoder refuses.
+            let mut data = Vec::new();
+            for k in 0..12u8 {
+                data.extend(std::iter::repeat_n(if k == 5 { 0xee } else { k }, PIECE));
+            }
+            std::fs::write(&path, &data).unwrap();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!((fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file), S_OK);
+            let mut dst = vec![0u8; 2 * PIECE];
+            let read = |k: usize, options: u64, source: *const c_void, dst: &mut [u8]| {
+                Some(Command::Read(
+                    request(dst, source, options, (k * PIECE) as u64, PIECE as u32),
+                    String::new(),
+                    None,
+                    Held::default(),
+                ))
+            };
+            let memory = vec![9u8; PIECE];
+            let mut cmds: Vec<Option<Command>> = Vec::new();
+            for k in 0..12usize {
+                cmds.push(read(k, ((1 + k as u64 % 7) << 1) | OPT_PAGE_DESTINATION, file, &mut dst));
+                if k == 3 {
+                    // Between them: an event, a plain read, a BCPack read of memory.
+                    cmds.push(Some(Command::Event(0)));
+                    cmds.push(read(0, 0, file, &mut dst));
+                    cmds.push(read(0, OPT_MEMORY_SOURCE | 7 << 1, memory.as_ptr().cast(), &mut dst));
+                }
+            }
+            let places = |ahead: &[Option<Unpacked>]| -> Vec<usize> {
+                ahead.iter().enumerate().filter(|(_, a)| a.is_some()).map(|(at, _)| at).collect()
+            };
+            let mut ahead: Vec<Option<Unpacked>> = Vec::new();
+            ahead.resize_with(cmds.len(), || None);
+            // One thread: as before, nothing ahead. From the last read on: a lone request.
+            unpack_ahead(&cmds, 0, &mut ahead, double, 1);
+            unpack_ahead(&cmds, cmds.len() - 1, &mut ahead, double, 4);
+            assert_eq!(places(&ahead), [0usize; 0]);
+            // From the third command on: every BCPack file read from there, none before.
+            unpack_ahead(&cmds, 2, &mut ahead, double, 4);
+            assert_eq!(places(&ahead), [2, 3, 7, 8, 9, 10, 11, 12, 13, 14]);
+            for (at, k) in [(2usize, 2u8), (3, 3), (7, 4), (9, 6), (14, 11)] {
+                let bc = 1 + k % 7;
+                let out = ahead[at].as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(out.len(), 2 * PIECE, "piece {k}");
+                assert!(out.iter().all(|&b| b == k + bc), "piece {k} at command {at}");
+            }
+            assert_eq!(ahead[8], Some(Err((ERROR_INVALID_DATA, true))), "the refused piece");
+            // Too few bytes to be worth threads: nothing ahead.
+            let small: Vec<Option<Command>> =
+                (0..2).map(|k| read(k, (7 << 1) | OPT_PAGE_DESTINATION, file, &mut dst[..2 * 1024])).collect();
+            let small: Vec<Option<Command>> = small
+                .into_iter()
+                .map(|c| match c {
+                    Some(Command::Read(mut r, n, l, h)) => {
+                        r.source_size = 1024;
+                        Some(Command::Read(r, n, l, h))
+                    }
+                    c => c,
+                })
+                .collect();
+            let mut none: Vec<Option<Unpacked>> = vec![None, None];
+            unpack_ahead(&small, 0, &mut none, double, 4);
+            assert_eq!(places(&none), [0usize; 0]);
+            let times = storage_times();
+            assert!(times.ahead[0] >= 10 && times.ahead[1] >= 1 && times.unpack_us > 0, "{times:?}");
+            (vt::<FileVtbl>(file).close)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_file_and_unsupported_bcpack() {
+        unsafe {
+            let e = env();
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let mut file: *mut c_void = std::ptr::dangling_mut::<c_void>();
+            let w = wide("/nonexistent-nativ64/none.bin");
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                ERROR_FILE_NOT_FOUND
+            );
+            assert!(file.is_null());
+
+            let ev = (qv.get_error_event)(e.queue);
+            assert_ne!(nativ64::handles::wait(&[ev], false, 0), 0);
+            let src = [0u8; 8];
+            let mut d = [0u8; 8];
+            let r = request(
+                &mut d,
+                src.as_ptr() as *const c_void,
+                OPT_MEMORY_SOURCE | 2,
+                0,
+                8,
+            );
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), E_NOTIMPL);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0);
+            let mut rec = [0u8; ERROR_RECORD_SIZE];
+            (qv.retrieve_error_record)(e.queue, rec.as_mut_ptr());
+            assert_eq!(u32::from_le_bytes(rec[0..4].try_into().unwrap()), 1);
+            assert_eq!(i32::from_le_bytes(rec[4..8].try_into().unwrap()), E_NOTIMPL);
+            assert_eq!(&rec[12..16], b"test");
+            assert_ne!(nativ64::handles::wait(&[ev], false, 0), 0);
+
+            // Destination too small.
+            let mut tiny = [0u8; 4];
+            let r = request(
+                &mut tiny,
+                src.as_ptr() as *const c_void,
+                OPT_MEMORY_SOURCE,
+                0,
+                8,
+            );
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 1), ERROR_INSUFFICIENT_BUFFER);
+        }
+    }
+
+    /// Submits one request followed by a status entry and returns that entry's HRESULT.
+    unsafe fn run_one(r: &Request) -> HRESULT {
+        let e = env();
+        let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+        let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+        (qv.enqueue_request)(e.queue, r);
+        (qv.enqueue_status)(e.queue, e.status, 0);
+        submit(e.queue);
+        (sv.get_hresult)(e.status, 0)
+    }
+
+    static WRITES: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+    /// A destination whose write waits in the hook until [`GATE`] is set back to 0.
+    static GATE: AtomicUsize = AtomicUsize::new(0);
+
+    /// The tests' kernel-write hook (one for all, as tests run in parallel): records the
+    /// call, and holds a write to the [`GATE`] destination.
+    fn kernel_write_hook(at: usize, len: usize, done: bool) {
+        WRITES.lock().unwrap().push((at, len, done));
+        while !done && at != 0 && GATE.load(Ordering::Acquire) == at {
+            std::thread::yield_now();
+        }
+    }
+
+    /// The kernel-write hook calls for ranges starting inside `dst` (other tests run in
+    /// parallel with the same hook).
+    fn writes_in(dst: &[u8]) -> Vec<(usize, usize, bool)> {
+        let at = dst.as_ptr() as usize;
+        WRITES
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .filter(|w| (at..at + dst.len().max(1)).contains(&w.0))
+            .collect()
+    }
+
+    #[test]
+    fn destination_writes_are_bracketed_by_the_kernel_write_hook() {
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        unsafe {
+            // memory source, plain
+            let src = *b"bracketed";
+            let mut m = [0u8; 32];
+            let r = request(&mut m, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 9);
+            assert_eq!(run_one(&r), S_OK);
+            let at = m.as_ptr() as usize;
+            assert_eq!(writes_in(&m), vec![(at, 9, false), (at, 9, true)]);
+            assert_eq!(&m[..9], b"bracketed");
+            // file source (`pread` into the destination)
+            let path =
+                std::env::temp_dir().join(format!("nativ64-ds-kw-{}.bin", std::process::id()));
+            std::fs::write(&path, [5u8; 64]).unwrap();
+            let e = env();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                S_OK
+            );
+            let mut f = [0u8; 48];
+            let r = request(&mut f, file as *const c_void, 0, 8, 40);
+            assert_eq!(run_one(&r), S_OK);
+            let at = f.as_ptr() as usize;
+            assert_eq!(writes_in(&f), vec![(at, 40, false), (at, 40, true)]);
+            assert!(f[..40].iter().all(|&b| b == 5));
+            // zlib: the whole destination may be written
+            let data = [3u8; 100];
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+            let mut z = [0u8; 128];
+            let r = request(
+                &mut z,
+                packed.as_ptr().cast(),
+                OPT_MEMORY_SOURCE | OPT_ZLIB,
+                0,
+                packed.len() as u32,
+            );
+            assert_eq!(run_one(&r), S_OK);
+            let at = z.as_ptr() as usize;
+            assert_eq!(writes_in(&z), vec![(at, 128, false), (at, 128, true)]);
+            // a failing read is bracketed too (past the end of the file)
+            let mut g = [0u8; 200];
+            let r = request(&mut g, file as *const c_void, 0, 0, 200);
+            assert_eq!(run_one(&r), ERROR_HANDLE_EOF);
+            let at = g.as_ptr() as usize;
+            assert_eq!(writes_in(&g), vec![(at, 200, false), (at, 200, true)]);
+            (vt::<FileVtbl>(file).unknown.release)(file as *mut FileObj);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn submit_returns_at_once_and_batches_complete_in_order() {
+        let _serial = serial();
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let src = *b"first second";
+            let mut a = [0u8; 8];
+            let mut b = [0u8; 8];
+            let held = a.as_ptr() as usize;
+            GATE.store(held, Ordering::Release);
+            let ra = request(&mut a, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 5);
+            let rb = request(&mut b, src[6..].as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 6);
+            let ev = create_event(None, true, false);
+            (qv.enqueue_request)(e.queue, &ra);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.submit)(e.queue);
+            (qv.enqueue_request)(e.queue, &rb);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            (qv.enqueue_set_event)(e.queue, ev);
+            (qv.submit)(e.queue);
+            // the worker waits in the first write: both submits came back, nothing is done
+            while !WRITES.lock().unwrap().contains(&(held, 5, false)) {
+                std::thread::yield_now();
+            }
+            assert_eq!((sv.get_hresult)(e.status, 0), E_PENDING);
+            assert_eq!((sv.get_hresult)(e.status, 1), E_PENDING);
+            assert_ne!(nativ64::handles::wait(&[ev], false, 0), 0);
+            assert_eq!(b, [0; 8]);
+            // the queue's reference of each batch (the second waits behind the first)
+            assert_eq!((*e.queue).ref_count(), 3);
+            // close waits for both batches
+            let open = std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                GATE.store(0, Ordering::Release);
+            });
+            (qv.close)(e.queue);
+            assert_eq!(&a[..5], b"first");
+            assert_eq!(&b[..6], b"second");
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            assert_eq!((sv.get_hresult)(e.status, 1), S_OK);
+            assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0);
+            let at_b = b.as_ptr() as usize;
+            let order: Vec<_> = WRITES
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|w| w.0 == held || w.0 == at_b)
+                .copied()
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (held, 5, false),
+                    (held, 5, true),
+                    (at_b, 6, false),
+                    (at_b, 6, true)
+                ]
+            );
+            open.join().unwrap();
+            close_handle(ev);
+            assert_eq!((*e.queue).ref_count(), 1);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn a_synchronous_queue_runs_its_commands_in_submit() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let src = *b"inline";
+            let mut d = [0u8; 6];
+            let r = request(&mut d, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 6);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.submit)(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            assert_eq!(&d, b"inline");
+            assert!((*e.queue).data.worker.get().is_none());
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+        }
+    }
+
+    #[test]
+    fn a_read_keeps_its_file_until_it_has_run() {
+        unsafe {
+            let e = env();
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let path =
+                std::env::temp_dir().join(format!("nativ64-ds-ref-{}.bin", std::process::id()));
+            std::fs::write(&path, b"kept open").unwrap();
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                S_OK
+            );
+            let fobj = file as *mut FileObj;
+            let mut d = [0u8; 9];
+            let r = request(&mut d, file as *const c_void, 0, 0, 9);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            assert_eq!((*fobj).ref_count(), 2);
+            // the title lets go of the file before the read has run
+            assert_eq!((vt::<FileVtbl>(file).unknown.release)(fobj), 1);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            assert_eq!(&d, b"kept open");
+            // a cancelled read, and one dropped by close, let go of the file too
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                S_OK
+            );
+            let fobj = file as *mut FileObj;
+            let r = request(&mut d, file as *const c_void, 0, 0, 9);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_request)(e.queue, &r);
+            assert_eq!((*fobj).ref_count(), 3);
+            (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
+            assert_eq!((*fobj).ref_count(), 1);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.close)(e.queue);
+            assert_eq!((*fobj).ref_count(), 1);
+            assert_eq!((vt::<FileVtbl>(file).unknown.release)(fobj), 0);
+            std::fs::remove_file(path).unwrap();
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn zlib_to_unmapped_pages_is_visible_when_mapped() {
+        use crate::xmem::*;
+        let _serial = serial();
+        let bytes = *b"page boundary";
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 6);
+        unsafe {
+            let mut pages = [0usize; 2];
+            let mut count = 2;
+            assert_eq!(
+                XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+                1
+            );
+            pages.reverse();
+            let mut r = request(
+                &mut [],
+                packed.as_ptr().cast(),
+                OPT_MEMORY_SOURCE | OPT_PAGE_DESTINATION | OPT_ZLIB,
+                0,
+                packed.len() as u32,
+            );
+            r.destination_size = 64;
+            r.destination = pages.as_mut_ptr().cast();
+            r.page_offset = (PHYSICAL_PAGE - 4) as u64;
+            assert_eq!(run_one(&r), S_OK);
+            let base = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PHYSICAL_PAGE, 0x2000, 3, 4);
+            assert!(!base.is_null());
+            assert_eq!(XMemMapPhysicalPages(base, 2, pages.as_ptr()), base);
+            let dst = std::slice::from_raw_parts(
+                base.cast::<u8>().add(PHYSICAL_PAGE - 5),
+                bytes.len() + 2,
+            );
+            assert_eq!(dst[0], 0);
+            assert_eq!(&dst[1..1 + bytes.len()], &bytes);
+            assert_eq!(dst[bytes.len() + 1], 0);
+            assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+            nativ64::api_ms_win_core_memory::release(base as usize).unwrap();
+        }
+    }
+
+    /// Serializes the tests that read the page-list counters exactly or hold [`GATE`].
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How the page-list counters moved since `before`: requests, enqueue→submit,
+    /// submit→read, enqueue→read, on a stack, without a Submit copy.
+    fn moved(before: PageListCounts) -> [u64; 6] {
+        let a = page_list_counts();
+        [
+            a.requests - before.requests,
+            a.enqueue_submit - before.enqueue_submit,
+            a.submit_read - before.submit_read,
+            a.enqueue_read - before.enqueue_read,
+            a.on_stack - before.on_stack,
+            a.no_submit - before.no_submit,
+        ]
+    }
+
+    /// `n` physical pages (their numbers) and a reservation that shows them, for looking at
+    /// what a page-destination read wrote.
+    unsafe fn pages_shown(n: usize) -> (Vec<usize>, *mut u8) {
+        use crate::xmem::*;
+        let mut pages = vec![0usize; n];
+        let mut count = n;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), n * PHYSICAL_PAGE, 0x2000, 3, 4);
+        assert!(!base.is_null());
+        assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
+        (pages, base.cast())
+    }
+
+    unsafe fn free_shown(pages: &[usize], base: *mut u8) {
+        use crate::xmem::*;
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        nativ64::api_ms_win_core_memory::release(base as usize).unwrap();
+    }
+
+    const SRC: &[u8; 14] = b"three versions";
+
+    /// Which of the shown pages hold [`SRC`] at offset 100 (the others must be all zeros).
+    unsafe fn landed(base: *mut u8, n: usize) -> Vec<bool> {
+        use crate::xmem::PHYSICAL_PAGE;
+        (0..n)
+            .map(|i| {
+                let at = std::slice::from_raw_parts(base.add(i * PHYSICAL_PAGE + 100), SRC.len());
+                assert!(at == SRC || at.iter().all(|&b| b == 0), "page {i} holds other bytes");
+                at == SRC
+            })
+            .collect()
+    }
+
+    /// A one-page read of [`SRC`] to the page `list` names, at offset 100.
+    fn page_request(list: &mut [usize]) -> Request {
+        let mut r = request(&mut [], SRC.as_ptr().cast(), OPT_MEMORY_SOURCE | OPT_PAGE_DESTINATION, 0, SRC.len() as u32);
+        r.destination = list.as_mut_ptr().cast();
+        r.destination_size = crate::xmem::PHYSICAL_PAGE as u32;
+        r.page_offset = 100;
+        r
+    }
+
+    /// A page-destination read whose list names page 0 at the enqueue, page 1 at `Submit` and
+    /// page 2 when the read runs (a gated read ahead of it holds the queue's thread after
+    /// `Submit`). Returns which pages got the bytes, and how the counters moved.
+    unsafe fn three_versions(mode: PageMode) -> (Vec<bool>, [u64; 6]) {
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        let (pages, base) = pages_shown(3);
+        let e = env();
+        (*e.queue).data.asynchronous = true;
+        (*e.queue).data.pages = mode;
+        let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+        let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+        let mut list = [pages[0]];
+        let r = page_request(&mut list);
+        let hsrc = [1u8; 4];
+        let mut held = [0u8; 4];
+        let held_at = held.as_ptr() as usize;
+        let h = request(&mut held, hsrc.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 4);
+        let before = page_list_counts();
+        GATE.store(held_at, Ordering::Release);
+        (qv.enqueue_request)(e.queue, &h);
+        (qv.enqueue_request)(e.queue, &r);
+        (qv.enqueue_status)(e.queue, e.status, 0);
+        // The title fills the list after the enqueue, then reuses it after Submit.
+        std::ptr::write_volatile(&mut list[0], pages[1]);
+        (qv.submit)(e.queue);
+        while !WRITES.lock().unwrap().contains(&(held_at, 4, false)) {
+            std::thread::yield_now();
+        }
+        std::ptr::write_volatile(&mut list[0], pages[2]);
+        GATE.store(0, Ordering::Release);
+        wait_idle(e.queue);
+        assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+        assert_eq!(held, hsrc);
+        let got = landed(base, 3);
+        let counts = moved(before);
+        assert_eq!((qv.unknown.release)(e.queue), 0);
+        assert_eq!((sv.unknown.release)(e.status), 0);
+        free_shown(&pages, base);
+        (got, counts)
+    }
+
+    #[test]
+    fn the_page_mode_defaults_to_read_and_parses_its_names() {
+        assert_eq!(PageMode::default(), PageMode::Read);
+        assert_eq!(QueueState::default().pages, PageMode::Read);
+        for m in [PageMode::Read, PageMode::Submit, PageMode::Enqueue] {
+            assert_eq!(PageMode::parse(m.name()), Some(m));
+        }
+        assert_eq!(PageMode::parse("Submit"), None);
+        assert_eq!(PageMode::parse(""), None);
+    }
+
+    /// The default: the list as it is in title memory when the read runs.
+    #[test]
+    fn the_default_mode_writes_the_pages_the_list_names_when_the_read_runs() {
+        let _serial = serial();
+        let (got, _) = unsafe { three_versions(PageMode::default()) };
+        assert_eq!(got, [false, false, true], "not the page named when the read ran");
+    }
+
+    /// `submit`: the list as copied by `Submit`, though it changed before the read ran.
+    #[test]
+    fn submit_mode_writes_the_pages_named_at_submit() {
+        let _serial = serial();
+        let (got, _) = unsafe { three_versions(PageMode::Submit) };
+        assert_eq!(got, [false, true, false], "not the page named at Submit");
+    }
+
+    /// `enqueue`: the list as copied by `EnqueueRequest`, though it changed after.
+    #[test]
+    fn a_page_list_changed_after_the_enqueue_writes_the_pages_named_at_the_enqueue() {
+        let _serial = serial();
+        let (got, _) = unsafe { three_versions(PageMode::Enqueue) };
+        assert_eq!(got, [true, false, false], "not the page named at the enqueue");
+    }
+
+    /// Every pair of versions that differs is counted, whatever the mode; an unchanged list
+    /// counts as a request only.
+    #[test]
+    fn the_page_list_counters_compare_the_three_versions() {
+        let _serial = serial();
+        for mode in [PageMode::Read, PageMode::Submit, PageMode::Enqueue] {
+            let (_, counts) = unsafe { three_versions(mode) };
+            assert_eq!(counts, [1, 1, 1, 1, 0, 0], "{mode:?}");
+        }
+        unsafe {
+            let (pages, base) = pages_shown(1);
+            let mut list = [pages[0]];
+            let r = page_request(&mut list);
+            let before = page_list_counts();
+            assert_eq!(run_one(&r), S_OK);
+            assert_eq!(moved(before), [1, 0, 0, 0, 0, 0], "an unchanged list");
+            assert_eq!(landed(base, 1), [true]);
+            free_shown(&pages, base);
+        }
+        // Only enqueue→submit (changed before Submit): the read sees the Submit version.
+        unsafe {
+            let (pages, base) = pages_shown(2);
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let mut list = [pages[0]];
+            let r = page_request(&mut list);
+            let before = page_list_counts();
+            (qv.enqueue_request)(e.queue, &r);
+            std::ptr::write_volatile(&mut list[0], pages[1]);
+            submit(e.queue);
+            assert_eq!(moved(before), [1, 1, 0, 1, 0, 0]);
+            assert_eq!(landed(base, 2), [false, true]);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            free_shown(&pages, base);
+        }
+    }
+
+    /// A read run without `Submit` has no Submit copy: counted as such, no panic, and
+    /// `submit` mode falls back to the list in place.
+    #[test]
+    fn a_read_run_without_submit_is_counted_and_uses_the_list_in_place() {
+        let _serial = serial();
+        for (mode, want) in [
+            (PageMode::Read, [false, true]),
+            (PageMode::Submit, [false, true]),
+            (PageMode::Enqueue, [true, false]),
+        ] {
+            unsafe {
+                let (pages, base) = pages_shown(2);
+                let e = env();
+                (*e.queue).data.pages = mode;
+                let mut list = [pages[0]];
+                let r = page_request(&mut list);
+                let l = PageList::at_enqueue(&r);
+                assert!(l.is_some());
+                std::ptr::write_volatile(&mut list[0], pages[1]);
+                let before = page_list_counts();
+                run(e.queue, vec![Command::Read(r, "no submit".into(), l, Held::default())]);
+                assert_eq!(moved(before), [1, 0, 0, 1, 0, 1], "{mode:?}");
+                assert_eq!(landed(base, 2), want, "{mode:?}");
+                assert_eq!((vt::<QueueVtbl>(e.queue as *mut c_void).unknown.release)(e.queue), 0);
+                free_shown(&pages, base);
+            }
+        }
+    }
+
+    /// A list on the enqueuing thread's stack (its TEB's bounds, through GS) is counted as such;
+    /// a host thread has no TEB, and its lists are not.
+    #[test]
+    fn a_page_list_on_the_enqueuing_threads_stack_is_counted() {
+        use crate::xmem::*;
+        assert_eq!(stack_bounds(), None, "a host thread has no TEB");
+        let _serial = serial();
+        unsafe {
+            let (pages, base) = pages_shown(2);
+            let [first, second] = [pages[0], pages[1]];
+            let e = env();
+            let q = e.queue as usize;
+            let before = page_list_counts();
+            std::thread::spawn(move || {
+                // A stand-in TEB (NT_TIB: StackBase at 8, StackLimit at 0x10) around this
+                // thread's stack, in GS as on a title thread.
+                let mut list = [first, second];
+                let here = list.as_ptr() as usize;
+                let tib: Box<[usize; 8]> = Box::new([0, here + (1 << 20), here - (1 << 20), 0, 0, 0, 0, 0]);
+                const ARCH_SET_GS: libc::c_int = 0x1001;
+                assert_eq!(libc::syscall(libc::SYS_arch_prctl, ARCH_SET_GS, tib.as_ptr() as usize), 0);
+                assert_eq!(stack_bounds(), Some((here - (1 << 20), here + (1 << 20))));
+                let src = [7u8; 16];
+                let mut r = request(&mut [], src.as_ptr().cast(), OPT_MEMORY_SOURCE | OPT_PAGE_DESTINATION, 0, 16);
+                r.destination = list.as_mut_ptr().cast();
+                r.destination_size = (2 * PHYSICAL_PAGE) as u32;
+                r.page_offset = (PHYSICAL_PAGE - 8) as u64;
+                let q = q as Q;
+                (vt::<QueueVtbl>(q as *mut c_void).enqueue_request)(q, &r);
+                assert_eq!(libc::syscall(libc::SYS_arch_prctl, ARCH_SET_GS, 0usize), 0);
+                submit(q);
+                drop(tib);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(moved(before), [1, 0, 0, 0, 1, 0], "the list on the stack was not counted");
+            let shown = std::slice::from_raw_parts(base.add(PHYSICAL_PAGE - 8), 16);
+            assert_eq!(shown, &[7u8; 16], "the read across both pages");
+            assert_eq!((vt::<QueueVtbl>(e.queue as *mut c_void).unknown.release)(e.queue), 0);
+            free_shown(&pages, base);
+        }
+    }
+
+    // ------------------------------------------------------------ destination hooks
+
+    /// A range a test placed ([`placed`]): what the tests' destination hook answers for a
+    /// destination that starts in it, and the status entry its token looks at in `ended`.
+    struct Placed {
+        at: usize,
+        len: usize,
+        place: Place,
+        status: usize,
+        index: u32,
+    }
+
+    /// The ranges the tests placed. Any other range is the title's, with no token, so the
+    /// other tests see what they saw without hooks.
+    static PLACES: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
+    /// Each `ended` call with a token: its destination, `ok`, the status entry it looked at as
+    /// it was then, and the thread it ran on.
+    static ENDED: Mutex<Vec<(usize, bool, HRESULT, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+    /// The destinations of the tokens dropped.
+    static DROPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// The tests' token: dropping it is recorded in [`DROPPED`].
+    struct Token {
+        at: usize,
+        status: usize,
+        index: u32,
+    }
+
+    impl Drop for Token {
+        fn drop(&mut self) {
+            DROPPED.lock().unwrap().push(self.at);
+        }
+    }
+
+    fn test_enqueue(at: usize, _len: usize) -> (Place, Option<Kept>) {
+        let places = PLACES.lock().unwrap();
+        match places.iter().find(|p| (p.at..p.at + p.len).contains(&at)) {
+            Some(p) => (p.place, Some(Box::new(Token { at, status: p.status, index: p.index }))),
+            None => (Place::Title, None),
+        }
+    }
+
+    fn test_ended(kept: Option<Kept>, ok: bool) {
+        let Some(kept) = kept else { return };
+        let token = kept.downcast::<Token>().expect("the tests' token");
+        let entry = if token.status == 0 {
+            S_OK
+        } else {
+            // SAFETY: the test holds its status array until the queue has run.
+            unsafe {
+                let entries: &Vec<AtomicI32> = &(*(token.status as *mut StatusObj)).data;
+                entries[token.index as usize].load(Ordering::Acquire)
+            }
+        };
+        ENDED.lock().unwrap().push((token.at, ok, entry, std::thread::current().id()));
+    }
+
+    /// Places `dst` for the tests' destination hook (set once for the process) until the
+    /// returned value is dropped; `status`: the entry the token looks at when it ends.
+    fn placed(dst: &[u8], place: Place, status: Option<(*mut StatusObj, u32)>) -> impl Drop {
+        let _ = set_destination_hooks(DestinationHooks { enqueue: test_enqueue, ended: test_ended });
+        let at = dst.as_ptr() as usize;
+        let (status, index) = status.map_or((0, 0), |(s, i)| (s as usize, i));
+        PLACES.lock().unwrap().push(Placed { at, len: dst.len().max(1), place, status, index });
+        struct Unplace(usize);
+        impl Drop for Unplace {
+            fn drop(&mut self) {
+                PLACES.lock().unwrap().retain(|p| p.at != self.0);
+            }
+        }
+        Unplace(at)
+    }
+
+    /// The `ended` calls for destinations inside `dst`.
+    fn ended_in(dst: &[u8]) -> Vec<(usize, bool, HRESULT, std::thread::ThreadId)> {
+        let at = dst.as_ptr() as usize;
+        ENDED.lock().unwrap().iter().copied().filter(|e| (at..at + dst.len()).contains(&e.0)).collect()
+    }
+
+    /// The dropped tokens of destinations inside `dst`.
+    fn dropped_in(dst: &[u8]) -> Vec<usize> {
+        let at = dst.as_ptr() as usize;
+        DROPPED.lock().unwrap().iter().copied().filter(|d| (at..at + dst.len()).contains(d)).collect()
+    }
+
+    /// `Own`: the bytes land and the kernel-write hook hears nothing of them; `Title`: the
+    /// write is bracketed as without hooks. Both tokens come back to `ended` with `ok`.
+    #[test]
+    fn an_own_destination_is_written_with_nothing_announced() {
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        unsafe {
+            let mut own = vec![0u8; 64];
+            let mut title = vec![0u8; 16];
+            let _own = placed(&own, Place::Own, None);
+            let _title = placed(&title, Place::Title, None);
+            let src = *b"renderer's own";
+            let r = request(&mut own[..16], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 14);
+            assert_eq!(run_one(&r), S_OK);
+            assert_eq!(&own[..14], b"renderer's own");
+            // zlib into the renderer's memory: inflated in place, nothing announced either
+            let data = [4u8; 40];
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+            let r = request(&mut own[16..], packed.as_ptr().cast(), OPT_MEMORY_SOURCE | OPT_ZLIB, 0, packed.len() as u32);
+            assert_eq!(run_one(&r), S_OK);
+            assert_eq!(&own[16..56], &data);
+            assert_eq!(writes_in(&own), vec![]);
+            let at = own.as_ptr() as usize;
+            let ended: Vec<_> = ended_in(&own).iter().map(|e| (e.0, e.1)).collect();
+            assert_eq!(ended, [(at, true), (at + 16, true)]);
+            assert_eq!(dropped_in(&own), [at, at + 16]);
+
+            let r = request(&mut title, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 5);
+            assert_eq!(run_one(&r), S_OK);
+            assert_eq!(&title[..5], b"rende");
+            let at = title.as_ptr() as usize;
+            assert_eq!(writes_in(&title), vec![(at, 5, false), (at, 5, true)]);
+            assert_eq!(ended_in(&title).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(at, true)]);
+        }
+    }
+
+    /// `Refused`: nothing is read or written, the request fails with `E_INVALIDARG` in its
+    /// status entry and the error record, and `ended` hears `ok` false.
+    #[test]
+    fn a_refused_destination_fails_the_request_and_its_status_entry() {
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        unsafe {
+            let mut d = vec![0u8; 8];
+            let _placed = placed(&d, Place::Refused, None);
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let src = [9u8; 8];
+            let r = request(&mut d, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 8);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), E_INVALIDARG);
+            let mut rec = [0u8; ERROR_RECORD_SIZE];
+            (qv.retrieve_error_record)(e.queue, rec.as_mut_ptr());
+            assert_eq!(i32::from_le_bytes(rec[4..8].try_into().unwrap()), E_INVALIDARG);
+            assert_eq!(d, [0u8; 8]);
+            assert_eq!(writes_in(&d), vec![]);
+            let at = d.as_ptr() as usize;
+            assert_eq!(ended_in(&d).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(at, false)]);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+        }
+    }
+
+    /// `ended` runs on the queue's thread after its read and before the status entry after
+    /// that read is written (it sees the entry still pending), with `ok` as the read went.
+    #[test]
+    fn ended_runs_before_the_status_entry_after_its_read() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let mut d = vec![0u8; 64];
+            let _first = placed(&d[..32], Place::Title, Some((e.status, 0)));
+            let _second = placed(&d[32..], Place::Own, Some((e.status, 1)));
+            let src = *b"before the status";
+            let ra = request(&mut d[..32], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 17);
+            // too big for its destination: fails
+            let rb = request(&mut d[32..40], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 17);
+            (qv.enqueue_request)(e.queue, &ra);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.enqueue_request)(e.queue, &rb);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            submit(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            assert_eq!((sv.get_hresult)(e.status, 1), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(&d[..17], b"before the status");
+            let at = d.as_ptr() as usize;
+            let ended = ended_in(&d);
+            let seen: Vec<_> = ended.iter().map(|e| (e.0, e.1, e.2)).collect();
+            assert_eq!(seen, [(at, true, E_PENDING), (at + 32, false, E_PENDING)]);
+            let here = std::thread::current().id();
+            assert!(ended.iter().all(|e| e.3 != here), "on the queue's thread");
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+        }
+    }
+
+    /// A read dropped unrun (cancelled, dropped by `Close`, enqueued on a closed queue) drops
+    /// its token once and `ended` hears nothing of it.
+    #[test]
+    fn a_read_dropped_unrun_drops_its_token_without_ended() {
+        unsafe {
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let mut d = vec![0u8; 96];
+            let _placed = placed(&d, Place::Own, None);
+            let src = [3u8; 32];
+            let at = d.as_ptr() as usize;
+            let cancelled = request(&mut d[..32], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            let closed = request(&mut d[32..64], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            let late = request(&mut d[64..], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            (qv.enqueue_request)(e.queue, &cancelled);
+            assert_eq!(dropped_in(&d), [0usize; 0]);
+            (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
+            assert_eq!(dropped_in(&d), [at]);
+            (qv.enqueue_request)(e.queue, &closed);
+            (qv.close)(e.queue);
+            assert_eq!(dropped_in(&d), [at, at + 32]);
+            (qv.enqueue_request)(e.queue, &late);
+            assert_eq!(dropped_in(&d), [at, at + 32, at + 64]);
+            assert_eq!(ended_in(&d), vec![]);
+            assert_eq!(d, [0u8; 96], "nothing ran");
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
+        }
+    }
+
+    /// larp's `cancelling_a_queue_leaves_an_overlapping_running_read_protected`: a range is in
+    /// flight from its read's enqueue until the read has run, its queue was closed or the read
+    /// cancelled; another queue's running read of the same range keeps it in flight.
+    #[test]
+    fn destination_in_flight_over_enqueue_run_cancel_and_close() {
+        let _serial = serial();
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        unsafe {
+            let (a, b) = (env(), env());
+            (*a.queue).data.asynchronous = true;
+            let (qa, qb) = (vt::<QueueVtbl>(a.queue as *mut c_void), vt::<QueueVtbl>(b.queue as *mut c_void));
+            let mut bytes = vec![0u8; 96];
+            let source = [1u8; 32];
+            let at = bytes.as_ptr() as usize;
+            let r = request(&mut bytes[..32], source.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            let r64 = request(&mut bytes[64..], source.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            assert!(!destination_in_flight(at, 96));
+            (qa.enqueue_request)(a.queue, &r);
+            (qb.enqueue_request)(b.queue, &r);
+            (qb.enqueue_request)(b.queue, &r64);
+            assert!(destination_in_flight(at + 64, 32));
+            assert!(!destination_in_flight(at + 32, 32), "between the two");
+            // a's read runs and waits in its write
+            GATE.store(at, Ordering::Release);
+            (qa.submit)(a.queue);
+            while !WRITES.lock().unwrap().contains(&(at, 32, false)) {
+                std::thread::yield_now();
+            }
+            assert!(destination_in_flight(at, 32));
+            (qb.close)(b.queue);
+            assert!(!destination_in_flight(at + 64, 32));
+            assert!(destination_in_flight(at + 31, 1), "a's running read");
+            GATE.store(0, Ordering::Release);
+            wait_idle(a.queue);
+            assert!(!destination_in_flight(at, 32));
+            assert_eq!(&bytes[..32], &source);
+            // cancelled
+            (qa.enqueue_request)(a.queue, &r);
+            assert!(destination_in_flight(at, 1));
+            (qa.cancel_requests_with_tag)(a.queue, u64::MAX, 7);
+            assert!(!destination_in_flight(at, 96));
+            // a page destination is not indexed
+            let mut list = [0usize; 1];
+            let p = page_request(&mut list);
+            (qa.enqueue_request)(a.queue, &p);
+            assert!(!destination_in_flight(list.as_ptr() as usize, 8));
+            (qa.close)(a.queue);
+            for e in [a, b] {
+                assert_eq!((vt::<QueueVtbl>(e.queue as *mut c_void).unknown.release)(e.queue), 0);
+                assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
+            }
+        }
+    }
+
+    /// Page destinations are served as without hooks (the hook is not asked) and counted at
+    /// their enqueue.
+    #[test]
+    fn page_destinations_are_served_and_counted_at_the_enqueue() {
+        let _serial = serial();
+        unsafe {
+            let (pages, base) = pages_shown(1);
+            let mut list = [pages[0]];
+            // were the hook asked, the read would be refused
+            let _placed = placed(std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), 8), Place::Refused, None);
+            let r = page_request(&mut list);
+            let before = page_list_counts();
+            assert_eq!(run_one(&r), S_OK);
+            assert_eq!(landed(base, 1), [true]);
+            let after = page_list_counts();
+            assert_eq!((after.enqueued - before.enqueued, after.requests - before.requests), (1, 1));
+            assert_eq!(dropped_in(std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), 8)), [0usize; 0]);
+            free_shown(&pages, base);
+        }
+    }
+
+    #[test]
+    fn zlib_requests_inflate() {
+        use miniz_oxide::deflate::{compress_to_vec, compress_to_vec_zlib};
+        unsafe {
+            let data: Vec<u8> = (0..30000u32).map(|i| (i / 7 % 251) as u8).collect();
+            let wrapped = compress_to_vec_zlib(&data, 6);
+            let raw = compress_to_vec(&data, 6);
+            assert!(has_zlib_header(&wrapped));
+            assert!(!has_zlib_header(&raw));
+
+            // Memory sources, wrapped and raw; a larger destination is fine.
+            for packed in [&wrapped, &raw] {
+                let mut out = vec![0u8; data.len() + 100];
+                let r = request(
+                    &mut out,
+                    packed.as_ptr() as *const c_void,
+                    OPT_MEMORY_SOURCE | OPT_ZLIB,
+                    0,
+                    packed.len() as u32,
+                );
+                assert_eq!(run_one(&r), S_OK);
+                assert_eq!(&out[..data.len()], &data[..]);
+            }
+
+            // File source at an offset, wrapped and raw.
+            let path =
+                std::env::temp_dir().join(format!("nativ64-ds-z-{}.bin", std::process::id()));
+            let mut blob = vec![0xAAu8; 64];
+            blob.extend_from_slice(&wrapped);
+            let raw_at = blob.len() as u64;
+            blob.extend_from_slice(&raw);
+            std::fs::write(&path, &blob).unwrap();
+            let e = env();
+            let fv = vt::<FactoryVtbl>(e.factory as *mut c_void);
+            let mut file = std::ptr::null_mut();
+            let w = wide(path.to_str().unwrap());
+            assert_eq!(
+                (fv.open_file)(e.factory, w.as_ptr(), std::ptr::null(), &mut file),
+                S_OK
+            );
+            for (off, len) in [(64u64, wrapped.len()), (raw_at, raw.len())] {
+                let mut out = vec![0u8; data.len()];
+                let r = request(&mut out, file as *const c_void, OPT_ZLIB, off, len as u32);
+                assert_eq!(run_one(&r), S_OK);
+                assert_eq!(out, data);
+            }
+            std::fs::remove_file(path).unwrap();
+
+            // Destination too small, in both forms.
+            for packed in [&wrapped, &raw] {
+                let mut out = vec![0u8; data.len() - 1];
+                let r = request(
+                    &mut out,
+                    packed.as_ptr() as *const c_void,
+                    OPT_MEMORY_SOURCE | OPT_ZLIB,
+                    0,
+                    packed.len() as u32,
+                );
+                assert_eq!(run_one(&r), ERROR_INSUFFICIENT_BUFFER);
+            }
+
+            // Corrupt and truncated input.
+            let mut bad = wrapped.clone();
+            let mid = bad.len() / 2;
+            bad[mid..mid + 8].fill(0xFF);
+            let cut = &wrapped[..wrapped.len() / 2];
+            let junk = [0xFFu8; 32];
+            for packed in [&bad[..], cut, &junk[..]] {
+                let mut out = vec![0u8; data.len()];
+                let r = request(
+                    &mut out,
+                    packed.as_ptr() as *const c_void,
+                    OPT_MEMORY_SOURCE | OPT_ZLIB,
+                    0,
+                    packed.len() as u32,
+                );
+                assert_eq!(run_one(&r), ERROR_INVALID_DATA);
+            }
+        }
+    }
+
+    #[test]
+    fn registered() {
+        assert!(nativ64_lookup().is_some());
+    }
+
+    fn nativ64_lookup() -> Option<&'static nativ64::Export> {
+        crate::lookup("XCRDAPI.dll", "DStorageGetFactory")
+    }
+}

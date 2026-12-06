@@ -1,0 +1,21 @@
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-core-0.62.2/src/imp/mod.rs b/windows-core-0.62.2/src/imp/mod.rs
+--- a/windows-core-0.62.2/src/imp/mod.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-core-0.62.2/src/imp/mod.rs	2026-11-27 12:24:04.705206779 +0000
+@@ -1,4 +1,4 @@
+-#[cfg(windows)]
++
+ include!("windows.rs");
+ 
+ mod bindings;
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-core-0.62.2/src/lib.rs b/windows-core-0.62.2/src/lib.rs
+--- a/windows-core-0.62.2/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-core-0.62.2/src/lib.rs	2026-11-27 12:24:04.705392707 +0000
+@@ -10,7 +10,7 @@
+     clippy::upper_case_acronyms
+ )]
+ 
+-#[cfg(windows)]
++
+ include!("windows.rs");
+ 
+ extern crate self as windows_core;

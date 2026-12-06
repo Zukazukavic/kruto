@@ -1,0 +1,40 @@
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-strings-0.5.1/src/hstring.rs b/windows-strings-0.5.1/src/hstring.rs
+--- a/windows-strings-0.5.1/src/hstring.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-strings-0.5.1/src/hstring.rs	2026-11-27 12:24:04.706309656 +0000
+@@ -27,7 +27,7 @@
+     /// Get the contents of this `HSTRING` as a OsString.
+     #[cfg(feature = "std")]
+     pub fn to_os_string(&self) -> std::ffi::OsString {
+-        std::os::windows::ffi::OsStringExt::from_wide(self)
++        std::ffi::OsString::from(self.to_string_lossy())
+     }
+ 
+     /// # Safety
+@@ -156,7 +156,7 @@
+     fn from(value: &std::ffi::OsStr) -> Self {
+         unsafe {
+             Self::from_wide_iter(
+-                std::os::windows::ffi::OsStrExt::encode_wide(value),
++                value.to_string_lossy().encode_utf16().collect::<alloc::vec::Vec<u16>>().into_iter(),
+                 value.len(),
+             )
+         }
+@@ -301,7 +301,7 @@
+     fn eq(&self, other: &std::ffi::OsStr) -> bool {
+         self.iter()
+             .copied()
+-            .eq(std::os::windows::ffi::OsStrExt::encode_wide(other))
++            .eq(other.to_string_lossy().encode_utf16())
+     }
+ }
+ 
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-strings-0.5.1/src/lib.rs b/windows-strings-0.5.1/src/lib.rs
+--- a/windows-strings-0.5.1/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-strings-0.5.1/src/lib.rs	2026-11-27 12:24:04.706296655 +0000
+@@ -1,5 +1,5 @@
+ #![doc = include_str!("../readme.md")]
+-#![cfg(windows)]
++
+ #![debugger_visualizer(natvis_file = "../windows-strings.natvis")]
+ #![cfg_attr(all(not(feature = "std")), no_std)]
+ 

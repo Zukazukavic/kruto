@@ -1,0 +1,678 @@
+//! A DualSense's adaptive triggers and light bar, written to its `/dev/hidraw*` node; and
+//! whether a PlayStation pad is connected at all ([`present`]).
+//!
+//! Linux reads these pads itself (`hid-playstation`, `hid-sony`: js0 and its event node, rumble
+//! included, see `rumble.rs`), so only what the kernel driver does not offer is written here:
+//! the trigger effects and a light bar colour, in Sony's output report (USB `0x02`, Bluetooth
+//! `0x31` with its CRC). The report carries only the trigger and light bar valid flags, never
+//! the motors', so it leaves the kernel's own rumble and LEDs alone. Off unless asked:
+//! - `NATIV64_DS_LIGHTBAR=<RRGGBB>` (or `#RRGGBB`, `red`, `amber`, `magenta`, `white`, `off`):
+//!   the light bar's colour, sent once per pad found.
+//! - The trigger effects ([`start_triggers`], asked for by a title's patches): the title's own
+//!   effects ([`set_title_triggers`]) when it built any, else the trigger levels of its
+//!   `SetRumbleState` as a trigger vibration; or a fixed test effect, or the title's
+//!   PlayStation presets as a demo.
+//!
+//! The pad is found in `/sys/class/hidraw/*/device/uevent` (Sony's vendor 054C, DualSense and
+//! DualSense Edge) and opened for writing. No pad, or a node that cannot be written (it needs a
+//! udev rule such as the one Steam's package installs), is one line in the log; input is never
+//! affected and the pad is looked for again every two seconds. At exit both triggers are let go
+//! (an effect stays on the pad after its writer is gone).
+//!
+//! Copied and adapted from the larp fork (`crates/larp-hle/src/modules/gameinput/playstation.rs`,
+//! GPL-3.0; its report layout and CRC from VIscosity's `gameinput/hid.rs`, its effect table
+//! from Darner): [`Sony::of`], the effect encoders, the title effect table, the trigger
+//! release, the light bar colours, the CRC and the report builder, with their tests. Its HID
+//! discovery and report reading (Windows' `SetupDi*` and `HidD_*`) are left out: the kernel
+//! reads the pads here.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+const SONY: u16 = 0x054C;
+/// The DualShock 4 wireless adapter.
+const DONGLE: u16 = 0x0BA0;
+
+/// The pads known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sony {
+    DualShock4,
+    DualSense,
+}
+
+impl Sony {
+    /// The pad with this vendor and product id, `None` for anything else.
+    pub fn of(vendor: u16, product: u16) -> Option<Sony> {
+        match (vendor, product) {
+            // Both revisions, and the wireless adapter.
+            (SONY, 0x05C4 | 0x09CC | DONGLE) => Some(Sony::DualShock4),
+            // DualSense and DualSense Edge.
+            (SONY, 0x0CE6 | 0x0DF2) => Some(Sony::DualSense),
+            _ => None,
+        }
+    }
+}
+
+/// One DualSense adaptive-trigger effect: the eleven bytes Sony's output report carries (mode,
+/// then ten parameters).
+pub type Trigger = [u8; 11];
+
+/// The effect on each trigger. Mode 0 means none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Triggers {
+    pub left: Trigger,
+    pub right: Trigger,
+}
+
+/// The adaptive-trigger presets and light bar colours of the title's PlayStation version
+/// (larp's `title_presets`).
+pub mod title_presets {
+    use super::{encode_multi_position, Trigger};
+
+    /// 10-zone strength curves (0 off, 1 to 8 a resistance level).
+    pub const RIFLE_SHOTGUN_SNIPER: [u8; 10] = [1, 1, 1, 1, 1, 1, 1, 2, 2, 1];
+    pub const VEH_BRAKE_HEAVY: [u8; 10] = [0, 0, 0, 2, 3, 5, 5, 3, 2, 2];
+
+    pub const LIGHTBAR_MAGENTA: [u8; 3] = [0xF3, 0x30, 0xD9];
+    pub const LIGHTBAR_RED: [u8; 3] = [0xFF, 0x00, 0x00];
+    pub const LIGHTBAR_AMBER: [u8; 3] = [0x94, 0x4F, 0x00];
+    pub const LIGHTBAR_WHITE: [u8; 3] = [0xFF, 0xFF, 0xFF];
+
+    pub fn resistance(strengths: [u8; 10]) -> Trigger {
+        encode_multi_position(0x21, strengths, 0)
+    }
+}
+
+/// A light bar colour: `RRGGBB`, `#RRGGBB`, a preset's name, or `off` (black).
+pub fn parse_lightbar(raw: &str) -> Option<[u8; 3]> {
+    let s = raw.trim();
+    let named = [
+        (&["red"][..], title_presets::LIGHTBAR_RED),
+        (&["amber", "orange"][..], title_presets::LIGHTBAR_AMBER),
+        (&["magenta", "pink"][..], title_presets::LIGHTBAR_MAGENTA),
+        (&["white"][..], title_presets::LIGHTBAR_WHITE),
+        (&["off", "black"][..], [0, 0, 0]),
+    ];
+    if let Some((_, rgb)) = named.iter().find(|(names, _)| names.iter().any(|n| s.eq_ignore_ascii_case(n))) {
+        return Some(*rgb);
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// Lets an adaptive trigger go (DualSense mode `0x05`).
+pub const fn effect_off() -> Trigger {
+    [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A 10-zone strength array (0 off, 1 to 8 a force) in the DualSense's multi-position form
+/// (`0x21` feedback, `0x25` weapon, `0x26` vibration with `frequency_hz` at byte 9).
+pub fn encode_multi_position(mode: u8, strengths: [u8; 10], frequency_hz: u8) -> Trigger {
+    let mut effect = [0u8; 11];
+    let mut mask = 0u16;
+    let mut packed = 0u32;
+    for (zone, &strength) in strengths.iter().enumerate() {
+        if strength == 0 {
+            continue;
+        }
+        mask |= 1u16 << zone;
+        let force = u32::from(strength.min(8) - 1);
+        packed |= force << (3 * zone);
+    }
+    if mask == 0 {
+        return effect_off();
+    }
+    effect[0] = mode;
+    effect[1] = (mask & 0xFF) as u8;
+    effect[2] = ((mask >> 8) & 0x03) as u8;
+    effect[3..7].copy_from_slice(&packed.to_le_bytes());
+    effect[9] = frequency_hz;
+    effect
+}
+
+/// The same force (0 to 7) on all ten zones.
+fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
+    let mut effect = [0u8; 11];
+    effect[0] = mode;
+    effect[1] = 0xFF;
+    effect[2] = 0x03;
+    let force = u32::from(force.min(7));
+    let bits = (0..10).fold(0u32, |b, zone| b | force << (3 * zone));
+    effect[3..7].copy_from_slice(&bits.to_le_bytes());
+    effect[9] = frequency;
+    effect
+}
+
+fn param_to_zone(pos: f32) -> usize {
+    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
+}
+
+fn param_to_strength(val: f32) -> u8 {
+    if val <= 0.0 || val.is_nan() {
+        0
+    } else {
+        (val.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
+    }
+}
+
+/// A feedback, weapon or vibration effect over `start..=end`.
+fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let force = param_to_strength(strength);
+    if force == 0 {
+        return if mode == 0x26 { zone_effect(0x26, 0, frequency) } else { effect_off() };
+    }
+    let mut strengths = [0u8; 10];
+    for s in &mut strengths[start..=end] {
+        *s = force;
+    }
+    encode_multi_position(mode, strengths, frequency)
+}
+
+/// A linear slope over `start..=end` in the 10-zone `0x21` form.
+fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
+    let start = param_to_zone(start_pos);
+    let end = param_to_zone(end_pos).max(start);
+    let peak = param_to_strength(strength);
+    if peak == 0 {
+        return effect_off();
+    }
+    let span = (end - start).max(1) as f32;
+    let mut strengths = [0u8; 10];
+    for (idx, z) in (start..=end).enumerate() {
+        let t = idx as f32 / span;
+        strengths[z] = ((1.0 + t * f32::from(peak - 1)).round() as u8).clamp(1, 8);
+    }
+    encode_multi_position(0x21, strengths, 0)
+}
+
+/// A trigger rumble level (0 to 1) as a trigger vibration (`0x26`, 28 to 80 Hz); none at 0.
+pub fn vibration(level: f32) -> Trigger {
+    if level <= 0.0 || level.is_nan() {
+        return [0u8; 11];
+    }
+    let clamped = level.clamp(0.0, 1.0);
+    let force = (clamped * 7.0).round() as u8;
+    let freq = (28.0 + clamped * 52.0).round() as u8;
+    zone_effect(0x26, force, freq)
+}
+
+/// The DualSense mode for an effect type of the title's: the low values are the DualSense's
+/// own modes, the high ones the title's enum as its PS5 dispatcher maps them.
+fn trigger_mode(ty: i32) -> u8 {
+    match ty {
+        1 => 0x01,
+        3 => 0x03,
+        4 => 0x04,
+        5 => 0x05,
+        6 => 0x06,
+        7 => 0x21,
+        8 => 0x08,
+        9 => 0x09,
+        11 => 0x0b,
+        59 => 0x25,
+        68 => 0x26,
+        79 => 0x21,
+        _ => 0,
+    }
+}
+
+/// The trigger effect for one of the title's effect objects: its type and its three
+/// parameters (larp's `capture`, the title's types 0, 10 and 2 included).
+pub fn title_effect(ty: i32, params: [f32; 3], level_byte: u8) -> Trigger {
+    match ty {
+        // the two trigger strengths (type 10 as a byte)
+        0 => vibration(params[0]),
+        10 => vibration(f32::from(level_byte) / 255.0),
+        // a reset
+        2 => effect_off(),
+        _ => {
+            let start = params[0];
+            let end = if params[1] > 0.0 { params[1] } else { 1.0 };
+            let strength = params[2];
+            match trigger_mode(ty) {
+                0 | 0x12 => [0u8; 11],
+                0x05 => effect_off(),
+                0x03 => slope_effect(start, end, strength),
+                0x04 | 0x26 => {
+                    let freq = if params[1] > 1.0 { params[1].clamp(1.0, 250.0).round() as u8 } else { 0x40 };
+                    range_effect(0x26, start, 1.0, strength, freq)
+                }
+                0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
+                _ => range_effect(0x21, start, end, strength, 0),
+            }
+        }
+    }
+}
+
+/// What goes out after `sent` when `wanted` is asked: a trigger that had an effect and has
+/// none now gets [`effect_off`], so the pad lets it go.
+pub fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Triggers {
+    let transition = |prev: Trigger, next: Trigger| -> Trigger {
+        if next[0] != 0 {
+            next
+        } else if prev[0] != 0 && prev[0] != 0x05 {
+            effect_off()
+        } else {
+            [0u8; 11]
+        }
+    };
+    Triggers { left: transition(sent.left, wanted.left), right: transition(sent.right, wanted.right) }
+}
+
+/// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
+pub fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = !0u32;
+    for byte in parts.iter().flat_map(|p| p.iter()) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// The DualSense output report with the trigger effects that carry a mode and, if given, the
+/// light bar colour; the motors are not touched (their valid flags stay clear). USB: report
+/// `0x02`, 48 bytes; Bluetooth: `0x31`, 78 bytes ending in its CRC (seeded with `0xA2`, the HID
+/// output header).
+pub fn dualsense_report(bluetooth: bool, triggers: Triggers, lightbar: Option<[u8; 3]>) -> Vec<u8> {
+    let mut r = vec![0u8; if bluetooth { 78 } else { 48 }];
+    let common = if bluetooth {
+        r[0] = 0x31;
+        r[1] = 0x00; // sequence 0
+        r[2] = 0x10; // the tag Sony's driver sends
+        3
+    } else {
+        r[0] = 0x02;
+        1
+    };
+    if triggers.right[0] != 0 {
+        r[common] |= 0x04;
+        r[common + 10..common + 21].copy_from_slice(&triggers.right);
+    }
+    if triggers.left[0] != 0 {
+        r[common] |= 0x08;
+        r[common + 21..common + 32].copy_from_slice(&triggers.left);
+    }
+    if let Some([red, green, blue]) = lightbar {
+        r[common + 1] |= 0x04; // light bar control
+        r[common + 38] |= 0x02; // light bar setup control
+        r[common + 41] = 0x02; // the start-up light faded out
+        r[common + 44] = red;
+        r[common + 45] = green;
+        r[common + 46] = blue;
+    }
+    if bluetooth {
+        let crc = crc32(&[&[0xA2], &r[..74]]);
+        r[74..].copy_from_slice(&crc.to_le_bytes());
+    }
+    r
+}
+
+/// A pad in `HID_ID=<bus>:<vendor>:<product>` (a hidraw device's uevent): its kind and whether
+/// it is on Bluetooth (bus 5).
+pub fn in_uevent(uevent: &str) -> Option<(Sony, bool)> {
+    let id = uevent.lines().find_map(|l| l.strip_prefix("HID_ID="))?;
+    let mut parts = id.trim().split(':').map(|p| u32::from_str_radix(p, 16).ok());
+    let (bus, vendor, product) = (parts.next()??, parts.next()??, parts.next()??);
+    let pad = Sony::of(u16::try_from(vendor).ok()?, u16::try_from(product).ok()?)?;
+    Some((pad, bus == 5))
+}
+
+/// The PlayStation pads' hidraw nodes, from sysfs.
+fn hidraw_pads() -> Vec<(PathBuf, Sony, bool)> {
+    let Ok(dir) = std::fs::read_dir("/sys/class/hidraw") else {
+        return Vec::new();
+    };
+    let mut found: Vec<(PathBuf, Sony, bool)> = dir
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let uevent = std::fs::read_to_string(e.path().join("device/uevent")).ok()?;
+            let (pad, bt) = in_uevent(&uevent)?;
+            Some((PathBuf::from("/dev").join(e.file_name()), pad, bt))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Whether a PlayStation pad (DualSense, DualSense Edge, DualShock 4) is connected, from sysfs
+/// alone (nothing is opened).
+pub fn present() -> bool {
+    !hidraw_pads().is_empty()
+}
+
+/// Where the trigger effects come from ([`start_triggers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriggerSource {
+    /// The title's effects ([`set_title_triggers`]), else its `SetRumbleState` trigger levels.
+    Title,
+    /// A strong vibration on both triggers, to tell a pad that takes effects (larp's 2).
+    Test,
+    /// The title's PlayStation presets: brake curve left, rifle right (larp's 3).
+    Demo,
+}
+
+struct Wanted {
+    source: Option<TriggerSource>,
+    lightbar: Option<[u8; 3]>,
+    hooked: Triggers,
+    levels: Triggers,
+    /// Bumped at every change, for the writer.
+    serial: u64,
+}
+
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted { source: None, lightbar: None, hooked: Triggers { left: [0; 11], right: [0; 11] }, levels: Triggers { left: [0; 11], right: [0; 11] }, serial: 0 });
+static CHANGED: Condvar = Condvar::new();
+
+fn wanted() -> std::sync::MutexGuard<'static, Wanted> {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Wanted {
+    /// The effects to send now.
+    fn triggers(&self) -> Triggers {
+        match self.source {
+            None => Triggers::default(),
+            Some(TriggerSource::Test) => Triggers { left: zone_effect(0x21, 7, 0), right: zone_effect(0x21, 7, 0) },
+            Some(TriggerSource::Demo) => Triggers {
+                left: title_presets::resistance(title_presets::VEH_BRAKE_HEAVY),
+                right: title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER),
+            },
+            Some(TriggerSource::Title) if self.hooked != Triggers::default() => self.hooked,
+            Some(TriggerSource::Title) => self.levels,
+        }
+    }
+
+    fn changed(&mut self) {
+        self.serial += 1;
+        CHANGED.notify_one();
+    }
+}
+
+/// Turns the trigger effects on, from `source`; starts the writer. Before the title runs.
+pub fn start_triggers(source: TriggerSource) {
+    {
+        let mut w = wanted();
+        w.source = Some(source);
+        w.changed();
+    }
+    eprintln!("nativ64: DualSense adaptive triggers on ({source:?})");
+    writer();
+}
+
+/// Whether the triggers take the title's effects (the device then says it has four motors).
+pub fn title_triggers() -> bool {
+    wanted().source == Some(TriggerSource::Title)
+}
+
+/// The title's own effects, built for this frame (a patch reads them from the title).
+pub fn set_title_triggers(t: Triggers) {
+    let mut w = wanted();
+    if w.hooked != t {
+        w.hooked = t;
+        w.changed();
+    }
+}
+
+/// The trigger levels of the title's `SetRumbleState` (0 to 1).
+pub(super) fn set_levels(left: f32, right: f32) {
+    let mut w = wanted();
+    if w.source != Some(TriggerSource::Title) {
+        return;
+    }
+    let t = Triggers { left: vibration(left), right: vibration(right) };
+    if w.levels != t {
+        w.levels = t;
+        w.changed();
+    }
+}
+
+/// `NATIV64_DS_LIGHTBAR`, read at the first `GameInputCreate`.
+pub(super) fn init() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(raw) = std::env::var("NATIV64_DS_LIGHTBAR") else { return };
+        match parse_lightbar(&raw) {
+            Some(rgb) => {
+                {
+                    let mut w = wanted();
+                    w.lightbar = Some(rgb);
+                    w.changed();
+                }
+                eprintln!("nativ64: DualSense light bar {:02x}{:02x}{:02x} (NATIV64_DS_LIGHTBAR)", rgb[0], rgb[1], rgb[2]);
+                writer();
+            }
+            None => eprintln!("nativ64: NATIV64_DS_LIGHTBAR={raw:?}: not RRGGBB or red, amber, magenta, white, off: left alone"),
+        }
+    });
+}
+
+/// The pad written to and how, for the release at exit.
+static WRITTEN: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+
+extern "C" fn release_at_exit() {
+    let Some((path, bt)) = WRITTEN.try_lock().ok().and_then(|w| w.clone()) else { return };
+    let off = Triggers { left: effect_off(), right: effect_off() };
+    if let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
+        let _ = f.write_all(&dualsense_report(bt, off, None));
+    }
+}
+
+/// Starts the writer thread once.
+fn writer() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        if let Err(e) = std::thread::Builder::new().name("nativ64-dualsense".into()).spawn(write_loop) {
+            eprintln!("nativ64: DualSense: no thread ({e}): nothing sent");
+        }
+        // SAFETY: a plain function registered once.
+        unsafe { libc::atexit(release_at_exit) };
+    });
+}
+
+/// Sends the wanted effects and colour to the first DualSense found, again at every change and
+/// to every pad newly found.
+fn write_loop() {
+    let mut pad: Option<(std::fs::File, PathBuf, bool)> = None;
+    let mut sent_serial = u64::MAX;
+    let mut sent = Triggers::default();
+    let mut said = String::new();
+    loop {
+        let (serial, triggers, lightbar) = {
+            let mut w = wanted();
+            if w.serial == sent_serial && pad.is_some() {
+                w = CHANGED.wait_timeout(w, Duration::from_secs(2)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            (w.serial, w.triggers(), w.lightbar)
+        };
+        if pad.is_none() {
+            let found = hidraw_pads().into_iter().find(|p| p.1 == Sony::DualSense);
+            let opened = found.as_ref().map(|(path, _, bt)| {
+                OpenOptions::new().write(true).open(path).map(|f| (f, path.clone(), *bt))
+            });
+            match opened {
+                Some(Ok(p)) => {
+                    eprintln!("nativ64: DualSense on {} ({})", p.1.display(), if p.2 { "Bluetooth" } else { "USB" });
+                    *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.1.clone(), p.2));
+                    pad = Some(p);
+                    sent = Triggers::default();
+                    sent_serial = u64::MAX;
+                    said.clear();
+                }
+                other => {
+                    let why = match other {
+                        Some(Err(e)) => format!("{}: {e} (writing needs a udev rule, as Steam's package installs)", found.unwrap().0.display()),
+                        _ => "no DualSense in /sys/class/hidraw".into(),
+                    };
+                    if why != said {
+                        eprintln!("nativ64: DualSense: {why}; input is not affected, looked for again every 2 s");
+                        said = why;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            }
+        }
+        if serial == sent_serial {
+            continue;
+        }
+        let Some((file, path, bt)) = pad.as_mut() else { continue };
+        let out = resolve_trigger_transition(sent, triggers);
+        match file.write_all(&dualsense_report(*bt, out, lightbar)) {
+            Ok(()) => {
+                sent = triggers;
+                sent_serial = serial;
+            }
+            Err(e) => {
+                eprintln!("nativ64: DualSense: {} refused the report ({e}); looked for again", path.display());
+                pad = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sony_pads_are_known_by_vendor_and_product() {
+        assert_eq!(Sony::of(0x054C, 0x0CE6), Some(Sony::DualSense));
+        assert_eq!(Sony::of(0x054C, 0x0DF2), Some(Sony::DualSense));
+        assert_eq!(Sony::of(0x054C, 0x05C4), Some(Sony::DualShock4));
+        assert_eq!(Sony::of(0x054C, 0x09CC), Some(Sony::DualShock4));
+        assert_eq!(Sony::of(0x054C, 0x0BA0), Some(Sony::DualShock4));
+        assert_eq!(Sony::of(0x054C, 0x0268), None); // DualShock 3
+        assert_eq!(Sony::of(0x045E, 0x0B12), None);
+    }
+
+    #[test]
+    fn pads_are_found_in_hidraw_uevents() {
+        let usb = "DRIVER=playstation\nHID_ID=0003:0000054C:00000CE6\nHID_NAME=Sony Interactive Entertainment Wireless Controller\n";
+        assert_eq!(in_uevent(usb), Some((Sony::DualSense, false)));
+        assert_eq!(in_uevent("HID_ID=0005:0000054C:000009CC\n"), Some((Sony::DualShock4, true)));
+        assert_eq!(in_uevent("HID_ID=0003:0000045E:00000B12\n"), None);
+        assert_eq!(in_uevent("HID_NAME=x\n"), None);
+        assert_eq!(in_uevent("HID_ID=zz\n"), None);
+    }
+
+    #[test]
+    fn the_crc_is_ieee_crc_32() {
+        assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn reports_carry_trigger_effects_and_never_the_motors() {
+        let triggers = Triggers { right: [0x06, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], left: [0x03, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] };
+        let r = dualsense_report(false, triggers, None);
+        assert_eq!(r.len(), 48);
+        assert_eq!(r[0], 0x02);
+        assert_eq!(r[1], 0x04 | 0x08, "the trigger flags alone: the kernel keeps the motors");
+        assert_eq!(&r[3..5], &[0, 0]);
+        assert_eq!(&r[11..22], &triggers.right);
+        assert_eq!(&r[22..33], &triggers.left);
+        // Bluetooth: three bytes further in, the CRC at 74
+        let r = dualsense_report(true, triggers, None);
+        assert_eq!(r.len(), 78);
+        assert_eq!(&r[..3], &[0x31, 0x00, 0x10]);
+        assert_eq!(r[3], 0x04 | 0x08);
+        assert_eq!(&r[13..24], &triggers.right);
+        assert_eq!(&r[24..35], &triggers.left);
+        assert_eq!(&r[74..78], &crc32(&[&[0xA2], &r[..74]]).to_le_bytes());
+        // nothing asked: nothing flagged
+        let r = dualsense_report(false, Triggers::default(), None);
+        assert!(r[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn reports_carry_the_light_bar() {
+        let usb = dualsense_report(false, Triggers::default(), Some(title_presets::LIGHTBAR_MAGENTA));
+        assert_eq!((usb[1], usb[2] & 0x04, usb[39] & 0x02, usb[42]), (0, 0x04, 0x02, 0x02));
+        assert_eq!(&usb[45..48], &[0xF3, 0x30, 0xD9]);
+        let bt = dualsense_report(true, Triggers::default(), Some(title_presets::LIGHTBAR_RED));
+        assert_eq!(bt[4] & 0x04, 0x04);
+        assert_eq!(&bt[47..50], &[0xFF, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn light_bar_colours() {
+        assert_eq!(parse_lightbar("FF0080"), Some([0xFF, 0x00, 0x80]));
+        assert_eq!(parse_lightbar("#00ff00"), Some([0, 0xFF, 0]));
+        assert_eq!(parse_lightbar(" Red "), Some(title_presets::LIGHTBAR_RED));
+        assert_eq!(parse_lightbar("orange"), Some(title_presets::LIGHTBAR_AMBER));
+        assert_eq!(parse_lightbar("off"), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar("12345"), None);
+        assert_eq!(parse_lightbar("gg0000"), None);
+        assert_eq!(parse_lightbar("éé0000"), None);
+    }
+
+    #[test]
+    fn trigger_modes_map_the_title_effect_types() {
+        // larp's tests
+        assert_eq!(title_effect(3, [0.0, 1.0, 0.5], 0)[0], 0x21);
+        assert_eq!(title_effect(4, [0.5, 0.0, 0.0], 0)[0], 0x26);
+        assert_eq!(title_effect(6, [0.2, 0.8, 1.0], 0)[0], 0x25);
+        assert_eq!(title_effect(7, [0.2, 0.8, 1.0], 0)[0], 0x21);
+        assert_eq!(title_effect(59, [0.0, 0.0, 0.0], 0)[0], 0x05);
+        assert_eq!(title_effect(12, [0.0; 3], 0)[0], 0);
+        let weapon = title_effect(6, [0.5, 1.0, 1.0], 0);
+        assert_eq!(weapon[0], 0x25);
+        assert_eq!(&weapon[1..3], &[0xE0, 0x03]);
+        // the strengths and the reset
+        assert_eq!(title_effect(0, [1.0, 0.0, 0.0], 0), vibration(1.0));
+        assert_eq!(title_effect(10, [0.0; 3], 255), vibration(1.0));
+        assert_eq!(title_effect(10, [0.0; 3], 0), [0; 11]);
+        assert_eq!(title_effect(2, [0.0; 3], 0), effect_off());
+    }
+
+    #[test]
+    fn trigger_levels_use_the_vibration_form_and_release_cleanly() {
+        let eff = vibration(1.0);
+        assert_eq!(eff[0], 0x26);
+        assert_eq!(&eff[1..3], &[0xFF, 0x03]);
+        assert_eq!(&eff[3..7], &[0xFF, 0xFF, 0xFF, 0x3F]);
+        assert_eq!(eff[9], 80);
+        assert_eq!(vibration(0.0), [0u8; 11]);
+        let active = Triggers { left: eff, right: [0u8; 11] };
+        let released = resolve_trigger_transition(active, Triggers::default());
+        assert_eq!(released.left, effect_off());
+        assert_eq!(released.right, [0u8; 11]);
+    }
+
+    #[test]
+    fn title_presets_encode_multi_position() {
+        let pistol = title_presets::resistance([1, 1, 1, 1, 1, 1, 1, 1, 2, 1]);
+        assert_eq!(pistol[0], 0x21);
+        assert_eq!(&pistol[1..3], &[0xFF, 0x03]);
+        let packed = u32::from_le_bytes(pistol[3..7].try_into().unwrap());
+        assert_eq!((packed >> (3 * 8)) & 0x7, 1);
+        assert_eq!((packed >> (3 * 7)) & 0x7, 0);
+        let brake = title_presets::resistance(title_presets::VEH_BRAKE_HEAVY);
+        assert_eq!(&brake[1..3], &[0xF8, 0x03]);
+    }
+
+    #[test]
+    fn the_source_chooses_the_effects() {
+        let mut w = Wanted { source: None, lightbar: None, hooked: Triggers::default(), levels: Triggers::default(), serial: 0 };
+        w.levels = Triggers { left: vibration(0.5), right: [0; 11] };
+        assert_eq!(w.triggers(), Triggers::default(), "off: nothing");
+        w.source = Some(TriggerSource::Title);
+        assert_eq!(w.triggers(), w.levels, "no effect of the title's: the levels");
+        w.hooked = Triggers { left: [0; 11], right: effect_off() };
+        assert_eq!(w.triggers(), w.hooked, "the title's effects first");
+        w.source = Some(TriggerSource::Test);
+        assert_eq!(w.triggers().left[0], 0x21);
+        w.source = Some(TriggerSource::Demo);
+        assert_eq!(w.triggers().right, title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER));
+    }
+}

@@ -1,0 +1,401 @@
+//! What an `HWND` is on Linux: a pointer to a [`DxgiWaylandWindow`].
+//!
+//! `CreateSwapChainForHwnd` (and `CreateSwapChain`'s `OutputWindow`) take
+//! `HWND(ptr as *mut c_void)` where `ptr` points at a [`DxgiWaylandWindow`] that names a
+//! `wl_display` and a `wl_surface`. Nothing else is accepted (the magic is checked). Two
+//! ways to get one:
+//!
+//! * A host that owns its Wayland window fills the struct itself (`magic`, `size`, the two
+//!   pointers, the client size; `kind` 0) or calls [`dxgi_wayland_window_wrap`]. The surface
+//!   must already have a role (an `xdg_toplevel`, a subsurface...) with its first configure
+//!   acked, and the struct and the surface must outlive every swap chain made on them. The
+//!   host keeps `width`/`height` current if it wants `0` sizes in `CreateSwapChainForHwnd` /
+//!   `ResizeBuffers` to mean "the window's size", as on Windows; it dispatches its own
+//!   events. On Wayland the window takes the size of the swap chain's buffers, so a resize
+//!   is the host calling `ResizeBuffers`.
+//! * [`dxgi_wayland_create_window`] makes an `xdg_toplevel` of our own on a connection of
+//!   its own, with a thread that answers the compositor (pings, configures). Its size
+//!   proposals and close requests are read with [`dxgi_wayland_window_poll`]. The window
+//!   shows once the swap chain presents its first frame.
+//!
+//! The struct is `repr(C)`; C hosts see it as
+//! `struct { uint32_t magic, size; void *display, *surface; uint32_t width, height, flags, kind; }`.
+
+use core::ffi::{c_char, c_void};
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, XdgToplevel},
+    xdg_wm_base::{self, XdgWmBase},
+};
+
+/// `"DXWL"` little-endian.
+pub const DXGI_WAYLAND_WINDOW_MAGIC: u32 = u32::from_le_bytes(*b"DXWL");
+/// `flags`: the compositor asked to close the window.
+pub const DXGI_WAYLAND_CLOSE: u32 = 1;
+/// `flags`: the compositor proposed a new size, now in `width`/`height` (cleared by poll).
+pub const DXGI_WAYLAND_RESIZED: u32 = 2;
+
+const KIND_EXTERNAL: u32 = 0;
+const KIND_WRAPPED: u32 = 1;
+const KIND_OWNED: u32 = 2;
+
+/// The Linux `HWND`: see the module text.
+#[repr(C)]
+pub struct DxgiWaylandWindow {
+    /// [`DXGI_WAYLAND_WINDOW_MAGIC`].
+    pub magic: u32,
+    /// `size_of::<DxgiWaylandWindow>()` (40), for later growth.
+    pub size: u32,
+    /// `struct wl_display *`.
+    pub display: *mut c_void,
+    /// `struct wl_surface *`.
+    pub surface: *mut c_void,
+    /// The client size in surface pixels; 0 when unknown.
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+    /// [`DXGI_WAYLAND_CLOSE`], [`DXGI_WAYLAND_RESIZED`].
+    pub flags: AtomicU32,
+    /// 0 when the host filled the struct; the library's own otherwise.
+    pub kind: u32,
+}
+
+const _: () = assert!(size_of::<DxgiWaylandWindow>() == 40);
+
+impl DxgiWaylandWindow {
+    /// A descriptor for a host's own surface (`kind` 0); see the module text.
+    pub fn external(display: *mut c_void, surface: *mut c_void, width: u32, height: u32) -> Self {
+        DxgiWaylandWindow {
+            magic: DXGI_WAYLAND_WINDOW_MAGIC,
+            size: size_of::<DxgiWaylandWindow>() as u32,
+            display,
+            surface,
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            flags: AtomicU32::new(0),
+            kind: KIND_EXTERNAL,
+        }
+    }
+
+    /// The descriptor behind an `HWND`, if it is one.
+    ///
+    /// # Safety
+    /// `hwnd` is null or points at readable memory of at least 8 bytes.
+    pub unsafe fn from_hwnd<'a>(hwnd: *mut c_void) -> Option<&'a DxgiWaylandWindow> {
+        if hwnd.is_null() || !(hwnd as usize).is_multiple_of(align_of::<DxgiWaylandWindow>()) {
+            return None;
+        }
+        let w = unsafe { &*(hwnd as *const DxgiWaylandWindow) };
+        (w.magic == DXGI_WAYLAND_WINDOW_MAGIC
+            && w.size as usize >= size_of::<DxgiWaylandWindow>()
+            && !w.display.is_null()
+            && !w.surface.is_null())
+        .then_some(w)
+    }
+
+    pub fn client_size(&self) -> (u32, u32) {
+        (self.width.load(Ordering::Acquire), self.height.load(Ordering::Acquire))
+    }
+}
+
+// ---- a window of our own ----
+
+struct Shared {
+    stop: AtomicBool,
+    /// Set by the first `xdg_surface.configure`.
+    configured: AtomicBool,
+}
+
+struct State {
+    shared: Arc<Shared>,
+    /// Points at the descriptor (which outlives the thread).
+    window: *const DxgiWaylandWindow,
+    /// Size of the last toplevel configure, applied at the surface configure.
+    pending: Option<(i32, i32)>,
+}
+
+unsafe impl Send for State {}
+
+impl State {
+    fn window(&self) -> &DxgiWaylandWindow {
+        unsafe { &*self.window }
+    }
+}
+
+/// The library's own window; `window` comes first so its address is the `HWND`.
+#[repr(C)]
+struct Owned {
+    window: DxgiWaylandWindow,
+    conn: Connection,
+    surface: wl_surface::WlSurface,
+    xdg: XdgSurface,
+    top: XdgToplevel,
+    deco: Option<ZxdgToplevelDecorationV1>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn flush(conn: &Connection) -> Result<(), String> {
+    match conn.flush() {
+        Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(e) => Err(e.to_string()),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Reads and dispatches what arrives within `timeout_ms`.
+fn pump(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State, timeout_ms: i32) -> Result<(), String> {
+    queue.dispatch_pending(state).map_err(|e| e.to_string())?;
+    flush(conn)?;
+    if let Some(guard) = queue.prepare_read() {
+        let mut p = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut p, 1, timeout_ms) } > 0 {
+            match guard.read() {
+                Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.to_string()),
+                Ok(_) => {}
+            }
+        } else {
+            drop(guard);
+        }
+    }
+    queue.dispatch_pending(state).map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn create(width: u32, height: u32, title: &str) -> Result<Box<Owned>, String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("WAYLAND_SOCKET").is_none() {
+        return Err("WAYLAND_DISPLAY is not set".into());
+    }
+    let conn = std::panic::catch_unwind(Connection::connect_to_env)
+        .map_err(|_| "libwayland-client could not be loaded".to_string())?
+        .map_err(|e| e.to_string())?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+    let qh = queue.handle();
+    let compositor: wl_compositor::WlCompositor =
+        globals.bind(&qh, 1..=6, ()).map_err(|e| format!("wl_compositor: {e}"))?;
+    let base: XdgWmBase = globals.bind(&qh, 1..=6, ()).map_err(|e| format!("xdg_wm_base: {e}"))?;
+    let deco_mgr: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let shared = Arc::new(Shared { stop: AtomicBool::new(false), configured: AtomicBool::new(false) });
+    let surface = compositor.create_surface(&qh, ());
+    let xdg = base.get_xdg_surface(&surface, &qh, ());
+    let top = xdg.get_toplevel(&qh, ());
+    top.set_title(title.to_string());
+    top.set_app_id("dxgi-wayland".into());
+    let deco = deco_mgr.as_ref().map(|m| {
+        let d = m.get_toplevel_decoration(&top, &qh, ());
+        d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+        d
+    });
+    surface.commit();
+    let display = conn.backend().display_ptr().cast::<c_void>();
+    let raw_surface = surface.id().as_ptr().cast::<c_void>();
+    let mut owned = Box::new(Owned {
+        window: DxgiWaylandWindow {
+            magic: DXGI_WAYLAND_WINDOW_MAGIC,
+            size: size_of::<DxgiWaylandWindow>() as u32,
+            display,
+            surface: raw_surface,
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            flags: AtomicU32::new(0),
+            kind: KIND_OWNED,
+        },
+        conn: conn.clone(),
+        surface,
+        xdg,
+        top,
+        deco,
+        shared: shared.clone(),
+        thread: None,
+    });
+    let mut state = State { shared: shared.clone(), window: &owned.window, pending: None };
+    // The first configure must be acked before a buffer is attached.
+    let start = Instant::now();
+    while !shared.configured.load(Ordering::Acquire) {
+        if start.elapsed() > Duration::from_secs(3) {
+            return Err("the compositor sent no configure".into());
+        }
+        pump(&conn, &mut queue, &mut state, 50)?;
+    }
+    // The first configure's size, if any, was a proposal; we keep the asked size.
+    owned.window.width.store(width, Ordering::Release);
+    owned.window.height.store(height, Ordering::Release);
+    owned.window.flags.fetch_and(!DXGI_WAYLAND_RESIZED, Ordering::AcqRel);
+    let thread = std::thread::Builder::new().name("dxgi-wayland-window".into()).spawn(move || {
+        // `base`, `compositor` and the queue live here.
+        let _keep = (base, compositor, deco_mgr);
+        while !state.shared.stop.load(Ordering::Relaxed) {
+            if let Err(e) = pump(&conn, &mut queue, &mut state, 50) {
+                eprintln!("dxgi-wayland: window connection: {e}");
+                state.window().flags.fetch_or(DXGI_WAYLAND_CLOSE, Ordering::AcqRel);
+                return;
+            }
+        }
+    });
+    owned.thread = Some(thread.map_err(|e| e.to_string())?);
+    Ok(owned)
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(d) = &self.deco {
+            d.destroy();
+        }
+        self.top.destroy();
+        self.xdg.destroy();
+        self.surface.destroy();
+        let _ = self.conn.roundtrip();
+    }
+}
+
+delegate_noop!(State: ignore wl_compositor::WlCompositor);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore ZxdgDecorationManagerV1);
+delegate_noop!(State: ignore ZxdgToplevelDecorationV1);
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<XdgWmBase, ()> for State {
+    fn event(_: &mut Self, base: &XdgWmBase, event: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for State {
+    fn event(st: &mut Self, xdg: &XdgSurface, event: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg.ack_configure(serial);
+            if let Some((w, h)) = st.pending.take() {
+                let win = st.window();
+                let (cw, ch) = win.client_size();
+                // 0 on an axis: our choice; keep it.
+                let (nw, nh) = (if w > 0 { w as u32 } else { cw }, if h > 0 { h as u32 } else { ch });
+                if (nw, nh) != (cw, ch) {
+                    win.width.store(nw, Ordering::Release);
+                    win.height.store(nh, Ordering::Release);
+                    win.flags.fetch_or(DXGI_WAYLAND_RESIZED, Ordering::AcqRel);
+                }
+            }
+            st.shared.configured.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for State {
+    fn event(st: &mut Self, _: &XdgToplevel, event: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => st.pending = Some((width, height)),
+            xdg_toplevel::Event::Close => {
+                st.window().flags.fetch_or(DXGI_WAYLAND_CLOSE, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- the C interface (also the Rust one) ----
+
+/// Makes an `xdg_toplevel` of `width` x `height` titled `title` (UTF-8, may be null) and
+/// returns its `HWND`, or null (the reason on stderr). Free with
+/// [`dxgi_wayland_destroy_window`] after the swap chains made on it are released.
+///
+/// # Safety
+/// `title` is null or a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxgi_wayland_create_window(width: u32, height: u32, title: *const c_char) -> *mut c_void {
+    let title = if title.is_null() {
+        "dxgi-wayland".to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(title) }.to_string_lossy().into_owned()
+    };
+    match create(width.max(1), height.max(1), &title) {
+        Ok(owned) => Box::into_raw(owned).cast(),
+        Err(e) => {
+            eprintln!("dxgi-wayland: no window: {e}");
+            core::ptr::null_mut()
+        }
+    }
+}
+
+/// A descriptor for a host's own `wl_display`/`wl_surface` (see the module text), or null.
+/// Free with [`dxgi_wayland_destroy_window`] (which leaves the surface alone).
+#[unsafe(no_mangle)]
+pub extern "C" fn dxgi_wayland_window_wrap(display: *mut c_void, surface: *mut c_void, width: u32, height: u32) -> *mut c_void {
+    if display.is_null() || surface.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut w = DxgiWaylandWindow::external(display, surface, width, height);
+    w.kind = KIND_WRAPPED;
+    Box::into_raw(Box::new(w)).cast()
+}
+
+/// The window's flags ([`DXGI_WAYLAND_CLOSE`], [`DXGI_WAYLAND_RESIZED`], which this clears)
+/// and its client size; `u32::MAX` if `hwnd` is not one of ours.
+///
+/// # Safety
+/// `hwnd` comes from this library or is a host's descriptor; the out pointers are null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxgi_wayland_window_poll(hwnd: *mut c_void, width: *mut u32, height: *mut u32) -> u32 {
+    let Some(w) = (unsafe { DxgiWaylandWindow::from_hwnd(hwnd) }) else {
+        return u32::MAX;
+    };
+    let flags = w.flags.fetch_and(!DXGI_WAYLAND_RESIZED, Ordering::AcqRel);
+    let (cw, ch) = w.client_size();
+    unsafe {
+        if !width.is_null() {
+            *width = cw;
+        }
+        if !height.is_null() {
+            *height = ch;
+        }
+    }
+    flags
+}
+
+/// Sets the title of a window made by [`dxgi_wayland_create_window`] (no-op for others).
+///
+/// # Safety
+/// As [`dxgi_wayland_window_poll`]; `title` is a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxgi_wayland_window_set_title(hwnd: *mut c_void, title: *const c_char) {
+    let Some(w) = (unsafe { DxgiWaylandWindow::from_hwnd(hwnd) }) else { return };
+    if w.kind != KIND_OWNED || title.is_null() {
+        return;
+    }
+    let owned = unsafe { &*(hwnd as *const Owned) };
+    owned.top.set_title(unsafe { std::ffi::CStr::from_ptr(title) }.to_string_lossy().into_owned());
+    let _ = flush(&owned.conn);
+}
+
+/// Frees what [`dxgi_wayland_create_window`] or [`dxgi_wayland_window_wrap`] returned.
+///
+/// # Safety
+/// `hwnd` came from one of those and no swap chain uses it any more.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dxgi_wayland_destroy_window(hwnd: *mut c_void) {
+    let Some(w) = (unsafe { DxgiWaylandWindow::from_hwnd(hwnd) }) else { return };
+    match w.kind {
+        KIND_OWNED => drop(unsafe { Box::from_raw(hwnd as *mut Owned) }),
+        KIND_WRAPPED => drop(unsafe { Box::from_raw(hwnd as *mut DxgiWaylandWindow) }),
+        _ => {}
+    }
+}

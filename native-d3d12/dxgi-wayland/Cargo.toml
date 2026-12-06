@@ -1,0 +1,41 @@
+[package]
+name = "dxgi-wayland"
+version = "0.1.0"
+edition = "2024"
+description = "A small DXGI for native Linux D3D12 (vkd3d-proton) that presents to Wayland"
+publish = false
+
+[lib]
+# `dxgi`: the rlib links statically into a Rust host; `libdxgi.so` serves `-l dxgi`.
+name = "dxgi"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+] }
+windows-core = "0.62.2"
+ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+libc = "0.2"
+
+[workspace]
+members = [".", "smoke"]
+default-members = [".", "smoke"]
+
+[profile.release]
+debug = 1
+
+[patch.crates-io]
+windows = { path = "../winrs/windows" }
+windows-core = { path = "../winrs/windows-core" }
+windows-strings = { path = "../winrs/windows-strings" }
+windows-result = { path = "../winrs/windows-result" }
+windows-future = { path = "../winrs/windows-future" }

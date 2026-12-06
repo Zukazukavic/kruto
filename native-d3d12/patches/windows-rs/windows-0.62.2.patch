@@ -1,0 +1,12 @@
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-0.62.2/src/lib.rs b/windows-0.62.2/src/lib.rs
+--- a/windows-0.62.2/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-0.62.2/src/lib.rs	2026-11-27 12:24:04.704005288 +0000
+@@ -6,7 +6,7 @@
+ [Feature search](https://microsoft.github.io/windows-rs/features)
+ */
+ 
+-#![cfg(windows)]
++
+ #![doc(html_no_source)]
+ #![allow(non_snake_case, clashing_extern_declarations, non_upper_case_globals, non_camel_case_types, missing_docs, dead_code, clippy::all)]
+ #![cfg_attr(not(feature = "docs"), doc(hidden))]

@@ -1,0 +1,68 @@
+[package]
+name = "nativ64-larp"
+version = "0.1.0"
+edition = "2024"
+# Holds code from larp and VIctory (GPL-3.0-or-later); a nativ64-run built with the loader's
+# `larp` feature is GPL-3.0-or-later as a whole. The default build does not include it.
+license = "GPL-3.0-or-later"
+description = "larp's renderer behind nativ64's Xbox Direct3D 12 and XG imports (opt-in, a second base)"
+publish = false
+
+[lib]
+# rustdoc is not given the target's rustflags, so it never sees `larp_linux_d3d12` and stops
+# at lib.rs's `compile_error!`.
+doctest = false
+
+# As larp-native's workspace lints: its hook package and hle copies compile here unchanged.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+undocumented_unsafe_blocks = "allow"
+
+[dependencies]
+nativ64 = { path = "../nativ64" }
+nativ64-gpu = { path = "../nativ64-gpu" }
+# The renderer, built with `--config crates/nativ64-larp/linux-native-larp.toml` (Linux host
+# D3D12 on native vkd3d-proton). Without its DXGI forwarder: the `dxgi` crate is linked here.
+larp-gpu = { path = "../../../larp-native/crates/larp-gpu", default-features = false }
+# Texture layouts and the XMA decoder.
+larp-formats = { path = "../../../larp-native/crates/larp-formats" }
+# The hook package's tables, and what it and the settings copies use (later packages).
+larp-game = { path = "../../../larp-native/crates/larp-game" }
+larp-core = { path = "../../../larp-native/crates/larp-core" }
+# The shader translator and the content-addressed cache larp-gpu keeps its translations in, for
+# `--prepare` (`src/prepare.rs`), which makes the same cache entries without a device.
+larp-shader = { path = "../../../larp-native/crates/larp-shader" }
+larp-pipeline = { path = "../../../larp-native/crates/larp-pipeline" }
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+memchr = "2.8.3"
+# Its `tracy` feature stays off.
+larp-tracy = { path = "../../../larp-native/crates/larp-tracy" }
+# larp's own Win32 shim (version 0.2.0, so that it is not taken for victory's 0.1.0 in the lock).
+win32-linux = { path = "../../../larp-native/crates/win32-linux", default-features = false }
+dxgi = { package = "dxgi-wayland", path = "../../../native-d3d12/dxgi-wayland" }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+libc = "0.2"
+
+[dev-dependencies]
+# The loader's TEB for a thread in `loader`'s tests, and guest code in tests/faults.rs (the
+# loader without its `larp` feature: no cycle), as nativ64-victory takes it.
+nativ64-loader = { path = "../nativ64-loader" }
+
+[features]
+# larp-gpu's diagnostics (frame capture, the host debug layer, per-draw data).
+diagnostics = ["larp-gpu/diagnostics"]

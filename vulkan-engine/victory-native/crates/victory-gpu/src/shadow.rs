@@ -1,0 +1,9630 @@
+//! Host copies of title buffers (decision 0007, step 3 and "Copies of title
+//! memory"). Title buffers are title memory, which the host GPU cannot
+//! read, so a buffer a draw uses gets a persistent host buffer of its size
+//! on first use (system memory shaders may also write), and the ranges each
+//! submission reads (vertex, index and constant data, buffer views) are
+//! brought up to date from title memory before it runs: the 64 KiB pages
+//! the title wrote since they were last copied ([`crate::watch`]: write
+//! watching, or read-only guards on physical-page views), all of it where
+//! neither works. A title GPU address inside the buffer is the same offset
+//! in its copy. Ranges shaders write go back to title memory after the
+//! submission ([`Shadow::gpu_writes`]).
+//!
+//! shortcut: only the ranges draws are known to read are brought up to
+//! date (vertex and index buffer views, constant buffers in tables, root
+//! descriptors, buffer views in tables); buffers read through directly
+//! indexed heaps keep what their first use copied.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use crate::host::{HostList, host};
+use crate::watch::PAGE;
+
+/// The stripes of [`Shadow::merging`], by 64 KiB page of title memory
+/// (`page & 63`). A power of two, at most 64 (a bit each in a `u64`).
+const MERGE_STRIPES: usize = 64;
+
+/// The stripes of [`MERGE_STRIPES`] that title pages `[first, last)` touch,
+/// a bit each.
+#[inline]
+fn merge_mask(first: usize, last: usize) -> u64 {
+    if first >= last {
+        return 0;
+    }
+    if last - first >= MERGE_STRIPES {
+        return u64::MAX;
+    }
+    (first..last).fold(0, |mask, page| mask | 1 << (page & (MERGE_STRIPES - 1)))
+}
+
+/// Per-page write-watch copy stamps paired with the last/longest whole-range
+/// stamps so a single mutex guards both in [`Shadow::nothing_new_in`] and [`Shadow::copy_stale`].
+#[derive(Default)]
+struct CopiedState {
+    pages: Vec<u64>,
+    ranged: [(usize, usize, u64); 2],
+}
+
+/// A title buffer's host copy.
+pub(crate) struct Shadow {
+    /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
+    /// each, that what shaders wrote was put into since a refresh last looked
+    /// at them ([`Shadow::take_landed`]); empty until then.
+    landings: Mutex<Vec<u64>>,
+    /// Whether any is.
+    landing: std::sync::atomic::AtomicBool,
+    /// The bytes of `buffer`, once asked.
+    width: std::sync::OnceLock<u64>,
+    /// Whether `buffer` lies in the PC's memory ([`Shadow::in_pc_memory`]).
+    #[cfg(feature = "diagnostics")]
+    pc: std::sync::OnceLock<bool>,
+    pub(crate) buffer: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+    /// Where the title buffer starts and how long it is.
+    start: u64,
+    len: u64,
+    /// Per page of title memory from `start`'s on (and whole-range stamps): the
+    /// write-watch asking after which each was last copied (0: never).
+    copied: Mutex<CopiedState>,
+    /// Whether the memory is write-watched: unknown, yes, no.
+    watched: AtomicU8,
+    /// Ranges shaders of a submission not yet copied back may be writing:
+    /// title memory there is older than the copy.
+    pending: Mutex<Vec<(usize, usize)>>,
+    /// Mirror of `!pending.is_empty()` updated under `pending`'s lock to skip locking when empty.
+    has_pending: std::sync::atomic::AtomicBool,
+    /// With [`relay`]: how many submissions not yet copied back declared
+    /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
+    /// lock.
+    flights: Mutex<Flights>,
+    /// The copy's bytes before the submission ran, for the ranges its
+    /// shaders write (`pending`), each at its offset in the copy: what the
+    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
+    /// are set (and read).
+    before: Mutex<Option<Vec<u8>>>,
+    /// Held shared while pieces of the copy are landed (`crate::land`), each
+    /// its own bytes of it on several threads, and alone while title bytes
+    /// go in under shader writes ([`Shadow::merge_under_writes`]) or a
+    /// placed copy's ([`Shadow::placed_copy`]), which take `before`'s lock
+    /// too. Taken ahead of that one, and of `card.dirty`'s.
+    ///
+    /// In [`MERGE_STRIPES`] stripes by 64 KiB page of title memory, made when
+    /// first needed, and always taken in rising order: landings and merges
+    /// of other pages of the title's 174 MB heap no longer wait for each
+    /// other (trustno1 PR #1157).
+    merging: std::sync::OnceLock<Box<[RwLock<()>; MERGE_STRIPES]>>,
+    /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
+    /// hold the copy's bytes as they are now, and whether the snapshot is
+    /// counted in [`KEPT_BYTES`].
+    kept: Mutex<(Vec<bool>, bool)>,
+    /// When the copy was last asked for (`crate::host::moment`): a window
+    /// outside buffers nothing asked for in a while, and nothing holds, is
+    /// let go ([`let_go_idle`]).
+    used: AtomicU64,
+    /// The lowest and highest title address asked for in the copy (a
+    /// window is 4 MiB whatever was asked: measured for the memory line).
+    asked: [AtomicU64; 2],
+    /// Asks for the copy that gave no length (root views: they read from
+    /// their address to the copy's end, whatever lies there).
+    unsized_asks: AtomicU64,
+    /// Whether shaders were ever declared to write it.
+    written: std::sync::atomic::AtomicBool,
+    /// A number no other copy has had. Its address is no name for a copy:
+    /// one let go and another made may share it.
+    id: u64,
+    /// With [`cards`], for a big title buffer: `buffer` is in the card's
+    /// own memory, and this is the rest of the copy.
+    card: Option<Card>,
+    /// A window of title memory outside buffers, not a title buffer's copy.
+    window: bool,
+    /// Of a copy with two sides: only the dwords the title changed go up,
+    /// as with [`send_changed`] ([`by_address`]).
+    changes_only: std::sync::atomic::AtomicBool,
+    /// Whether this is [`by_address`]'s copy counted apart from the windows
+    /// ([`arenas_apart`]), and where its card side lies.
+    arena: Arena,
+    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
+    /// 0 not known yet, 1 no, 2 yes.
+    wc: AtomicU8,
+    /// A window in card memory the CPU maps ([`window_mapped_for`]).
+    mapped: bool,
+    /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
+    /// heap opened on the title memory itself, so shaders read and write
+    /// the title's own bytes and nothing is copied either way. The heap,
+    /// and the bytes from the buffer's first byte to `start` (the heap
+    /// begins on a 64 KiB line; a title buffer need not).
+    place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::lazy`: 0 not known yet, 1 not lazy, else its slot + 2.
+    lazy: AtomicUsize,
+}
+
+/// What a copy in the card's memory ([`cards`]) has beside the buffer
+/// shaders see.
+struct Card {
+    /// The CPU's side, in the PC's memory: what `data` maps. Title memory
+    /// is copied into it as into any copy, and what changed in it goes to
+    /// the card's side before the next submission.
+    staging: ID3D12Resource,
+    /// The card side's bytes as they were when the submission's shaders
+    /// started, in the card's memory too: made when shader writes are
+    /// first declared for the copy, and compared with the card's side, on
+    /// the card, after each submission that declares some.
+    before: Mutex<Option<ID3D12Resource>>,
+    /// Offsets of the copy whose bytes changed on the CPU's side and have
+    /// not gone to the card's side yet.
+    dirty: Mutex<Vec<(usize, usize)>>,
+    /// With [`relay`]: the offsets that went from `dirty` to the card's
+    /// side, each with the number of the send that took it
+    /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
+    /// Locked inside `dirty`'s lock.
+    sent: Mutex<SentRuns>,
+    /// Whether something was put into `dirty` since it was last taken.
+    touched: std::sync::atomic::AtomicBool,
+    /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
+    /// [`TOUCHED`] when `touched` is set.
+    me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
+    /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
+    size: u64,
+}
+
+/// Whether the host copies of big title buffers are in the card's own
+/// memory (on by default since run 75 showed it holds: the BVH skinning
+/// list went from 50.5 to 4.5 ms on the card; `VICTORY_CARD_BUFFERS=0`
+/// keeps every copy in the PC's memory, as before. Read when a copy is
+/// made, so it takes a fresh start).
+///
+/// Every host copy was a buffer in the PC's memory that the card reads
+/// and writes over the bus, so that our code can fill it and compare it.
+/// The title's shaders read almost all their buffer data from a few big
+/// title buffers (in the gameplay frame of run 69, 190-330 MB of distinct
+/// ranges of the 174 MB heap per list against 0-13 MB elsewhere), and a
+/// skinning dispatch of ONE group of 32 threads took 1.8 ms on the card
+/// (run 70): the time of some 170 loads one after the other, not of the
+/// arithmetic.
+///
+/// With the switch, a title buffer of [`card_limits`]' size or more has two
+/// sides. Shaders see `Shadow::buffer`, in the card's memory. The CPU's
+/// side (`Card::staging`, what `Shadow::data` maps) takes title memory as
+/// before, and the ranges that changed in it are copied to the card's side
+/// before each submission (`Host::card_before`). What shaders wrote is
+/// found on the card: after the submission's lists a compute pass of ours
+/// compares each declared range, by 64 KiB piece, with the card side's
+/// bytes from before (`Card::before`), and only the pieces that differ are
+/// fetched and merged into title memory, byte by byte as
+/// [`Shadow::copy_back`] does (`Host::card_back`, [`Shadow::card_merge`]).
+/// No snapshot is taken and nothing is compared on the CPU for such a copy.
+///
+/// What it assumes is what [`keeps`] assumes: shaders write a copy only in
+/// ranges declared as written. A write outside them is seen by later
+/// shaders, as before, and goes back to the title the next time a declared
+/// range holds its piece (before: never).
+pub(crate) fn cards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
+/// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
+///
+/// - Unknown (`None`, e.g. WARP): `(16, 512)` MiB.
+/// - `<= 12 GiB` (8–12 GB cards, whose WDDM budget is below 12 GiB): 16 MiB,
+///   and 18% of the budget between 512 and 2048 MiB. At 512 an RTX 4070
+///   SUPER (budget 11,229 MB) kept 592 MB of copies on the card and 5.7 GB in
+///   the PC's memory, which its shaders read over the bus: the opening
+///   cutscene's six heaviest compute passes took 42, 32, 27, 22, 19 and 19 ms
+///   and the card was 97% busy at 3 fps; at 2048 (1,979 MB on the card) the
+///   three heaviest took 0.19, 0.25 and 0.41 ms, all of the title's commands
+///   27-44 ms a frame, and the release build ran gameplay at 21-25 fps
+///   (2026-11-26, logs coolfox-20261126-134258 / -140021 / -140546).
+/// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
+///   ~13.5–15.2 GiB): `(4, 3072)` MiB.
+/// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
+///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
+///   still leave headroom for textures and render targets.
+fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
+    let Some(budget_bytes) = local_vram_budget else {
+        return (16, 512);
+    };
+    let budget_mb = budget_bytes >> 20;
+    const TWELVE_GIB_MB: u64 = 12 * 1024;
+    const TWENTY_GIB_MB: u64 = 20 * 1024;
+    if budget_mb <= TWELVE_GIB_MB {
+        (16, (budget_mb * 18 / 100).clamp(512, 2048))
+    } else if budget_mb < TWENTY_GIB_MB {
+        (4, 3072)
+    } else {
+        (1, (budget_mb / 4).min(8192))
+    }
+}
+
+/// Resolve `(min_bytes, max_bytes)` from the adapter's local VRAM budget and
+/// optional explicit MiB overrides from `VICTORY_CARD_BUFFERS_MIN_MB` /
+/// `VICTORY_CARD_BUFFERS_MB`.
+fn resolve_card_limits(
+    local_vram_budget: Option<u64>,
+    min_mb_override: Option<u64>,
+    max_mb_override: Option<u64>,
+) -> (u64, u64) {
+    const MIB: u64 = 1 << 20;
+    let (default_min_mb, default_max_mb) = default_card_limits_mb(local_vram_budget);
+    let min_bytes = min_mb_override.unwrap_or(default_min_mb).saturating_mul(MIB).max(MIB);
+    let max_bytes = max_mb_override.unwrap_or(default_max_mb).saturating_mul(MIB);
+    (min_bytes, max_bytes)
+}
+
+/// The smallest title buffer whose copy goes to the card's memory, and the
+/// most bytes of such copies (their "before" twins not counted: a copy
+/// shaders write takes its size twice), both in bytes:
+/// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
+/// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
+/// `<= 12 GiB` budgets, 4 MiB / 3072 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// on `>= 20 GiB` budgets), and explicit env vars always override.
+fn card_limits() -> (u64, u64) {
+    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let (mut min_bytes, max_bytes) = resolve_card_limits(
+            vram_budget,
+            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
+            env_mb("VICTORY_CARD_BUFFERS_MB"),
+        );
+        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
+        // least size in KiB, so that it can go under 1 MiB: 64 is every title
+        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+        // in the PC's memory every load, store and atomic a shader does on
+        // them crosses the bus.
+        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+            && kib > 0
+        {
+            min_bytes = kib << 10;
+        }
+        if card_all() {
+            min_bytes = 0;
+        }
+        tracing::info!(
+            vram_budget_mb = vram_budget.map(|b| b >> 20),
+            card_buffers_min_kb = min_bytes >> 10,
+            card_buffers_max_mb = max_bytes >> 20,
+            "card buffer limits"
+        );
+        (min_bytes, max_bytes)
+    })
+}
+
+/// Bytes alive of copies' card sides, and of their "before" twins.
+static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the texture queue leaves room on the card for the card copies
+/// of title buffers that are not made yet
+/// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
+///
+/// The copies are made in one burst when the world loads (run 189: 94 of
+/// its 95 within two seconds, right before the first world frame), and
+/// [`card_for`] makes one only while the card is under eight tenths of its
+/// budget. That held as long as the textures picked by index filled the
+/// card after the burst. Since the texture queue keeps packed neighbours
+/// (52b8060) it fills the card while the world loads: 85% and more at the
+/// burst in runs 190 to 192, so one copy of 95 was made, the CPU looked
+/// for shader writes in 600 to 720 MB a frame where it had been 30, and
+/// the frame went from about 240 to 370-470 ms.
+///
+/// With the switch, the texture queue's rule (`resource::room`) counts the
+/// part of [`card_limits`]' second number that no copy has taken yet as
+/// used, and a copy may be made up to nine tenths of the budget: the room
+/// it takes was kept for it. After the burst what is kept is what the
+/// burst left of the limit (87 MB of 1,024 in run 189).
+///
+/// On by default from the build after run 199
+/// (`VICTORY_CARD_ROOM_FOR_BUFFERS=0`: off, as before). Run 193 had it on and still made 31 copies of 95: the copies
+/// and the world's render targets (+1,603 MB) arrive in the same first
+/// world frame and raced for the 448 MB left under the line, and a copy
+/// turned down is not asked for again (`lookup` asks once), while its room
+/// went on being kept (616 MB to the end of the run). So now: the texture
+/// queue also keeps room for the targets (`resource::targets_room_kept`),
+/// a copy is made up to 97 hundredths of the budget (its room was kept),
+/// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
+fn card_room_kept_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+/// Title buffers big enough for a copy in the card's memory that were
+/// turned down for want of room, since the start, and their bytes: their
+/// copies stay in the PC's memory for as long as the title keeps the
+/// buffers, so no room is kept for them any more.
+static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The bytes of the card's memory the texture queue leaves free for card
+/// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
+/// the switch off or without card copies.
+pub(crate) fn card_room_kept() -> u64 {
+    if !card_room_kept_on() || !cards() {
+        return 0;
+    }
+    // Not more than such copies came to in any session, whatever they may
+    // come to: on a card of 24 GB a quarter of its budget was kept for them,
+    // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
+    // no texture was made any more with 5 GB of the card free (session
+    // play-1125-0127: 1,453 passes refused, the ground and people black).
+    const SEEN: u64 = 1 << 30;
+    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+}
+
+/// The copies in the card's memory.
+static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// The copies in the card's memory whose `touched` was set since
+/// [`card_dirty`] last took them (a copy may be on it twice). Before, each
+/// submission looked at every copy (some 3,900 in the first gameplay area,
+/// about 28 submissions a frame) to find the few dozen with changes.
+static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// `shadow`, just made with a card side, is noted among the copies in the
+/// card's memory; the copies let go are dropped from the list once it has
+/// doubled since that was last done.
+fn carded(shadow: &Arc<Shadow>) {
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    let Some(card) = &shadow.card else {
+        return;
+    };
+    let _ = card.me.set(Arc::downgrade(shadow));
+    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    carded.push(Arc::downgrade(shadow));
+    if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
+        carded.retain(|weak| weak.strong_count() > 0);
+        KEPT.store(carded.len(), Ordering::Relaxed);
+    }
+}
+
+/// Since the last frame line: bytes copied to card sides and the ranges
+/// they were; pieces compared on the card, pieces fetched and their
+/// bytes; the waits for the card the fetches added and their microseconds.
+pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+pub(crate) fn live_span_bytes() -> u64 {
+    CARD_BYTES[0].load(Ordering::Relaxed)
+        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
+}
+
+/// [`CARD_STATS`], taken; then the copies in the card's memory, their
+/// bytes and their "before" twins' bytes.
+pub(crate) fn card_stats() -> [u64; 10] {
+    let mut out = [0u64; 10];
+    for (i, stat) in CARD_STATS.iter().enumerate() {
+        out[i] = stat.swap(0, Ordering::Relaxed);
+    }
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
+        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + ARENA_CARD_BYTES.load(Ordering::Relaxed)
+        + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
+    out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    out
+}
+
+/// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
+/// for each 64 KiB piece (a copy that does not start on a piece boundary
+/// has one piece more).
+pub(crate) fn card_hash_bytes(size: u64) -> u64 {
+    (size / PIECE as u64 + 2) * 16
+}
+
+/// A buffer of `size` bytes in the card's memory for a title buffer's
+/// copy, if the copy is to be there: [`cards`] is on, the size is within
+/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
+/// host has what it takes (`Host::card_ready`).
+fn card_for(size: u64) -> Option<ID3D12Resource> {
+    let there = card_room_for(size);
+    if there.is_some() || !card_all() || size >= 1 << 30 {
+        return there;
+    }
+    // Two sides all the same, the card's in the PC's memory.
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    let (buffer, _) = host.shared_buffer(size)?;
+    CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    Some(buffer)
+}
+
+/// Whether every title buffer's copy has two sides, however small
+/// (`VICTORY_CARD_ALL=1`; off by default).
+///
+/// A copy with one side, in the PC's memory, is what the card reads while
+/// our refreshes write it: a submission that is prepared changes it under
+/// the ones in the air ahead of it. The title's CPU does not write what they
+/// still read, but its own buffer copies are done by us at preparing
+/// (`crate::host::send` has the order of those right for copies with two
+/// sides), and so are the bytes put in beside shaders' writes.
+fn card_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+}
+
+/// [`card_for`] in the card's own memory.
+fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+    if !cards() {
+        return None;
+    }
+    let (least, most) = card_limits();
+    if size < least || size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    crate::ahead::want_card();
+    // Only while the card has room: with this copy on it, a fifth of the
+    // budget the system gives us must still be free. Copies are made when
+    // the world loads, before the textures fill the card; the texture
+    // queue's own rule (`resource::room`: nine tenths of the budget) counts
+    // them, so the card's use stays where it was and the textures' share
+    // shrinks by the copies' bytes, at most `card_limits`' second number.
+    // (With `card_room_kept_on` the texture queue kept this copy's room
+    // free, and the copy may go up to the queue's own line.)
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * hundredths
+    {
+        // Said, with the numbers it was decided by: run 193 made 31 copies
+        // of 95 and no line named the others. The first 64, then every
+        // 32nd.
+        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
+        if n <= 64 || n.is_multiple_of(32) {
+            tracing::info!(
+                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
+                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                size >> 10,
+                used >> 20,
+                budget >> 20,
+                (budget / 100 * hundredths) >> 20,
+                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                most >> 20,
+                n,
+                bytes >> 20,
+                crate::frame::current()
+            );
+        }
+        return None;
+    }
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
+    let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
+    let buffer = ahead.or_else(|| host.uav_buffer(size));
+    if buffer.is_none() {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    }
+    buffer
+}
+
+/// The most bytes of windows outside buffers whose copies go to the card's
+/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+///
+/// Windows are two thirds of the PC memory the card shares (run 104: 861
+/// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
+/// or constants from the title's own allocator reads them over the bus.
+/// Shaders write none of them (run 91: "0.0 MB compared in 0 ranges of
+/// windows"), so a window on the card needs only what a card copy has
+/// already: the CPU's side takes title memory as before, and what changed
+/// in it goes up before each submission. No hashes, no compare, no fetch,
+/// unless a shader does declare a write to it one day.
+///
+/// A window goes to the card while there is room under this number and
+/// while a fifth of the card's budget is free, as title buffers do
+/// (`card_for`): textures keep their room, and once they have filled the
+/// card later windows stay where they are. The CPU's side stays in the PC's
+/// memory, so the memory shared with the card does not shrink by this
+/// alone; what moves is what shaders read.
+///
+/// Unset, it follows the card's budget ([`default_window_card_mb`]).
+fn window_card_most() -> u64 {
+    // `VICTORY_HOT_AB` file: read at each placement; windows already placed stay where they are.
+    if let Some(mb) = crate::hot::over("VICTORY_CARD_WINDOWS_MB").and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb << 20;
+    }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        let mb = asked.unwrap_or_else(|| default_window_card_mb(budget()));
+        tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
+        mb << 20
+    })
+}
+
+/// The default of [`window_card_most`], in MiB, from the card's budget in
+/// bytes: none when it is not known; 9% of it (at most 1024 MiB) for 8-12 GiB,
+/// 21% clamped to `2048..=3072` MiB on 16 GB cards, and 20% (up to 4096 MiB)
+/// from 20 GiB on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the
+/// copies of title buffers at 2048 ([`default_card_limits_mb`]), moved the
+/// reads of the title's allocator off the bus: the release build's gameplay
+/// went from 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 20 * 1024 => (mb / 5).min(4096),
+        Some(mb) if mb > 12 * 1024 => (mb * 21 / 100).clamp(2048, 3072),
+        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        _ => 0,
+    }
+}
+
+/// Bytes alive of windows' card sides ([`window_card_most`]).
+static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// What a copy of [`by_address`] is, when the ray-tracing arenas are counted
+/// apart from the windows ([`arenas_apart`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arena {
+    /// Not counted apart: a window's, or any copy while [`arenas_apart`] is off.
+    No,
+    /// Its card side in the card's memory ([`ARENA_CARD_BYTES`]).
+    OnCard,
+    /// Its card side in the PC's memory: nothing of the card's ([`ARENA_SPILLED_BYTES`]).
+    Spilled,
+}
+
+/// With `VICTORY_BVH_BUILDER=1`: the copies of title memory by address
+/// ([`by_address`]: the ray-tracing arenas, their directory, windows around
+/// small buffers) count against their own most ([`arena_card_most`]), alive
+/// bytes, not against the windows' card room ([`window_card_most`]). They
+/// were added to [`WINDOW_CARD_BYTES`], those in the PC's memory too, and
+/// the builder's arenas (64 MiB each, up to 4 GiB) took the windows' room,
+/// so the title's allocator reads went back over the bus. Upstream PR #971
+/// (bc34ae72) does it in every run; here only with the builder, so that a
+/// run without it places every copy where it did.
+fn arenas_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Bytes alive of the card sides of [`by_address`]'s copies in the card's
+/// memory, with [`arenas_apart`].
+static ARENA_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes alive of [`by_address`]'s copies whose card side is in the PC's
+/// memory instead, with [`arenas_apart`].
+static ARENA_SPILLED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The most [`ARENA_CARD_BYTES`] may come to: 4 GiB unless `VICTORY_MEMORY_CARD_MB` says otherwise.
+fn arena_card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    })
+}
+
+/// `(on the card, in the PC's memory, at most on the card)`, in bytes, of
+/// [`by_address`]'s copies alive; `None` unless [`arenas_apart`].
+pub(crate) fn arena_bytes() -> Option<(u64, u64, u64)> {
+    arenas_apart().then(|| {
+        (ARENA_CARD_BYTES.load(Ordering::Relaxed), ARENA_SPILLED_BYTES.load(Ordering::Relaxed), arena_card_most())
+    })
+}
+
+/// Adds `len` to `counter` if the sum stays within `most`; otherwise leaves it as it was.
+fn take_under(counter: &AtomicU64, len: u64, most: u64) -> bool {
+    if counter.fetch_add(len, Ordering::Relaxed) + len > most {
+        counter.fetch_sub(len, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// A buffer in the card's memory for a window of `size` bytes, if it is to
+/// be there ([`window_card_most`]).
+fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+    let there = window_room_for(size);
+    if there.is_some() || !windows_own() || !cards() {
+        return there;
+    }
+    // Two sides all the same, the card's in the PC's memory.
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    crate::ahead::want_card();
+    let (buffer, _) = host.shared_buffer(size)?;
+    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    Some(buffer)
+}
+
+/// The most bytes of windows outside buffers that lie in the card's memory
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
+/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
+/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
+/// only writes them, as no shader is declared to write a window; if one were,
+/// its snapshot and compare would read through the bus, right but slow. In a
+/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
+/// instead of 36; filling them costs the CPU what it did.
+///
+/// Windows go there while a fifth of the card's budget is free, as with
+/// [`window_room_for`], which this comes before.
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+    })
+}
+
+/// Bytes alive of windows in card memory the CPU maps.
+static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
+/// to be there ([`window_mapped_most`]).
+fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = window_mapped_most();
+    if most == 0 {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// Whether windows outside buffers have two sides too, so that submissions
+/// in the air read the bytes they were prepared with (`VICTORY_WINDOWS_OWN=1`;
+/// off by default: it takes the windows' bytes again, 3.3 GB in capture
+/// replay2, and what changes in them under submissions in the air is what the
+/// title's CPU writes, which it does not while they read it).
+fn windows_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
+}
+
+/// Windows outside buffers since the start, how many and their bytes: made
+/// with a side in the card's memory; made in the PC's memory alone; and of
+/// those, the ones turned down because a part of the card's budget must
+/// stay free, and the ones turned down for want of room under
+/// [`window_card_most`].
+static WINDOWS_MADE: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn window_made(which: usize, size: u64) {
+    WINDOWS_MADE[2 * which].fetch_add(1, Ordering::Relaxed);
+    WINDOWS_MADE[2 * which + 1].fetch_add(size, Ordering::Relaxed);
+}
+
+/// The frame line of [`WINDOWS_MADE`]: every draw that takes its vertices,
+/// indices or constants from a window in the PC's memory has the card fetch
+/// them over the bus ([`window_card_most`]), and no line said how many
+/// windows that is.
+pub(crate) fn window_line() {
+    let n = |i: usize| WINDOWS_MADE[i].load(Ordering::Relaxed);
+    if n(0) + n(2) == 0 {
+        return;
+    }
+    tracing::info!(
+        "windows outside buffers made since the start: {} with a side in the card's memory ({} MB), {} in the PC's memory alone \
+         ({} MB: the card reads those over the bus); of the latter {} ({} MB) because the card had less than {} % of its budget \
+         free (VICTORY_WINDOWS_LATE=1: 3 %), {} ({} MB) for want of room under {} MB (VICTORY_CARD_WINDOWS_MB); alive now on \
+         the card with the memory by address: {} MB; of the memory by address made since the start {} pieces ({} MB) lie in the \
+         card's own memory and {} ({} MB) in the PC's (counted with the card's in the number before)",
+        n(0),
+        n(1) >> 20,
+        n(2),
+        n(3) >> 20,
+        n(4),
+        n(5) >> 20,
+        100 - window_line_hundredths(),
+        n(6),
+        n(7) >> 20,
+        window_card_most() >> 20,
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+        BY_ADDRESS[0].load(Ordering::Relaxed),
+        BY_ADDRESS[1].load(Ordering::Relaxed) >> 20,
+        BY_ADDRESS[2].load(Ordering::Relaxed),
+        BY_ADDRESS[3].load(Ordering::Relaxed) >> 20
+    );
+}
+
+/// Whether a window still goes to the card when the textures have filled it
+/// (`VICTORY_WINDOWS_LATE=1`; off by default).
+///
+/// A window got its side on the card only while a fifth of the card's budget
+/// was free. The texture queue fills the card to its own line (92 % of the
+/// budget: "the texture queue's room ... against a line of 9375 MB"), so
+/// from the first minute in the world every new window stayed in the PC's
+/// memory, whatever was left of the windows' own room
+/// ([`window_card_most`]): run 410 ended with 9,087 MB in use of 10,143 (90
+/// %). With the switch a window goes up while 3 % of the budget is free, as
+/// a title buffer does with its room kept (`card_room_kept_on`), still at
+/// most [`window_card_most`] bytes of them in all. The texture queue counts
+/// what the card holds, so the textures' share shrinks by what the windows
+/// take: at most the windows' room, which the budget rule meant for them.
+fn windows_late_for(override_val: Option<&str>, local_vram_budget: Option<u64>) -> bool {
+    match override_val.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => local_vram_budget.is_some_and(|b| (b >> 20) > 12 * 1024),
+    }
+}
+
+fn windows_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let override_val = std::env::var("VICTORY_WINDOWS_LATE").ok();
+        let budget = host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
+        windows_late_for(override_val.as_deref(), budget)
+    })
+}
+
+/// The hundredths of the card's budget a new window may fill it to.
+fn window_line_hundredths() -> u64 {
+    if windows_late() { 97 } else { 80 }
+}
+
+/// Previously-mapped 4 MiB card-side window buffers kept alive across
+/// `let_go_idle` churn so new windows reuse already-resident VRAM without
+/// synchronous `CreateCommittedResource`/`MakeResident`/`mapped` stalls.
+const MAX_SPARE_WINDOWS: usize = 16;
+static SPARE_WINDOW_CARDS: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+/// Whether a new window's card side may be a spare one ([`SPARE_WINDOW_CARDS`]);
+/// `VICTORY_SPARE_WINDOWS=0`: every one made afresh, as before. A spare one holds
+/// what its last window left there, not zeros, and `send_changed` counts on a
+/// card side that began as zeros for pages it never sent whole.
+fn spare_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPARE_WINDOWS").is_none_or(|v| v != "0"))
+}
+
+/// Drops any cached idle card window buffers (e.g. when VRAM headroom tightens).
+pub(crate) fn trim_window_spare() {
+    let freed = std::mem::take(&mut *SPARE_WINDOW_CARDS.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(freed);
+}
+
+/// [`window_card_for`] in the card's own memory.
+fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+    let most = window_card_most();
+    if most == 0 || !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    crate::ahead::want_card();
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * window_line_hundredths()
+    {
+        window_made(2, size);
+        return None;
+    }
+    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+        window_made(3, size);
+        return None;
+    }
+    let reused = if size == WINDOW && spare_windows() {
+        SPARE_WINDOW_CARDS.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    } else {
+        None
+    };
+    let buffer = reused.or_else(|| host.uav_buffer(size));
+    if buffer.is_none() {
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    buffer
+}
+
+/// The offsets of a copy in the card's memory that changed on its CPU side
+/// ([`card_dirty`]), in order and joined: shared with the note of their send
+/// ([`SentRuns`]), not copied for it (trustno1 PR #1345).
+pub(crate) type DirtyRanges = Arc<Vec<(usize, usize)>>;
+
+/// What went up, by send: its number, and the offsets, in order and joined
+/// (a refresh sends thousands of runs of a few words).
+#[derive(Default)]
+struct SentRuns(Vec<(u64, DirtyRanges)>);
+
+impl SentRuns {
+    #[cfg(test)]
+    fn note(&mut self, number: u64, ranges: Vec<(usize, usize)>) {
+        self.note_joined(number, Arc::new(joined(ranges)));
+    }
+
+    /// `ranges` are in order and joined.
+    fn note_joined(&mut self, number: u64, ranges: DirtyRanges) {
+        if ranges.is_empty() {
+            return;
+        }
+        match self.0.iter_mut().find(|s| s.0 == number) {
+            Some((_, all)) => *all = Arc::new(joined([all.as_slice(), ranges.as_slice()].concat())),
+            None => self.0.push((number, ranges)),
+        }
+    }
+
+    /// Sends up to `number` are of no use any more.
+    fn forget(&mut self, number: u64) {
+        self.0.retain(|s| s.0 > number);
+    }
+
+    /// Adds to `out` what sends after `number` took of `[from, to)`.
+    fn near(&self, number: u64, from: usize, to: usize, out: &mut Vec<(usize, usize)>) {
+        for (_, ranges) in self.0.iter().filter(|s| s.0 > number) {
+            let first = ranges.partition_point(|r| r.1 <= from);
+            out.extend(ranges[first..].iter().take_while(|r| r.0 < to).copied());
+        }
+    }
+
+    #[cfg(test)]
+    fn of(all: &[(usize, usize, u64)]) -> SentRuns {
+        let mut sent = SentRuns::default();
+        for &(a, b, number) in all {
+            sent.note(number, vec![(a, b)]);
+        }
+        sent
+    }
+}
+
+/// The copies in the card's memory whose CPU side changed since they were
+/// last asked: each with the changed offsets, in order and joined where
+/// they touch. The ranges are taken: the caller copies them to the card's
+/// side (`Host::card_before`).
+///
+/// With [`relay`], `sent_as` is the number of the send that takes them
+/// (`crate::host`'s order of the queue): each range is noted with it, in
+/// the same lock that took it, so that a merge of pieces fetched before
+/// that send knows the card did not hold these bytes yet
+/// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
+/// be merged came after are dropped.
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
+    let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
+    let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
+    touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
+    touched.dedup_by(|a, b| a.ptr_eq(b));
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    for weak in touched {
+        let Some(shadow) = weak.upgrade() else {
+            continue;
+        };
+        let ranges = shadow
+            .card
+            .as_ref()
+            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+            .map(|c| {
+                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                // Never what the card alone holds (`crate::lazy::fetch`):
+                // the CPU side is stale there. Nothing marks it to go up;
+                // if something did, it comes down first (and goes up as
+                // the card's own bytes): no byte to go up is dropped.
+                shadow.fetch_if_cards(&ranges);
+                if relay() {
+                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                    sent.forget(fetched);
+                    sent.note_joined(sent_as, ranges.clone());
+                }
+                ranges
+            });
+        if let Some(ranges) = ranges
+            && !ranges.is_empty()
+        {
+            out.push((shadow, ranges));
+        }
+    }
+    out
+}
+
+/// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
+/// pages the write watch and the guards hold for unchanged since they were
+/// taken, compared with title memory, `most` bytes a call in turn. `say` gets
+/// the copy, the title address of a page that is not the same, the words that
+/// differ and the first of them (its address, the copy's value, title
+/// memory's). Returns the bytes compared.
+pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize, (usize, u32, u32))) -> usize {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
+    all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
+    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.sort_by_key(|s| s.id);
+    let next = NEXT.load(Ordering::Relaxed);
+    let turn = all.partition_point(|s| s.id < next);
+    let mut done = 0;
+    let mut title = vec![0u8; PAGE];
+    for shadow in all[turn..].iter().chain(&all[..turn]) {
+        if done >= most {
+            NEXT.store(shadow.id, Ordering::Relaxed);
+            break;
+        }
+        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        // (What it finds written stays noted for the next refresh.)
+        let Some((_, written)) = crate::watch::writes(start, end, true) else {
+            continue;
+        };
+        let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
+        let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).pages.clone();
+        for (i, &at) in copied.iter().enumerate() {
+            let page = start / PAGE + i;
+            if at == 0 || written.get(&page).is_some_and(|&w| w > at) {
+                continue;
+            }
+            let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+            let title = &mut title[..hi - lo];
+            if !crate::host::read_into(lo as *const u8, title) {
+                continue;
+            }
+            done += hi - lo;
+            // SAFETY: inside the mapping; nothing is in the air and the
+            // submission lock is held.
+            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
+            if held == title {
+                continue;
+            }
+            let word = |b: &[u8], k: usize| u32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+            let differ: Vec<usize> = (0..(hi - lo) & !3).step_by(4).filter(|&k| word(held, k) != word(title, k)).collect();
+            // Written meanwhile: not stale, and the next refresh sees it.
+            let again = crate::watch::writes(lo, hi, true).is_none_or(|(_, w)| w.iter().any(|&(p, w)| p == page && w > at));
+            if let Some(&k) = differ.first()
+                && !again
+            {
+                say(shadow, lo, differ.len(), (lo + k, word(held, k), word(title, k)));
+            }
+        }
+    }
+    done
+}
+
+/// Copies of memory (from, to, bytes: apart), on several threads if they are
+/// many.
+pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes > 4 << 20 {
+        wide(copy_jobs(copies));
+        return;
+    }
+    for (src, dst, len) in copies {
+        // SAFETY: the caller's ranges.
+        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+    }
+}
+
+/// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
+/// goes up to the copies in the card's memory that hold it, whether their
+/// CPU side held the same before or not. Left out is what shaders in the air
+/// may be writing (such a copy waits for them, or is done on the card).
+pub(crate) fn send_copied(dst: usize, len: usize) {
+    for shadow in carded_copies() {
+        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+        let (from, to) = (dst.max(start), (dst + len).min(end));
+        if from >= to {
+            continue;
+        }
+        let busy: Vec<(usize, usize)> =
+            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        for (a, b) in outside(from, to, busy) {
+            shadow.copy(a, b);
+        }
+    }
+}
+
+/// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
+pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+}
+
+/// Ranges noted to go up to a copy's card side that reached past its card
+/// buffer ([`Shadow::card_changed_runs`]), since the start: how many, and
+/// the bytes past it.
+pub(crate) static PAST_CARD_END: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether what our own passes write on the card through root views (which
+/// have no bounds there: a write past the buffer is a page fault, or lands
+/// in another buffer) is cut to the buffer it is meant for
+/// (`VICTORY_RAW_WRITE_GUARD=0`: as asked, as before; the probes still say
+/// it). On by default: it changes nothing but writes that would leave their
+/// buffer.
+pub(crate) fn raw_write_guard() -> bool {
+    crate::toggled!("VICTORY_RAW_WRITE_GUARD")
+}
+
+/// For [`Shadow::card_changed_runs`]: the run `[from, to)` of `shadow`
+/// reaches past its card buffer of `size` bytes. Counted and said (the first
+/// 32 times, then at powers of two), with the code that noted it; the part
+/// inside the buffer, or none, with [`raw_write_guard`].
+#[cold]
+fn past_card_end(
+    shadow: &Shadow,
+    (from, to): (usize, usize),
+    size: usize,
+    caller: &'static std::panic::Location<'static>,
+) -> Option<(usize, usize)> {
+    let n = PAST_CARD_END[0].fetch_add(1, Ordering::Relaxed) + 1;
+    PAST_CARD_END[1].fetch_add((to - from.max(size)) as u64, Ordering::Relaxed);
+    let guard = raw_write_guard();
+    if n <= 32 || n.is_power_of_two() {
+        tracing::error!(
+            n,
+            copy = shadow.id,
+            title = format_args!("{:#x}+{:#x}", shadow.start, shadow.len),
+            card_bytes = format_args!("{size:#x}"),
+            card_va = format_args!("{:#x}", shadow.gpu),
+            range = format_args!("{from:#x}..{to:#x}"),
+            past = format_args!("{:#x}", to - size),
+            title_at = format_args!("{:#x}", shadow.start + from as u64),
+            noted_by = %caller,
+            cut = guard,
+            "RAW-WRITE: a range to go up to a copy in the card's memory reaches past its buffer: the pass that sends it \
+             (stores through a root view, no bounds) would write past it (VICTORY_RAW_WRITE_GUARD=0: sent as asked)"
+        );
+    }
+    if !guard {
+        return Some((from, to));
+    }
+    (from < size).then_some((from, size))
+}
+
+/// Ranges in order, those that overlap or touch as one.
+fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
+    // (The sort that finds what is in order already: they come as a few
+    // stretches of tens of thousands in order, put behind one another.)
+    if !ranges.is_sorted() {
+        ranges.sort();
+    }
+    // In place (trustno1 PR #1345).
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (from, to) = ranges[i];
+        if from <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(to);
+        } else {
+            out += 1;
+            ranges[out] = (from, to);
+        }
+    }
+    ranges.truncate(out + 1);
+    ranges
+}
+
+/// Runs of pieces to hash again (`Host::card_before`), those that overlap
+/// or touch as one, in order: every piece of `runs` is in the result once
+/// and no other piece is. Ranges sent up lie close together (514 a frame
+/// for 87 MB in run 102), and each had a pass of its own over its pieces,
+/// so a piece that held several ranges was hashed once for each.
+pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+    runs.sort_unstable_by_key(|r| r.first);
+    let mut out: Vec<CardSpan> = Vec::new();
+    for run in runs {
+        match out.last_mut() {
+            Some(last) if run.first <= last.first + last.pieces => {
+                last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+                last.to = last.to.max(run.to);
+            }
+            _ => out.push(run),
+        }
+    }
+    out
+}
+
+/// A declared range of a copy in the card's memory, as the compare on the
+/// card takes it: its offsets in the copy, its first 64 KiB piece (pieces
+/// are cut at multiples of 64 KiB of title memory; piece 0 holds offset
+/// 0), how many pieces hold it, and where the copy starts in piece 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CardSpan {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) first: u32,
+    pub(crate) pieces: u32,
+    pub(crate) skew: u32,
+}
+
+/// [`CardSpan`] for offsets `[from, to)` (`from < to`) of a copy of title
+/// memory from `start` on.
+fn card_span_of(start: usize, from: usize, to: usize) -> CardSpan {
+    let pieces = pieces_of(start, from, to);
+    CardSpan {
+        from: from as u32,
+        to: to as u32,
+        first: pieces.start as u32,
+        pieces: pieces.len() as u32,
+        skew: (start % PIECE) as u32,
+    }
+}
+
+/// The offsets of piece `i` of `span` that lie in the span, for a copy of
+/// `len` bytes of title memory from `start` on: what is fetched and merged
+/// of a piece the compare found differing.
+fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, usize) {
+    let (lo, hi) = piece_at(start, len, (span.first + i) as usize);
+    (lo.max(span.from as usize), hi.min(span.to as usize))
+}
+
+/// The offsets [`Shadow::card_hashed`] gives, for a card's buffer of `size`
+/// bytes for title memory from `start` on.
+fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
+    let (lo, hi) = piece_at(start, size, piece);
+    (lo & !15, hi.next_multiple_of(16))
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+
+    /// trustno1 PR #1345: ranges joined in place, sorted or not, as a new
+    /// list of them was.
+    #[test]
+    fn joined_in_place_handles_sorted_and_unsorted_ranges() {
+        assert_eq!(joined(Vec::new()), Vec::new());
+        assert_eq!(joined(vec![(4, 8)]), vec![(4, 8)]);
+        assert_eq!(joined(vec![(0, 4), (4, 8), (12, 16), (14, 20)]), vec![(0, 8), (12, 20)]);
+        assert_eq!(joined(vec![(20, 24), (4, 8), (6, 12), (24, 28), (0, 2)]), vec![(0, 2), (4, 12), (20, 28)]);
+        assert_eq!(joined(vec![(0, 10), (2, 3), (3, 12), (12, 12)]), vec![(0, 12)]);
+    }
+
+    /// Joined runs hold every piece of the runs given, once, and no other.
+    #[test]
+    fn piece_runs_join_without_losing_or_adding_pieces() {
+        let run = |first: u32, pieces: u32| CardSpan {
+            from: first * 65536,
+            to: (first + pieces) * 65536,
+            first,
+            pieces,
+            skew: 7,
+        };
+        let runs = vec![run(40, 1), run(3, 2), run(4, 1), run(5, 3), run(40, 1), run(9, 1), run(41, 2), run(100, 1)];
+        let mut wanted: Vec<u32> = runs.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let joined = joined_piece_runs(runs);
+        let got: Vec<u32> = joined.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
+        assert_eq!(got, wanted);
+        assert_eq!(joined.iter().map(|r| (r.first, r.pieces)).collect::<Vec<_>>(), [(3, 5), (9, 1), (40, 3), (100, 1)]);
+        assert!(joined.iter().all(|r| r.skew == 7));
+        assert!(joined_piece_runs(Vec::new()).is_empty());
+    }
+
+    /// The offsets the compare's shader takes for a piece (`CARD_COMPARE`
+    /// in host.rs), before it widens them to 16 bytes.
+    fn shader_piece(span: &CardSpan, i: u32) -> (u32, u32) {
+        let piece = span.first + i;
+        let lo = piece * 65536;
+        let lo = if lo > span.skew { lo - span.skew } else { 0 };
+        let hi = (piece + 1) * 65536 - span.skew;
+        (lo.max(span.from), hi.min(span.to))
+    }
+
+    /// The pieces of a span cover it without gaps, and the shader's
+    /// arithmetic names the same bytes as ours.
+    #[test]
+    fn the_shader_and_the_merge_cut_the_same_pieces() {
+        for start in [0usize, 4096, PIECE - 16, PIECE, 3 * PIECE + 0x1f00, 0xd_b790_df00] {
+            let len = 5 * PIECE + 4096;
+            for (from, to) in [(0, len), (0, 1), (16, PIECE), (PIECE - 4, PIECE + 4), (2 * PIECE, len), (12345, 4 * PIECE + 7)] {
+                let span = card_span_of(start, from, to);
+                let mut at = from;
+                for i in 0..span.pieces {
+                    let (lo, hi) = card_piece_of(start, len, &span, i);
+                    assert_eq!(lo, at, "{start:#x} {from} {to} piece {i}");
+                    assert!(hi > lo && hi - lo <= PIECE);
+                    assert_eq!(shader_piece(&span, i), (lo as u32, hi as u32), "{start:#x} {from} {to} piece {i}");
+                    at = hi;
+                }
+                assert_eq!(at, to, "{start:#x} {from} {to}");
+            }
+        }
+    }
+
+    /// Changed ranges are joined where they overlap or touch, and only there.
+    /// What is fetched of a piece to hash it is what the shader hashes.
+    #[test]
+    fn a_piece_is_hashed_here_as_on_the_card() {
+        for start in [0usize, 0x10_0000, 0xd_5edb_c780, 0x12_3456_7008] {
+            for size in [1usize << 16, 5 << 16, 0x20_0000] {
+                let span = card_span_of(start, 0, size);
+                for i in 0..span.pieces {
+                    // As `CARD_COMPARE` has it.
+                    let (piece, skew, size) = (span.first + i, span.skew, size as u32);
+                    let lo = (piece * 65536).saturating_sub(skew);
+                    let hi = ((piece + 1) * 65536 - skew).min(size);
+                    let shader = (lo & !15, (hi + 15) & !15);
+                    let here = card_hashed_of(start, size as usize, piece as usize);
+                    assert_eq!((here.0 as u32, here.1 as u32), shader, "start {start:#x} size {size:#x} piece {piece}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ranges_join_where_they_touch() {
+        assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
+        assert!(joined(Vec::new()).is_empty());
+    }
+}
+
+/// Whether the copy-back of what shaders wrote runs on a thread of its own,
+/// beside the submitting thread and outside the submission lock
+/// (`VICTORY_RELAY=1` or `2`; off by default; not with kept snapshots,
+/// [`keeps`]). `crate::host::relay` says what it does; here it changes
+/// what a copy keeps:
+///
+/// - the ranges shaders may be writing are counted per submission
+///   ([`Flights`]): a range two flights declared stays closed to refreshes
+///   until both have been copied back;
+/// - the merge of what the card wrote never stores into memory the card
+///   may be writing ([`merge_piece`]): what it learns goes into title
+///   memory and into the copy's reference (the snapshot, or the CPU's side
+///   of a copy in the card's memory), under that reference's lock;
+/// - what goes up to a copy in the card's memory is numbered
+///   ([`card_dirty`]), so that a merge can tell the title's bytes the card
+///   had not received from bytes the card wrote.
+pub(crate) fn relay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On by default (stage 2, `crate::host::relay_exact`); `VICTORY_RELAY=0`
+    // turns it off, `=1` asks for the first stage.
+    // The crate's own tests run without it unless they ask: several of
+    // them look at title memory right after a submission, which the
+    // relay's landing thread may still be writing.
+    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+}
+
+/// The submission being prepared (its number among those started): what
+/// [`Shadow::writing`] counts a declared range for ([`Flights`]).
+static PREPARED: AtomicU64 = AtomicU64::new(0);
+
+/// A submission's preparing begins (`crate::host`, under the submission
+/// lock).
+pub(crate) fn preparing(number: u64) {
+    PREPARED.store(number, Ordering::Relaxed);
+}
+
+/// With [`relay`]: the number of the last send of changed ranges to the
+/// card (`crate::host`'s order of the queue) that every fetch still to be
+/// merged came after. Notes of sends up to it are of no use any more.
+static RELAY_FETCHED: AtomicU64 = AtomicU64::new(0);
+
+/// A fetch sent after send `number` is the oldest one that may still be
+/// merged ([`RELAY_FETCHED`]).
+pub(crate) fn relay_fetched(number: u64) {
+    RELAY_FETCHED.fetch_max(number, Ordering::AcqRel);
+}
+
+/// The number of the last send of changed ranges to the card that the card
+/// has run (not only queued ahead of whatever comes later, as
+/// [`RELAY_FETCHED`]): a flight landed ran behind its sends, a fetch waited
+/// for ran behind those before it. What `crate::lazy::fetch` leaves with the
+/// card alone must hold every send it does not wait for.
+static CARD_RAN: AtomicU64 = AtomicU64::new(0);
+
+/// The card has run every send up to `number` ([`CARD_RAN`]).
+pub(crate) fn card_ran(number: u64) {
+    CARD_RAN.fetch_max(number, Ordering::AcqRel);
+}
+
+/// With [`relay`]: how many submissions that are not copied back yet
+/// declared each range shaders may be writing (range, count, the last
+/// submission that declared it).
+///
+/// Without it a range declared by two flights was one entry, and the end
+/// of the first flight's copy-back removed it while the second was still
+/// writing: the next refresh would have put title bytes over what the
+/// second flight's shaders were writing.
+#[derive(Default)]
+struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+
+impl Flights {
+    /// Submission `number` declares `range`: counted once for it, however
+    /// often it declares it.
+    fn declare(&mut self, range: (usize, usize), number: u64) {
+        let f = self.0.entry(range).or_insert((0, number));
+        if f.0 == 0 || f.1 != number {
+            *f = (f.0 + 1, number);
+        }
+    }
+
+    /// One submission that declared `ranges` (each once) is copied back:
+    /// the ranges no other submission still holds, in order.
+    fn done(&mut self, ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let mut free = Vec::new();
+        for range in ranges {
+            match self.0.get_mut(range) {
+                Some(f) if f.0 > 1 => f.0 -= 1,
+                Some(_) => {
+                    self.0.remove(range);
+                    free.push(*range);
+                }
+                // Not counted (declared before anything counted): free.
+                None => free.push(*range),
+            }
+        }
+        free.sort_unstable();
+        free
+    }
+}
+
+/// The relay's merge of a stretch of a copy ([`relay`]). `now` is what the
+/// card's memory holds, read once; `held` is the copy's reference for the
+/// stretch (its snapshot, or the CPU's side of a copy in the card's
+/// memory): what the card's memory held when it was last looked at;
+/// `title` is title memory as just read. Every byte the card changed
+/// (`now` differs from `held`) goes into `title` and into `held`; every
+/// other byte of both stays as it is, so a byte the title wrote and the
+/// card did not keeps the title's value. Whether `title` changed.
+///
+/// Nothing is stored into `now`'s source: the card may be writing it for a
+/// later flight at this moment, and a store there, even of the value just
+/// read, could undo that write. (The merge of a waited-for submission
+/// stores every byte of a differing stretch back into the copy.)
+fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    let mut differs = 0u8;
+    for ((n, h), t) in now.iter().zip(held.iter_mut()).zip(title.iter_mut()) {
+        let wrote = if *n != *h { 0xffu8 } else { 0 };
+        let merged = (*t & !wrote) | (*n & wrote);
+        differs |= merged ^ *t;
+        *t = merged;
+        *h = (*h & !wrote) | (*n & wrote);
+    }
+    differs != 0
+}
+
+/// `[from, to)` without the ranges of `skip`, in order.
+fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    skip.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = from;
+    for (a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at, to));
+    }
+    out
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::{Flights, changed_runs, merge_piece, outside};
+
+    /// A range two flights declared is free only when both are done, in
+    /// either order; a submission that declares it many times counts once.
+    #[test]
+    fn a_range_stays_closed_until_every_flight_that_declared_it_is_done() {
+        let (a, b) = ((0x1000, 0x2000), (0x1800, 0x3000));
+        let mut flights = Flights::default();
+        for _ in 0..3 {
+            flights.declare(a, 7);
+        }
+        flights.declare(b, 7);
+        flights.declare(a, 8);
+        // Flight 7 lands: `a` is still flight 8's, `b` was only flight 7's.
+        assert_eq!(flights.done(&[a, b]), vec![b]);
+        // Declared again meanwhile by a third.
+        flights.declare(a, 9);
+        assert_eq!(flights.done(&[a]), vec![]);
+        assert_eq!(flights.done(&[a]), vec![a]);
+        assert!(flights.0.is_empty());
+        // The later flight first: the same.
+        flights.declare(a, 1);
+        flights.declare(a, 2);
+        assert_eq!(flights.done(&[a]), vec![]);
+        assert_eq!(flights.done(&[a]), vec![a]);
+        // A range never counted is free at once.
+        assert_eq!(flights.done(&[b]), vec![b]);
+    }
+
+    /// The merge moves exactly the bytes the card changed, into title
+    /// memory and into the reference, and stores nothing else.
+    #[test]
+    fn the_merge_stores_only_what_the_card_changed() {
+        let held0: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
+        let mut now = held0.clone();
+        for at in [0usize, 3, 4, 5, 64, 199] {
+            now[at] ^= 0x33;
+        }
+        // The title wrote other bytes meanwhile, and one the card wrote too.
+        let mut title = held0.clone();
+        for at in [1usize, 5, 100] {
+            title[at] = 0xee;
+        }
+        let title0 = title.clone();
+        let mut held = held0.clone();
+        assert!(merge_piece(&now, &mut held, &mut title));
+        for at in 0..200 {
+            if now[at] != held0[at] {
+                assert_eq!((title[at], held[at]), (now[at], now[at]), "the card's byte at {at}");
+            } else {
+                assert_eq!((title[at], held[at]), (title0[at], held0[at]), "untouched at {at}");
+            }
+        }
+        // Again with nothing new: nothing changes and nothing is reported.
+        let (title1, held1) = (title.clone(), held.clone());
+        assert!(!merge_piece(&now, &mut held, &mut title));
+        assert_eq!((title, held), (title1, held1));
+    }
+
+    #[test]
+    fn ranges_are_cut_out() {
+        assert_eq!(outside(10, 50, vec![]), vec![(10, 50)]);
+        assert_eq!(outside(10, 50, vec![(0, 10), (50, 60)]), vec![(10, 50)]);
+        assert_eq!(outside(10, 50, vec![(30, 35), (0, 12), (34, 40), (48, 99)]), vec![(12, 30), (40, 48)]);
+        assert_eq!(outside(10, 50, vec![(0, 99)]), vec![]);
+    }
+
+    /// A model of a copy in the PC's memory under the relay: the card
+    /// writes `copy` directly; `snap` is the snapshot; `title` is title
+    /// memory. Flight A and flight B declare overlapping ranges and both
+    /// are in the air; the title's CPU writes in between and its bytes are
+    /// put in beside the flights' (`merge_under_writes`: into the copy and
+    /// the snapshot); A lands while B is still writing; then B lands.
+    #[test]
+    fn two_flights_overlapping_ranges_and_a_cpu_write_in_between() {
+        const N: usize = 64;
+        let base: Vec<u8> = (0..N as u32).map(|i| i as u8).collect();
+        let (mut copy, mut title) = (base.clone(), base.clone());
+        // A declares [0, 40), B declares [24, 64): each byte's snapshot is
+        // taken when the first range that holds it is declared.
+        let (a, b) = ((0usize, 40usize), (24usize, 64usize));
+        let mut snap = base.clone();
+        // The card runs A: writes 4..12 and 30..34.
+        for at in (4..12).chain(30..34) {
+            copy[at] = 0xa0;
+        }
+        // The title's CPU writes 8..10 (over A's bytes), 20 and 50, after
+        // A's refresh: the next submission's preparing finds them against
+        // the snapshot and puts them in, into the copy and the snapshot.
+        for at in [8usize, 9, 20, 50] {
+            title[at] = 0x77;
+        }
+        for (at, n) in changed_runs(&title, &snap) {
+            copy[at..at + n].copy_from_slice(&title[at..at + n]);
+            snap[at..at + n].copy_from_slice(&title[at..at + n]);
+        }
+        // The card starts B: it has written 32..36 so far, over A's 32..34.
+        for at in 32..36 {
+            copy[at] = 0xb0;
+        }
+        // A lands (B still on the card): its range is merged. The copy is
+        // read once and not written.
+        let seen = copy.clone();
+        {
+            let mut t = title[a.0..a.1].to_vec();
+            assert!(merge_piece(&seen[a.0..a.1], &mut snap[a.0..a.1], &mut t));
+            title[a.0..a.1].copy_from_slice(&t);
+        }
+        assert_eq!(copy, seen, "the merge stores nothing into the copy");
+        // A's bytes are in title memory, except where the title wrote
+        // after A's shaders did (8, 9: the title's); B's first bytes came
+        // along; nothing of B's range beyond A's was touched.
+        for at in (4..8).chain(10..12).chain(30..32) {
+            assert_eq!(title[at], 0xa0, "A's byte at {at}");
+        }
+        assert_eq!((title[8], title[9], title[20], title[50]), (0x77, 0x77, 0x77, 0x77));
+        for at in 32..36 {
+            assert_eq!(title[at], 0xb0, "B's byte so far at {at}");
+        }
+        // The card finishes B: 36..44.
+        for at in 36..44 {
+            copy[at] = 0xb1;
+        }
+        // The title's CPU writes 40 after B's shader did: found against
+        // the snapshot at the next preparing, which is before B lands.
+        title[40] = 0x55;
+        for (at, n) in changed_runs(&title[b.0..b.1], &snap[b.0..b.1]) {
+            let at = at + b.0;
+            copy[at..at + n].copy_from_slice(&title[at..at + n]);
+            snap[at..at + n].copy_from_slice(&title[at..at + n]);
+        }
+        // B lands.
+        let seen = copy.clone();
+        {
+            let mut t = title[b.0..b.1].to_vec();
+            assert!(merge_piece(&seen[b.0..b.1], &mut snap[b.0..b.1], &mut t));
+            title[b.0..b.1].copy_from_slice(&t);
+        }
+        // B's results are there, never replaced by A's older ones.
+        for at in 32..36 {
+            assert_eq!(title[at], 0xb0);
+        }
+        for at in (36..40).chain(41..44) {
+            assert_eq!(title[at], 0xb1, "B's byte at {at}");
+        }
+        assert_eq!(title[40], 0x55, "the title wrote it last");
+        // In the declared ranges the copy, the snapshot and title memory
+        // now agree byte for byte: nothing is left to hand back, and
+        // nothing was lost.
+        assert_eq!(copy[a.0..b.1], title[a.0..b.1]);
+        assert_eq!(snap[a.0..b.1], title[a.0..b.1]);
+        // A third merge finds nothing.
+        let mut t = title.clone();
+        assert!(!merge_piece(&copy, &mut snap, &mut t));
+    }
+
+    /// A model of a copy in the card's memory under the relay: `card` is
+    /// the card's side, `cpu` the CPU's side, `title` title memory. The
+    /// title's changed bytes go into the CPU's side at once and up to the
+    /// card with a later send; pieces fetched before that send must not
+    /// take the card's older bytes there for something the card wrote.
+    #[test]
+    fn title_bytes_not_yet_on_the_card_are_not_taken_for_shader_writes() {
+        const N: usize = 48;
+        let base: Vec<u8> = (0..N as u32).map(|i| (i + 100) as u8).collect();
+        let (mut card, mut cpu, mut title) = (base.clone(), base.clone(), base.clone());
+        // Flight A's shaders write 10..14 on the card.
+        for at in 10..14 {
+            card[at] = 0xa0;
+        }
+        // The title's CPU writes 12 (over A's) and 30; the preparing of
+        // the next submission puts both into the CPU's side and notes them
+        // to go up (send 5). They are not on the card yet.
+        title[12] = 0x77;
+        title[30] = 0x78;
+        let mut noted = Vec::new();
+        for (at, n) in changed_runs(&title, &cpu) {
+            cpu[at..at + n].copy_from_slice(&title[at..at + n]);
+            noted.push((at, at + n, 5u64));
+        }
+        // A's pieces are fetched after send 4, before send 5: the fetch
+        // holds A's bytes and the card's old bytes at 12 and 30.
+        let fetched = card.clone();
+        let fetched_after = 4u64;
+        // Send 5 goes up behind it.
+        for &(a, b, _) in &noted {
+            card[a..b].copy_from_slice(&cpu[a..b]);
+        }
+        // The merge leaves out what went up after the fetch.
+        let skip: Vec<(usize, usize)> = noted.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)).collect();
+        let mut changed = false;
+        for (a, b) in outside(0, N, skip) {
+            let mut t = title[a..b].to_vec();
+            changed |= merge_piece(&fetched[a..b], &mut cpu[a..b], &mut t);
+            title[a..b].copy_from_slice(&t);
+        }
+        assert!(changed);
+        // A's bytes arrived; the title's two writes stand, in title memory
+        // and on both sides of the copy.
+        for at in [10usize, 11, 13] {
+            assert_eq!((title[at], cpu[at]), (0xa0, 0xa0));
+        }
+        assert_eq!((title[12], cpu[12], card[12]), (0x77, 0x77, 0x77));
+        assert_eq!((title[30], cpu[30], card[30]), (0x78, 0x78, 0x78));
+        assert_eq!(card, cpu);
+        assert_eq!(card, title);
+        // Without the leaving out, the card's old byte at 30 would have
+        // been taken for a shader write and put over the title's.
+        let mut wrong_title = title.clone();
+        let mut wrong_cpu = cpu.clone();
+        merge_piece(&fetched, &mut wrong_cpu, &mut wrong_title);
+        assert_eq!(wrong_title[30], base[30]);
+    }
+}
+
+/// Snapshot memory kept for reuse (already touched, so no page faults).
+static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// An empty buffer with room for `n` bytes, from the pool if it has one
+/// of about that size: a small copy's snapshot took the 174 MB buffer kept
+/// for the big heap's, which then got another, until eight of them were
+/// reserved (1.4 GB in run 24).
+fn pooled(n: usize) -> Vec<u8> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let most = n.saturating_mul(4).max(1 << 20);
+    let fit = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+        .min_by_key(|(_, v)| v.capacity())
+        .map(|(i, _)| i);
+    let mut v = match fit {
+        Some(i) => pool.swap_remove(i),
+        None => Vec::with_capacity(n),
+    };
+    v.clear();
+    v
+}
+
+/// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
+/// before).
+///
+/// A frame gives some 330 ranges of copies in the PC's memory to shaders, and
+/// most are of copies of their own; with two or three frames in the air eight
+/// buffers were the eight largest, and every other snapshot was memory fresh
+/// from the kernel and given back to it: 11 % of the submitting thread in the
+/// opening (profile cpu-1: `NtAllocateVirtualMemory` under
+/// [`Shadow::writing`]), and the page faults of filling it.
+fn snapshots_kept() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
+}
+
+/// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
+/// the largest, and of those the largest one and the next ones up to `KEPT`
+/// bytes in all.
+fn give_back(v: Vec<u8>) {
+    const KEPT: usize = 512 << 20;
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(v);
+    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    let (mut kept, mut total) = (0, 0usize);
+    for v in pool.iter().take(snapshots_kept()) {
+        total = total.saturating_add(v.capacity());
+        if kept > 0 && total > KEPT {
+            break;
+        }
+        kept += 1;
+    }
+    // (Given back to the kernel without the lock: milliseconds.)
+    let gone = pool.split_off(kept);
+    drop(pool);
+    drop(gone);
+}
+
+const NOT_WATCHED: u8 = 2;
+/// Watched, not by the kernel but by the guards, when last asked about.
+const GUARDED: u8 = 3;
+
+/// Since the last frame line: the looks of [`Shadow::nothing_new_in`] that
+/// could not tell a refresh copies nothing, by why (`crate::watch::NotNew`,
+/// in its order). In every build: most refreshes are told they copy nothing,
+/// and these say what keeps the others from it (a count a look that says no).
+static NOT_NEW: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`NOT_NEW`], taken: shader writes pending, memory not watched, range not
+/// covered, a page never taken, a page written, a lock busy.
+pub(crate) fn not_new_taken() -> [u64; 6] {
+    std::array::from_fn(|i| NOT_NEW[i].swap(0, Ordering::Relaxed))
+}
+
+// Fixed-size equality compiles to two SIMD comparisons on Windows x64.
+// Only the first or last unequal chunk needs a byte-wise search.
+const DIFF_CHUNK: usize = 32;
+
+/// Where `a` and `b` first differ within their common length.
+fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+    let (offset, a, b) = match a_chunks.iter().zip(b_chunks).position(|(x, y)| x != y) {
+        Some(i) => (i * DIFF_CHUNK, &a_chunks[i][..], &b_chunks[i][..]),
+        None => (len - a_tail.len(), a_tail, b_tail),
+    };
+    a.iter().zip(b).position(|(x, y)| x != y).map(|i| offset + i)
+}
+
+/// Where `a` and `b` last differ within their common length.
+fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let len = a.len().min(b.len());
+    let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+    let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+    if let Some(i) = a_tail.iter().zip(b_tail).rposition(|(x, y)| x != y) {
+        return Some(len - a_tail.len() + i);
+    }
+    let chunk = a_chunks.iter().zip(b_chunks).rposition(|(x, y)| x != y)?;
+    a_chunks[chunk]
+        .iter()
+        .zip(&b_chunks[chunk])
+        .rposition(|(x, y)| x != y)
+        .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+/// Cut backwards to a piece boundary inside the span being scanned. The
+/// first cut of a span that does not start on a piece is the span's start:
+/// subtracting its offset into the piece would run below it (and wrap).
+fn scan_boundary(start: usize, from: usize, at: usize) -> usize {
+    at.saturating_sub((start + at) % PIECE).max(from)
+}
+
+#[cfg(test)]
+mod difference_tests {
+    use super::{PIECE, first_difference, last_difference, scan_boundary};
+
+    #[test]
+    fn unaligned_parallel_scan_covers_the_first_piece() {
+        let span = 48 << 20;
+        for start in [0, 1, 31, PIECE - 1] {
+            for from in [0, 1, 31, PIECE - 1, PIECE + 3] {
+                let end = from + span;
+                let cuts = [
+                    scan_boundary(start, from, from),
+                    scan_boundary(start, from, from + span / 3),
+                    scan_boundary(start, from, from + 2 * span / 3),
+                    end,
+                ];
+                assert_eq!(cuts[0], from);
+                assert!(cuts.windows(2).all(|pair| pair[0] < pair[1]));
+                assert_eq!((start + cuts[1]) % PIECE, 0);
+                assert_eq!((start + cuts[2]) % PIECE, 0);
+            }
+        }
+    }
+
+    /// The chunk searches agree with a byte-wise scan across chunk boundaries.
+    #[test]
+    fn differences_are_found_as_byte_by_byte() {
+        let base: Vec<u8> = (0..98u32).map(|i| (i * 7 + 3) as u8).collect();
+        for len in [0, 1, 31, 32, 33, 63, 64, 65, 97] {
+            let a = &base[1..1 + len];
+            let same = a.to_vec();
+            assert_eq!(first_difference(&same, a), None);
+            assert_eq!(last_difference(&same, a), None);
+            for at in 0..len {
+                for other in at..len {
+                    let mut b = a.to_vec();
+                    b[at] ^= 0x80;
+                    b[other] ^= 0x01;
+                    let first = a.iter().zip(&b).position(|(x, y)| x != y);
+                    let last = a.iter().zip(&b).rposition(|(x, y)| x != y);
+                    assert_eq!(first_difference(a, &b), first, "{len} {at} {other}");
+                    assert_eq!(last_difference(a, &b), last, "{len} {at} {other}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn differences_ignore_bytes_past_the_shorter_slice() {
+        let a = [0; 65];
+        let mut b = [0; 67];
+        b[65] = 1;
+        assert_eq!(first_difference(&a, &b), None);
+        assert_eq!(last_difference(&b, &a), None);
+        b[32] = 1;
+        b[64] = 1;
+        assert_eq!(first_difference(&b, &a), Some(32));
+        assert_eq!(last_difference(&a, &b), Some(64));
+    }
+}
+
+/// The unit shader writes are looked for and put back in.
+const PIECE: usize = 64 << 10;
+
+/// Calls `f` with `[from, to)` cut at multiples of [`PIECE`].
+fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
+    let mut at = from;
+    while at < to {
+        let next = ((at / PIECE + 1) * PIECE).min(to);
+        f(at, next);
+        at = next;
+    }
+}
+
+/// Copies `len` bytes, on several threads if they are many: a snapshot of
+/// the world's big heap is 100-170 MB per submission, 2-4 GB a frame, and
+/// one thread copies some 8 GB/s.
+///
+/// # Safety
+/// Both ranges are valid for `len` bytes and do not overlap.
+unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
+    const PER_THREAD: usize = 16 << 20;
+    let threads = (len / PER_THREAD).clamp(1, 6);
+    if threads == 1 {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        return;
+    }
+    let (src, dst, each) = (src as usize, dst as usize, len.div_ceil(threads));
+    std::thread::scope(|s| {
+        for i in 0..threads {
+            let at = (i * each).min(len);
+            let n = each.min(len - at);
+            s.spawn(move || {
+                // SAFETY: a part of the caller's ranges.
+                unsafe { std::ptr::copy_nonoverlapping((src + at) as *const u8, (dst + at) as *mut u8, n) };
+            });
+        }
+    });
+}
+
+/// Whether the snapshots of a submission's shader-written ranges, and the
+/// compare that finds what the shaders wrote, run on several threads
+/// across ranges (`VICTORY_WIDE_BACK=1`; off by default).
+///
+/// Both ran range by range on the submitting thread, a range on several
+/// threads only if it was 16 MiB or more. The ranges left on the CPU's side
+/// since the big buffers went to the card are small and many: in run 86,
+/// 7,024 declared ranges a frame, 375 MB of them compared after the card
+/// ran in 563 pieces of work, none of 16 MiB: 51 ms a frame of snapshots
+/// and 35 ms of comparing, one thread, bound by one core's memory speed.
+///
+/// With the switch a submission's snapshots are noted as it is prepared
+/// and taken together when its refreshes are done, just before it goes to
+/// the card ([`take_snapshots`]), and the compares of everything declared
+/// run together after the card ([`find_all`]), both cut into pieces of
+/// work of about 1 MiB for a few threads that are kept ([`wide`]). The
+/// bytes taken and the bytes compared are the same ones: a range's bytes
+/// cannot change between the moment it is declared and the end of the
+/// preparing (a declared range is left alone by every refresh, the title's
+/// own copies write title memory and not the copy, and the card runs the
+/// lists only afterwards).
+pub(crate) fn wide_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On by default; `VICTORY_WIDE_BACK=0` turns it off.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Threads kept for [`wide`]: what they are to do, and the word that there
+/// is something.
+struct Workers {
+    jobs: Mutex<std::collections::VecDeque<Job>>,
+    more: std::sync::Condvar,
+    /// How many jobs there are, for [`spin`].
+    there: std::sync::atomic::AtomicUsize,
+    /// How many [`Hot`] stand: while one does, an idle helper waits awake
+    /// ([`passes_hot_us`]).
+    hot: AtomicUsize,
+    /// [`now_us`] of the last job begun or ended, or of the last [`hot`].
+    busy_at: AtomicU64,
+}
+
+/// Microseconds since the first call (for [`Workers::busy_at`]).
+fn now_us() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+static HOT_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `VICTORY_PASSES_HOT` (read here; microseconds, `0` by default: off, as
+/// before): while a submission is prepared ([`hot`], from its start to its
+/// end) the helpers are woken at its start, and an idle one waits awake for
+/// the next pass instead of sleeping, up to this long after the last work
+/// or the start, giving way to other threads of its core now and then
+/// (`yield_now`). A pass then finds them awake, and the waking at the start
+/// overlaps the submission's asking and planning. Only when work starts
+/// changes, not what is done nor by whom it may be done.
+///
+/// Measured in the title with `1` (the helpers woken at each submission's
+/// start, back asleep soon after; RTX 4090, Ryzen 9 7950X3D, DLSS Quality,
+/// the walking route through the first boat mission at the 30 fps cap): the
+/// longest frame walking went from 525 to 145 ms, 29.1 to 29.3 fps. Longer
+/// values keep cores spinning: in `wide_tests::pass_overhead` 2000 (with the
+/// submitting thread also waiting awake at the join) cut a pass's cost
+/// beyond its work from 18 to 3 us on an idle machine, but with more
+/// threads busy than cores (40 on 32) it grew from 28 to 119 us, the
+/// spinning helpers taking the cores the submitting thread and the title
+/// need.
+pub(crate) fn passes_hot_us() -> u64 {
+    let v = HOT_US.load(Ordering::Relaxed);
+    if v != u64::MAX {
+        return v;
+    }
+    let v = std::env::var("VICTORY_PASSES_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    HOT_US.store(v, Ordering::Relaxed);
+    v
+}
+
+/// Tests and benchmarks: [`passes_hot_us`] (`None`: as the environment
+/// says).
+#[cfg(test)]
+pub(crate) fn set_passes_hot(hot: Option<u64>) {
+    HOT_US.store(hot.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// While held, the helpers of [`wide`] are kept awake ([`passes_hot_us`]).
+pub(crate) struct Hot(bool);
+
+/// Keeps the helpers awake for a while ([`passes_hot_us`]): taken where a
+/// submission's preparing begins, dropped where it ends.
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        // Woken now, they are awake when the first pass comes.
+        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// With [`hot`]: whether an idle helper is to stay awake.
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
+}
+
+/// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
+/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
+/// more, 95 times a frame.
+fn spin(there: impl Fn() -> bool) {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    spin_for(most, there);
+}
+
+/// Waits awake until `there` says so, `most` microseconds at most (0: not at
+/// all).
+pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
+    if most == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    while !there() && (began.elapsed().as_micros() as u64) < most {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// `VICTORY_WAIT_SPIN=<microseconds>` (0, the default: not at all; 2000 at
+/// most): how long the thread that spread work over helpers ([`wide`],
+/// `crate::land`'s pools) waits awake for the last of it before it sleeps
+/// (VIctory-NVIDIA PR #125).
+///
+/// Why: that thread is the one a frame waits for. It does its own share, and
+/// then sleeps until a helper is done with its last piece, which is
+/// microseconds away more often than not; woken, it is not running for 50 us
+/// and more. `VICTORY_WIDE_SPIN` keeps the helpers awake too, after every
+/// job, on cores the title's threads want; this is the one waiting thread,
+/// for a bounded time, and only while helpers are at work.
+pub(crate) fn wait_spin() -> u64 {
+    #[cfg(test)]
+    if let Some(most) = TEST_WAIT_SPIN.get() {
+        return most;
+    }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_WAIT_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(2000);
+        if most > 0 {
+            tracing::info!(micros = most, "the thread that spreads work over helpers waits awake for the last of it (VICTORY_WAIT_SPIN)");
+        }
+        most
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`wait_spin`], for its thread only.
+    static TEST_WAIT_SPIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// How many threads are kept for [`wide`]: three eighths of the logical processors, 2 to 8
+/// (`VICTORY_WIDE_THREADS=<n>`, 1 to 32, in its place). A quarter of them, 2 to 6, until
+/// 2026-11-27: on 16 logical processors 4 threads; with 8, the opening's cutscenes had 13
+/// seconds of 256 at 40 ms a frame or more in place of 28, and the stretch in which a scene
+/// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
+/// title's own threads want processors there, hence 6 of 16).
+fn wide_threads() -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
+        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        Some(n)
+    });
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+}
+
+fn workers() -> &'static Workers {
+    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let workers = WORKERS.get_or_init(|| Workers {
+        jobs: Mutex::new(std::collections::VecDeque::new()),
+        more: std::sync::Condvar::new(),
+        there: std::sync::atomic::AtomicUsize::new(0),
+        hot: AtomicUsize::new(0),
+        busy_at: AtomicU64::new(0),
+    });
+    STARTED.call_once(|| {
+        for i in 0..wide_threads() {
+            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-wide");
+                let mut priority = crate::cores::Priority::new();
+                let workers = WORKERS.get().expect("made above");
+                loop {
+                    priority.keep();
+                    let job = 'found: loop {
+                        // A little while awake first: the next work comes
+                        // within microseconds more often than not.
+                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        // While a submission is prepared: awake until work
+                        // comes (`passes_hot_us`).
+                        let mut turns = 0u32;
+                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
+                            for _ in 0..32 {
+                                std::hint::spin_loop();
+                            }
+                            turns = turns.wrapping_add(1);
+                            if turns % 16 == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(job) = jobs.pop_front() {
+                            workers.there.fetch_sub(1, Ordering::AcqRel);
+                            break 'found job;
+                        }
+                        if stay_awake(workers) {
+                            continue;
+                        }
+                        jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                        if let Some(job) = jobs.pop_front() {
+                            workers.there.fetch_sub(1, Ordering::AcqRel);
+                            break 'found job;
+                        }
+                        // (Woken by `hot`, or for a job another took.)
+                    };
+                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    let _working = crate::timeline::span("a job for another thread");
+                    job();
+                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    workers
+}
+
+/// Runs `jobs` on the kept threads and on this one, and returns when all
+/// of them are done. The jobs copy and compare memory; they do not panic.
+fn wide(jobs: Vec<Job>) {
+    if jobs.len() < 2 {
+        for job in jobs {
+            job();
+        }
+        return;
+    }
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    // Helpers woken: one for each job beyond the one this thread takes
+    // first, at most all of them. All were woken for every call (4 for 2
+    // jobs), and those that found nothing went back to sleep; a helper busy
+    // meanwhile looks at the queue before it sleeps again, and this thread
+    // takes what nobody took.
+    let wake = (jobs.len() - 1).min(wide_threads());
+    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // Jobs not done yet, for [`wait_spin`]: read without the lock the helpers
+    // take when they are done (the count under the lock is the one waited on).
+    let undone = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs {
+            let left = left.clone();
+            let undone = undone.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
+                job();
+                undone.fetch_sub(1, Ordering::Release);
+                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                *n -= 1;
+                if *n == 0 {
+                    left.1.notify_all();
+                }
+            }));
+        }
+    }
+    if wake >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
+    loop {
+        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match job {
+            Some(job) => {
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+                job()
+            }
+            None => break,
+        }
+    }
+    spin_for(wait_spin(), || undone.load(Ordering::Acquire) == 0);
+    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
+    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *n > 0 {
+        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// [`wide`], for the host's own work on host copies (a submission's
+/// refreshes, the merge of what shaders wrote to card copies).
+pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(jobs);
+}
+
+/// Calls `work` with every number under `n`, on the kept threads and on
+/// this one, the next number to whichever is free: for thousands of small
+/// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let work = Arc::new(work);
+    let threads = (wide_threads() + 1).min(n);
+    let jobs = (0..threads)
+        .map(|_| {
+            let (next, work) = (next.clone(), work.clone());
+            Box::new(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    work(i);
+                }
+            }) as Job
+        })
+        .collect();
+    wide(jobs);
+}
+
+/// About this many bytes to a piece of work for [`wide`].
+const WIDE_JOB: usize = 1 << 20;
+
+/// With [`wide_back`]: the snapshots noted while a submission is prepared
+/// (from, to, bytes), taken by [`take_snapshots`].
+static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// With [`wide_back`], when a submission's refreshes are done and before
+/// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
+/// Nothing to do without the switch.
+pub(crate) fn take_snapshots() {
+    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if snaps.is_empty() {
+        return;
+    }
+    wide(copy_jobs(snaps));
+}
+
+/// From how many bytes in all the copies cut into jobs ([`copy_jobs`]: a
+/// submission's snapshots) write their pieces of 64 KiB and more with stores
+/// that go past the cache: `VICTORY_SNAPSHOT_STREAM=<MiB>`; unset or 0,
+/// never, as before. (Upstream always does, VIctory-NVIDIA PR #1003, and
+/// from 10 MiB a submission with its `VICTORY_RYZEN_PREP`, #1560.)
+///
+/// Past the cache a store needs no read of the line it overwrites and
+/// pushes nothing out, which pays when the snapshots are more than the
+/// cache holds; what was written is not in the cache either when the compare
+/// after the submission reads it. On this project's PC (Ryzen 9 9950X3D2,
+/// 192 MiB of cache; `snapshots_streamed_against_copied`, 2026-11-29)
+/// ordinary copies won at 2, 8 and 32 MiB, by two to six times (32 MiB: 0.19
+/// against 1.16 ms, and 0.73 against 1.31 ms for the compare after), and
+/// stores past the cache at 144 MiB (6.2 against 9.0 ms, 8.2 against 13.1).
+/// The frame line's "snapshots" says what a run spends there.
+fn snapshot_stream_from() -> Option<usize> {
+    static FROM: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let mib = std::env::var("VICTORY_SNAPSHOT_STREAM").ok()?.trim().parse::<usize>().ok().filter(|&mib| mib > 0)?;
+        tracing::info!(mib, "snapshots of that much a submission and more are stored past the cache (VICTORY_SNAPSHOT_STREAM)");
+        Some(mib.saturating_mul(1 << 20))
+    })
+}
+
+/// # Safety
+/// AVX2; `src` and `dst` valid for `len` bytes, apart; `len` at least 32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_snapshot_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    let mut s = src;
+    let mut d = dst;
+    let mut rem = len;
+    let misalign = (d as usize) & 31;
+    if misalign != 0 {
+        let head = 32 - misalign;
+        // SAFETY: `head < 32 <= len`, and the ranges lie apart.
+        unsafe {
+            std::ptr::copy_nonoverlapping(s, d, head);
+            s = s.add(head);
+            d = d.add(head);
+        }
+        rem -= head;
+    }
+    while rem >= 128 {
+        // SAFETY: `d` is on a multiple of 32, and 128 bytes are left.
+        unsafe {
+            let v0 = _mm256_loadu_si256(s as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+            let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
+            let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
+            _mm256_stream_si256(d as *mut __m256i, v0);
+            _mm256_stream_si256(d.add(32) as *mut __m256i, v1);
+            _mm256_stream_si256(d.add(64) as *mut __m256i, v2);
+            _mm256_stream_si256(d.add(96) as *mut __m256i, v3);
+            s = s.add(128);
+            d = d.add(128);
+        }
+        rem -= 128;
+    }
+    if rem > 0 {
+        // SAFETY: the rest, inside both.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, rem) };
+    }
+    // What was stored past the cache is there for every thread before the
+    // job is done.
+    _mm_sfence();
+}
+
+/// Copies `len` bytes from `src` to `dst`; with `stream`, pieces of 64 KiB
+/// and more with stores that go past the cache ([`snapshot_stream_from`]).
+///
+/// # Safety
+/// `src` and `dst` valid for `len` bytes, apart.
+#[inline]
+unsafe fn copy_snapshot(src: *const u8, dst: *mut u8, len: usize, stream: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if stream && len >= 64 * 1024 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2; the caller's ranges.
+        unsafe { copy_snapshot_avx2(src, dst, len) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = stream;
+    // SAFETY: the caller's ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
+/// bytes each: long ones cut, short ones together.
+fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    let stream = snapshot_stream_from().is_some_and(|from| copies.iter().map(|c| c.2).sum::<usize>() >= from);
+    copy_jobs_as(copies, stream)
+}
+
+/// [`copy_jobs`], past the cache or not ([`snapshot_stream_from`]).
+fn copy_jobs_as(copies: Vec<(usize, usize, usize)>, stream: bool) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut group: Vec<(usize, usize, usize)> = Vec::new();
+    let mut bytes = 0;
+    let flush = |group: &mut Vec<(usize, usize, usize)>, jobs: &mut Vec<Job>| {
+        let group = std::mem::take(group);
+        if !group.is_empty() {
+            jobs.push(Box::new(move || {
+                for (src, dst, len) in group {
+                    // SAFETY: the caller's ranges: a host copy's mapping and
+                    // its snapshot, which do not overlap.
+                    unsafe { copy_snapshot(src as *const u8, dst as *mut u8, len, stream) };
+                }
+            }));
+        }
+    };
+    for (src, dst, len) in copies {
+        let mut at = 0;
+        while at < len {
+            let n = (WIDE_JOB - bytes).min(len - at);
+            group.push((src + at, dst + at, n));
+            at += n;
+            bytes += n;
+            if bytes >= WIDE_JOB {
+                flush(&mut group, &mut jobs);
+                bytes = 0;
+            }
+        }
+    }
+    flush(&mut group, &mut jobs);
+    jobs
+}
+
+/// With [`wide_back`]: for each of `work` (a copy not in the card's memory
+/// and a range `[address, end)` its shaders may have written, declared and
+/// not yet done), the 64 KiB pieces that differ from the snapshot, as
+/// [`Shadow::copy_back_with`] takes them; found on several threads.
+pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    let scans = work
+        .iter()
+        .map(|(shadow, address, end)| {
+            let (from, to) = shadow.inside(*address, end.saturating_sub(*address));
+            // The snapshot's memory stays until the range is done with
+            // (`copy_back_done`), which comes after this.
+            match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                None => (0, 0, 0, 0, 0),
+            }
+        })
+        .collect();
+    find_pieces(scans)
+}
+
+/// For each of `scans` (where a copy's bytes are, where its snapshot's
+/// are, the title address the copy starts at, offsets from and to): the
+/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
+/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
+/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
+/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    // What a job finds: (which scan, its place among that scan's jobs, the
+    // pieces).
+    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
+    // A job's part of a scan: the scan, then which and place.
+    type Part = (usize, usize, usize, usize, usize, usize, usize);
+    let found: Arc<Mutex<Found>> = Arc::default();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut group: Vec<Part> = Vec::new();
+    let mut bytes = 0;
+    let flush = |group: &mut Vec<Part>, jobs: &mut Vec<Job>| {
+        let group = std::mem::take(group);
+        if group.is_empty() {
+            return;
+        }
+        let found = found.clone();
+        jobs.push(Box::new(move || {
+            let mut mine: Found = Vec::with_capacity(group.len());
+            for (data, before, start, from, to, which, place) in group {
+                let mut pieces = Vec::new();
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - (start + at) % PIECE).min(to - at);
+                    // SAFETY: inside the copy's mapping and its snapshot
+                    // (which holds the copy's bytes at the copy's offsets);
+                    // nothing writes either while a submission's results
+                    // are compared.
+                    let (now, old) = unsafe {
+                        (
+                            std::slice::from_raw_parts((data + at) as *const u8, n),
+                            std::slice::from_raw_parts((before + at) as *const u8, n),
+                        )
+                    };
+                    if now != old {
+                        pieces.push((at, n));
+                    }
+                    at += n;
+                }
+                mine.push((which, place, pieces));
+            }
+            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+        }));
+    };
+    let count = scans.len();
+    for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
+        let (mut at, mut place) = (from, 0);
+        while at < to {
+            // Cut where pieces end, so that every job sees whole pieces.
+            let room = (WIDE_JOB - bytes).max(PIECE);
+            let mut next = (at + room).min(to);
+            if next < to {
+                next -= (start + next) % PIECE;
+                if next <= at {
+                    next = (at + PIECE - (start + at) % PIECE).min(to);
+                }
+            }
+            group.push((data, before, start, at, next, which, place));
+            bytes += next - at;
+            place += 1;
+            at = next;
+            if bytes >= WIDE_JOB {
+                flush(&mut group, &mut jobs);
+                bytes = 0;
+            }
+        }
+    }
+    flush(&mut group, &mut jobs);
+    wide(jobs);
+    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found.sort_unstable_by_key(|f| (f.0, f.1));
+    let mut out = vec![Vec::new(); count];
+    for (which, _, pieces) in found {
+        out[which].extend(pieces);
+    }
+    out
+}
+
+/// Since the last frame-rate line, of the shader-written ranges looked for
+/// on the CPU (copies not in the card's memory): bytes snapshotted in
+/// windows outside buffers and in title buffers' copies; bytes compared in
+/// windows, in buffers' copies, and of those in copies of 1 MiB or more;
+/// ranges compared in windows and in buffers' copies.
+static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// For the frame-rate line: where the CPU's search for shader writes goes
+/// (per frame). A copy of a title buffer can go to the card's memory,
+/// where the card does the search (`VICTORY_CARD_BUFFERS_MIN_MB`); a
+/// window outside buffers cannot as the code stands.
+pub(crate) fn back_line(frames: f64) {
+    let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if c.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    let mb = |v: f64| v / (1 << 20) as f64;
+    tracing::info!(
+        "shader writes looked for on the CPU per frame: {:.1} MB compared in {:.0} ranges of windows outside buffers ({:.1} MB \
+         snapshotted), {:.1} MB in {:.0} ranges of title buffers' copies ({:.1} MB snapshotted), of them {:.1} MB in copies \
+         of 1 MiB or more (VICTORY_CARD_BUFFERS_MIN_MB=1 would have the card look there)",
+        mb(c[2]),
+        c[5],
+        mb(c[0]),
+        mb(c[3]),
+        c[6],
+        mb(c[1]),
+        mb(c[4]),
+    );
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_as, find_pieces, wide};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Waits awake `us` microseconds.
+    fn busy(us: u64) {
+        let began = std::time::Instant::now();
+        while (began.elapsed().as_micros() as u64) < us {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// What a pass costs beyond its work (`VICTORY_PASSES_HOT`): passes of
+    /// as many pieces as there are threads, each 20 us of work, with 300 us
+    /// of the submitting thread's own work between them (as between a
+    /// submission's passes), as before (the helpers asleep between passes)
+    /// and with the helpers kept awake. Run with `cargo test --release -p
+    /// victory-gpu -- --ignored --nocapture pass_overhead`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn pass_overhead() {
+        const WORK: u64 = 20;
+        const PASSES: usize = 400;
+        let pieces = super::wide_threads() + 1;
+        // `VICTORY_BENCH_LOAD=n`: n threads busy beside, as the title's are.
+        let load: usize = std::env::var("VICTORY_BENCH_LOAD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy_threads: Vec<_> = (0..load)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for i in 0..10_000u64 {
+                            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
+                        }
+                    }
+                })
+            })
+            .collect();
+        // (`VICTORY_WAIT_SPIN=<us>` in the environment is in both.)
+        for (name, hot) in [("as before", 0), ("helpers hot", 2000)] {
+            super::set_passes_hot(Some(hot));
+            let _hot = super::hot();
+            let mut took: Vec<f64> = Vec::with_capacity(PASSES);
+            for _ in 0..PASSES {
+                busy(300);
+                let began = std::time::Instant::now();
+                super::wide_each(pieces, |_| busy(WORK));
+                took.push(began.elapsed().as_secs_f64() * 1e6 - WORK as f64);
+            }
+            took.sort_by(f64::total_cmp);
+            let mean = took.iter().sum::<f64>() / PASSES as f64;
+            println!(
+                "{name} ({load} threads busy beside): {pieces} pieces of {WORK} us on {} threads and this one: beyond the work \
+                 {mean:.1} us a pass in the mean, median {:.1}, p90 {:.1}; for 24 passes {:.2} ms",
+                super::wide_threads(),
+                took[PASSES / 2],
+                took[PASSES * 9 / 10],
+                mean * 24.0 / 1000.0
+            );
+        }
+        super::set_passes_hot(None);
+        stop.store(true, Ordering::Relaxed);
+        busy_threads.into_iter().for_each(|t| t.join().unwrap());
+    }
+
+    /// With the spreading thread waiting awake for the helpers' last piece
+    /// (`VICTORY_WAIT_SPIN`), every job still runs once, and `wide` returns
+    /// only when all have, the slow ones too (longer than the wait).
+    #[test]
+    fn a_spread_waited_for_awake_runs_every_job() {
+        super::TEST_WAIT_SPIN.set(Some(200));
+        for n in [2usize, 3, 7, 40] {
+            let done = Arc::new(AtomicUsize::new(0));
+            let seen = done.clone();
+            super::wide_each(n, move |i| {
+                if i % 3 == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(done.load(Ordering::Relaxed), n);
+        }
+        super::TEST_WAIT_SPIN.set(None);
+    }
+
+    /// With the helpers kept awake ([`super::hot`]), every job still runs
+    /// once, and `wide` returns only when all have.
+    #[test]
+    fn hot_helpers_run_every_job() {
+        super::set_passes_hot(Some(2000));
+        let hot = super::hot();
+        for n in [2usize, 3, 7, 40, 1000] {
+            let done = Arc::new(AtomicUsize::new(0));
+            let seen = done.clone();
+            super::wide_each(n, move |_| {
+                seen.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(done.load(Ordering::Relaxed), n);
+        }
+        drop(hot);
+        super::set_passes_hot(None);
+    }
+
+    /// Every job runs once, however many there are, and `wide` returns
+    /// only when all have.
+    #[test]
+    fn all_jobs_run_before_wide_returns() {
+        for n in [0usize, 1, 2, 7, 300] {
+            let ran = Arc::new(AtomicUsize::new(0));
+            let jobs: Vec<Job> = (0..n)
+                .map(|i| {
+                    let ran = ran.clone();
+                    Box::new(move || {
+                        ran.fetch_add(i + 1, Ordering::Relaxed);
+                    }) as Job
+                })
+                .collect();
+            wide(jobs);
+            assert_eq!(ran.load(Ordering::Relaxed), n * (n + 1) / 2, "{n} jobs");
+        }
+    }
+
+    /// Copies cut into jobs copy every byte once: long ones, short ones
+    /// and empty ones.
+    #[test]
+    fn copies_cut_into_jobs_copy_the_same_bytes() {
+        let len = 3 * WIDE_JOB + 12345;
+        let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
+        let mut dst = vec![0u8; len];
+        let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+        // Ranges of the buffer, each to the same offsets of the other.
+        let cuts = [0, 1, 1, 4096, 70_000, WIDE_JOB + 3, 2 * WIDE_JOB + 3, 2 * WIDE_JOB + 9, len];
+        let copies: Vec<(usize, usize, usize)> = cuts.windows(2).map(|w| (s + w[0], d + w[0], w[1] - w[0])).collect();
+        let jobs = copy_jobs(copies.clone());
+        assert!(jobs.len() >= 3);
+        wide(jobs);
+        assert!(src == dst);
+        // Past the cache (`VICTORY_SNAPSHOT_STREAM`): the same bytes,
+        // wherever a piece starts and ends against 32 bytes.
+        dst.fill(0);
+        wide(copy_jobs_as(copies, true));
+        assert!(src == dst);
+        for (from, n) in [(0usize, 64 << 10), (1, 64 << 10), (31, (64 << 10) + 1), (33, (64 << 10) + 127), (7, 100_000)] {
+            dst.fill(0);
+            // SAFETY: inside the two buffers, which lie apart.
+            unsafe { super::copy_snapshot(src.as_ptr().add(from), dst.as_mut_ptr().add(from), n, true) };
+            assert!(src[from..from + n] == dst[from..from + n], "{from} {n}");
+            assert!(dst[..from].iter().all(|&b| b == 0) && dst[from + n..].iter().all(|&b| b == 0), "{from} {n}");
+        }
+    }
+
+    /// What a submission's snapshots cost copied the ordinary way and past
+    /// the cache (`VICTORY_SNAPSHOT_STREAM`), and what reading them back
+    /// costs right after (the compare that follows a submission), for
+    /// several sizes. Run with `--release -- --ignored --nocapture
+    /// snapshots_streamed`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn snapshots_streamed_against_copied() {
+        for mib in [2usize, 8, 32, 144] {
+            let len = mib << 20;
+            let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
+            let mut dst = vec![1u8; len];
+            let (s, d) = (src.as_ptr() as usize, dst.as_mut_ptr() as usize);
+            let mut line = format!("{mib} MiB of snapshots:");
+            for stream in [false, true] {
+                let (mut copy, mut read) = (f64::MAX, f64::MAX);
+                for _ in 0..12 {
+                    let began = std::time::Instant::now();
+                    wide(copy_jobs_as(vec![(s, d, len)], stream));
+                    copy = copy.min(began.elapsed().as_secs_f64() * 1e3);
+                    let began = std::time::Instant::now();
+                    assert!(std::hint::black_box(&src[..]) == std::hint::black_box(&dst[..]));
+                    read = read.min(began.elapsed().as_secs_f64() * 1e3);
+                }
+                line += &format!(" {} {copy:.2} ms and {read:.2} ms comparing after;", if stream { "past the cache" } else { "copied" });
+            }
+            println!("{line}");
+        }
+    }
+
+    /// The pieces found on several threads are the ones a walk piece by
+    /// piece finds, for copies that start anywhere in a 64 KiB piece of
+    /// title memory and ranges that start and end anywhere.
+    #[test]
+    fn pieces_found_wide_are_those_found_one_by_one() {
+        let len = 5 * WIDE_JOB / 2 + 777;
+        let old: Vec<u8> = (0..len).map(|i| (i * 7 + i / 513) as u8).collect();
+        let mut now = old.clone();
+        // Changes: single bytes at piece edges, a run across two pieces,
+        // the last byte, and nothing in between.
+        for at in [0usize, 1, PIECE - 1, PIECE, 3 * PIECE + 5, WIDE_JOB - 1, WIDE_JOB, WIDE_JOB + PIECE / 2, 2 * WIDE_JOB + 9, len - 1] {
+            now[at] ^= 0x5a;
+        }
+        for byte in &mut now[9 * PIECE - 40..9 * PIECE + 40] {
+            *byte ^= 0x01;
+        }
+        let (data, before) = (now.as_ptr() as usize, old.as_ptr() as usize);
+        let mut scans = Vec::new();
+        let mut wanted = Vec::new();
+        for start in [0usize, 4096, PIECE - 16, 0xd_b790_df00] {
+            for (from, to) in [(0, len), (0, 1), (1, 2), (PIECE - 1, PIECE + 1), (3 * PIECE, 3 * PIECE), (12345, len - 1), (WIDE_JOB - 3, 2 * WIDE_JOB + 10)] {
+                scans.push((data, before, start, from, to));
+                let mut pieces = Vec::new();
+                let mut at = from;
+                while at < to {
+                    let n = (PIECE - (start + at) % PIECE).min(to - at);
+                    if now[at..at + n] != old[at..at + n] {
+                        pieces.push((at, n));
+                    }
+                    at += n;
+                }
+                wanted.push(pieces);
+            }
+        }
+        // A scan of nothing (a range whose snapshot is gone).
+        scans.push((0, 0, 0, 0, 0));
+        wanted.push(Vec::new());
+        assert_eq!(find_pieces(scans), wanted);
+    }
+}
+
+/// What [`Shadow::copy_back`] does with a piece that differs from the
+/// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
+/// the first byte that differs to the last, title memory is read into
+/// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
+/// in the piece, where to), the GPU's bytes are put in and `host` takes the
+/// result. The stretch's offset in the piece and its length if that changed
+/// title memory; none if nothing differs or title memory is not there.
+/// `runs` takes the runs of the stretch (offsets into `title`, lengths)
+/// whose bytes are the GPU's and differ from the title's as read: only
+/// those are to be written, so a title write that lands between the read
+/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
+/// `mask` is scratch.
+fn back_piece(
+    host: &mut [u8],
+    old: &[u8],
+    title: &mut Vec<u8>,
+    mask: &mut Vec<u8>,
+    runs: &mut Vec<(usize, usize)>,
+    read: impl FnOnce(usize, &mut [u8]) -> bool,
+) -> Option<(usize, usize)> {
+    runs.clear();
+    // From the first byte that differs to the last: title memory is read
+    // and written there only (a shader that sets a few words of a piece
+    // cost a read, a walk and a write of all 64 KiB of it).
+    let first = first_difference(host, old)?;
+    let last = last_difference(host, old).unwrap_or(first);
+    let n = last + 1 - first;
+    let (host, old) = (&mut host[first..=last], &old[first..=last]);
+    title.clear();
+    title.resize(n, 0);
+    if !read(first, title) {
+        return None;
+    }
+    // Title memory with the GPU's bytes put in; the copy takes the title's
+    // bytes in turn.
+    // Without a branch, so the loop runs many bytes at a time: the GPU's
+    // byte where the copy's byte is not what it was before the submission
+    // and the title left its byte as it was, else the title's. (With the
+    // two searches above this was 44 ms a frame for 970 pieces.)
+    // Where the shader and the title both changed a byte while the GPU ran,
+    // the title's stays: the shader computed its byte from the copy's older
+    // data (one cleared a bit of a record the title had already replaced,
+    // and copying it back broke the title's object: an access violation
+    // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    mask.clear();
+    mask.resize(n, 0);
+    let mut differs = 0u8;
+    for (((t, h), o), m) in title.iter_mut().zip(host.iter_mut()).zip(old).zip(mask.iter_mut()) {
+        let gpu = if (*h != *o) & (*t == *o) { 0xffu8 } else { 0 };
+        let merged = (*t & !gpu) | (*h & gpu);
+        *m = merged ^ *t;
+        differs |= *m;
+        *t = merged;
+        *h = merged;
+    }
+    if differs == 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < n {
+        while i < n && mask[i] == 0 {
+            i += 1;
+        }
+        let start = i;
+        while i < n && mask[i] != 0 {
+            i += 1;
+        }
+        if i > start {
+            runs.push((start, i - start));
+        }
+    }
+    Some((first, n))
+}
+
+/// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
+/// compared, changed runs put in, and their bytes.
+static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Why [`Shadow::merge_under_writes`] last left the caller to wait.
+static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_stale(why: usize) {
+    STALE_WHY.store(why, Ordering::Relaxed);
+}
+
+/// [`STALE_WHY`] in words (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stale_why() -> &'static str {
+    const WHY: [&str; 4] = [
+        "the memory is not watched",
+        "the journal does not say what was written",
+        "more changed runs than a submission sends up",
+        "no snapshot",
+    ];
+    WHY[STALE_WHY.load(Ordering::Relaxed).min(3)]
+}
+
+/// [`MERGED`], taken.
+pub(crate) fn merged_stats() -> [u64; 3] {
+    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+}
+
+/// The runs of bytes where `now` differs from `was` (of one length), as
+/// (offset, bytes) in order: every differing byte is in a run and no equal
+/// byte is.
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Equal bytes, many at a time while they last (a page looked at
+        // under a flight's writes hardly ever differs at all).
+        while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
+            i += 512;
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
+
+/// The kernel's page.
+const KERNEL_PAGE: usize = 4096;
+
+/// Whether a refresh looks if what counts as written is only what a landing
+/// put there, and then sends nothing of it up (`VICTORY_LAND_ECHO=0`: it copies
+/// and sends it, as before).
+///
+/// What shaders wrote comes down, goes into title memory and into the CPU's
+/// side of the copy alike. In memory the kernel watches that is a write like
+/// any other (it cannot be told as the guards' blocks can, `crate::land`), and
+/// the next refresh of it copied the pages and sent them up again: in the dorm
+/// 14.4 MB a frame of one copy of 90 MB whose 263 pieces were all fetched and
+/// all sent, 28 of 72 MB over the bus in all (run submit-2). Only pages a
+/// landing was noted in are compared, 4 KiB at a time: a page that is not the
+/// same goes up whole, as before, and so does every other.
+fn land_echo() -> bool {
+    crate::toggled!("VICTORY_LAND_ECHO")
+}
+
+/// Since the last frame-rate line: bytes found to be a landing's alone, and
+/// bytes a landing was noted in that were the title's too.
+pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console, the GDK's read-back memory is cacheable).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| {
+        if len == 0 {
+            from != at
+        } else {
+            to <= at || from >= end
+        }
+    });
+}
+
+/// Whether all of `[at, at + len)` is write-combined title memory as this
+/// crate was told ([`title_memory_write_combined`], [`crate::title_memory_freed`]):
+/// for a runtime's tests of what it tells.
+pub fn title_memory_is_write_combined(at: usize, len: usize) -> bool {
+    is_write_combined(at as u64, len as u64)
+}
+
+/// Whether all of `[start, start + len)` lies in write-combined title memory
+/// (in one region the title asked for so: regions are hundreds of MB to GB).
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Title memory the title asked for with read-only GPU page protection
+/// (`PAGE_GRAPHICS_READONLY` / `PAGE_GRAPHICS_EXECUTE` /
+/// `PAGE_GRAPHICS_EXECUTE_READ`, without `PAGE_GRAPHICS_READWRITE` or
+/// `PAGE_GRAPHICS_EXECUTE_READWRITE`), as the runtime tells it
+/// ([`title_memory_gpu_readonly`], [`title_memory_gpu_writable`]). Kept
+/// sorted and merged as disjoint `[start, end)` intervals.
+///
+/// On the console the GPU's MMU forbids shader stores to these pages. A
+/// title may still place one large buffer across adjacent regions of
+/// different GPU protections (a CPU-written constant ring with
+/// `PAGE_GRAPHICS_EXECUTE_READ` followed by GPU-written pools with
+/// `PAGE_GRAPHICS_READWRITE`) and bind one raw UAV over the whole buffer.
+/// Subtracting these read-only intervals from shader UAV write declarations
+/// ([`Shadow::shader_writes`]) avoids read-after-write waits on CPU constant
+/// fills and the hashing and comparing of pages shaders cannot write.
+static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// Lowest start and highest end across `GPU_READONLY` (both 0 when empty), for
+/// a lock-free fast path on hot shader write declarations.
+static GPU_READONLY_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
+    let (lo, hi) = match (all.first(), all.last()) {
+        (Some(&(first, _)), Some(&(_, last))) => (first, last),
+        _ => (0, 0),
+    };
+    GPU_READONLY_BOUNDS[0].store(lo, Ordering::Relaxed);
+    GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
+}
+
+/// Whether shader UAV write declarations leave out GPU-read-only sub-ranges
+/// (`VICTORY_GPU_RO_SKIP=1`; off by default here, on by default upstream).
+/// What shaders write there would then never reach title memory: on the
+/// console such stores do not land, so it holds as long as the runtime's
+/// account of the title's protections is the console's and the title's
+/// shaders honour them. `VICTORY_GPU_RO_CHECK=1` checks the second in a run
+/// and overrides this (it needs the whole ranges declared).
+pub(crate) fn gpu_ro_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !gpu_ro_check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// The check (`VICTORY_GPU_RO_CHECK=1`, off by default): whole UAV ranges stay
+/// declared, what would be left out is counted, and a warning is given when a
+/// compare finds a changed 64 KiB piece that lies inside a GPU-read-only
+/// region (`CardPlan::check_gpu_ro`).
+pub(crate) fn gpu_ro_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_RO_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of shader UAV write declarations in GPU-read-only memory, left out
+/// with [`gpu_ro_skip`] (else that would be), since the last frame-rate line.
+pub(crate) static GPU_RO_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The runtime says `[at, at + len)` is GPU-read-only title memory now.
+pub fn title_memory_gpu_readonly(at: usize, len: usize) {
+    let Some(end) = (at as u64).checked_add(len as u64) else {
+        return;
+    };
+    let start = at as u64;
+    if len == 0 {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut merged = Vec::with_capacity(all.len() + 1);
+    let mut inserted = false;
+    let (mut cur_s, mut cur_e) = (start, end);
+    for &(a, b) in all.iter() {
+        if b < cur_s {
+            merged.push((a, b));
+        } else if a > cur_e {
+            if !inserted {
+                merged.push((cur_s, cur_e));
+                inserted = true;
+            }
+            merged.push((a, b));
+        } else {
+            cur_s = cur_s.min(a);
+            cur_e = cur_e.max(b);
+        }
+    }
+    if !inserted {
+        merged.push((cur_s, cur_e));
+    }
+    *all = merged;
+    update_gpu_ro_bounds(&all);
+    let regions = all.len();
+    drop(all);
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let n = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_power_of_two() {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len = format_args!("{len:#x}"),
+            told = n,
+            regions,
+            "GPU-read-only title memory noted (VICTORY_GPU_RO_SKIP={}, VICTORY_GPU_RO_CHECK={})",
+            u8::from(gpu_ro_skip()),
+            u8::from(gpu_ro_check())
+        );
+    }
+}
+
+/// The runtime says `[at, at + len)` is not GPU-read-only (any longer):
+/// it is taken out of the intervals, splitting one that holds it.
+pub fn title_memory_gpu_writable(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    let hi = GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed);
+    if hi <= start || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end {
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = Vec::with_capacity(all.len() + 1);
+    for &(a, b) in all.iter() {
+        if b <= start || a >= end {
+            next.push((a, b));
+        } else {
+            if a < start {
+                next.push((a, start));
+            }
+            if b > end {
+                next.push((end, b));
+            }
+        }
+    }
+    *all = next;
+    update_gpu_ro_bounds(&all);
+}
+
+/// Whether any GPU-read-only interval ends past `at` (lock-free).
+pub(crate) fn has_gpu_readonly_from(at: usize) -> bool {
+    GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) > at as u64
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: the caller could not find
+/// the allocation's end, and only an interval starting at `at` goes):
+/// GPU-read-only intervals in it are forgotten.
+pub(crate) fn gpu_readonly_freed(at: usize, len: usize) {
+    let start = at as u64;
+    if GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start {
+        return;
+    }
+    if len != 0 {
+        title_memory_gpu_writable(at, len);
+        return;
+    }
+    let mut all = GPU_READONLY.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.len();
+    all.retain(|&(a, _)| a != start);
+    if all.len() != before {
+        update_gpu_ro_bounds(&all);
+    }
+}
+
+/// Whether `[start, start + len)` overlaps any GPU-read-only region.
+pub(crate) fn overlaps_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+    {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, _)| a < end)
+}
+
+/// Whether all of `[start, start + len)` lies in one GPU-read-only region.
+pub(crate) fn inside_gpu_readonly(start: u64, len: u64) -> bool {
+    let end = start.saturating_add(len);
+    if len == 0 || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) < end {
+        return false;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let i = all.partition_point(|&(_, b)| b <= start);
+    all.get(i).is_some_and(|&(a, b)| a <= start && end <= b)
+}
+
+/// Whether all of `[at, at + len)` is GPU-read-only title memory as this
+/// crate was told: for a runtime's tests of what it tells.
+pub fn title_memory_is_gpu_readonly(at: usize, len: usize) -> bool {
+    inside_gpu_readonly(at as u64, len as u64)
+}
+
+/// Whether any of `[at, at + len)` is GPU-read-only title memory as this
+/// crate was told: for a runtime's tests of what it tells.
+pub fn title_memory_has_gpu_readonly(at: usize, len: usize) -> bool {
+    overlaps_gpu_readonly(at as u64, len as u64)
+}
+
+/// Subtracts GPU-read-only regions from `[start, start + len)`.
+/// Returns `None` when nothing overlaps (fast path, zero allocation), or
+/// `Some(remaining)` with the GPU-writable sub-ranges inside `[start, end)`.
+fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let end = start.saturating_add(len);
+    if len == 0
+        || GPU_READONLY_BOUNDS[1].load(Ordering::Relaxed) <= start
+        || GPU_READONLY_BOUNDS[0].load(Ordering::Relaxed) >= end
+    {
+        return None;
+    }
+    let all = GPU_READONLY.read().unwrap_or_else(|e| e.into_inner());
+    let mut i = all.partition_point(|&(_, b)| b <= start);
+    if all.get(i).is_none_or(|&(a, _)| a >= end) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cursor = start;
+    while let Some(&(a, b)) = all.get(i) {
+        if a >= end {
+            break;
+        }
+        if a > cursor {
+            out.push((cursor, a));
+        }
+        cursor = cursor.max(b.min(end));
+        if cursor >= end {
+            break;
+        }
+        i += 1;
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    Some(out)
+}
+
+/// Whether what shaders write into copies in the card's memory of
+/// write-combined title memory stays on the card and is not compared,
+/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
+/// default: an experiment).
+///
+/// The write-back of shader writes (`Shadow::gpu_writes`: hashes after
+/// sends, compare passes after the lists, fetches of the pieces that differ
+/// and their merge into title memory) keeps title memory the newest for the
+/// title's CPU. Of what the gameplay frame compared (log
+/// coolfox-20261126-184458), seven of the eight largest ranges, about 360 of
+/// 730 MB a frame, lie in the title's write-combined memory (protection
+/// 0x2404: 2.2 and 3.2 GB), and 36 MB a frame of it came back.
+///
+/// What it risks, and why it may hold:
+/// - The title's CPU reading what shaders wrote there reads older bytes.
+///   Write-combined memory is what the CPU writes and the GPU reads; read
+///   back it is uncached on the console too, and results the CPU reads go
+///   to cacheable memory.
+/// - A page the CPU writes goes up whole from title memory (as before) and
+///   so takes back what shaders wrote in the same 4 KiB page since: mixed
+///   pages lose the shaders' bytes (with the write-back they were in title
+///   memory). Not the dwords alone (`send_changed`): the title writing a
+///   value it wrote before (a counter set to 0 again) would not go up.
+/// - Another host copy of the same bytes (a texture placed there) does not
+///   see what shaders wrote through title memory.
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
+/// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
+/// 2026-11-26: small results the title reads back, such as exposure, came
+/// back stale) while most of the saving is in a few ranges of hundreds of MB.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    })
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a title buffer in write-combined memory gets one copy, in card
+/// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
+/// PC's 4070 SUPER has a 16 GiB one) instead of two sides
+/// (`VICTORY_WC_BAR=1`; off by default: an experiment). With `=1` only
+/// copies as long as the write-back cutoff ([`wc_no_back`],
+/// [`wc_no_back_min`]) and with that switch on: what shaders write to a
+/// smaller copy can feed the title's CPU or the refreshes of other copies,
+/// and stayed on the card (upstream ties stale exposure and dark light to
+/// it: VIctory-NVIDIA PR #481). `VICTORY_WC_BAR=2`: every write-combined
+/// copy, as `=1` was before.
+///
+/// Refreshes write title memory into the mapping through the bus (as they
+/// write a CPU's side now); shaders read and write the card's memory; there
+/// is no CPU's side, no send of what changed (a copy on the card before each
+/// submission), no hashes and no compare, and what shaders write stays
+/// there as with [`wc_no_back`], whose risks it takes: the CPU reading the
+/// mapping would cross the bus a few bytes at a time, so nothing of ours
+/// reads it for shader writes. A refresh writes whole pages, so a page the
+/// title writes takes back what shaders wrote in it.
+///
+/// What it costs: the same card memory as the card's side of a copy with
+/// two sides, counted with them ([`card_limits`]) and made only while a
+/// fifth of the budget is free; the PC's memory of the CPU's side is saved.
+/// Copies already made, or turned down for room, keep their two sides or
+/// stay in the PC's memory.
+fn wc_bar(len: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
+    // (The cutoff is read only when the switch is given.)
+    mode.is_some() && wc_bar_allowed(mode.as_deref(), wc_no_back().then(wc_no_back_min), len)
+}
+
+/// [`wc_bar`]'s rule: `mode` is the switch's value, `cutoff` the length
+/// from which shader writes stay on the card, if they do at all.
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
+    match mode {
+        Some("1") => cutoff.is_some_and(|min| len >= min),
+        Some("2") => true,
+        _ => false,
+    }
+}
+
+/// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
+/// counted with the card sides of copies ([`card_limits`]).
+fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (_, most) = card_limits();
+    if size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    }
+    made
+}
+
+/// Whether a refresh of a copy in the card's memory takes, and sends up,
+/// the dwords that title memory changed and no others
+/// (`VICTORY_SEND_CHANGED=1`; off: the 64 KiB pages written since it last
+/// took them, whole). Off since run tile1-0: the room lost its indirect light
+/// and geometry exploded; run bis1-0, the same but for this, was right.
+///
+/// A page that counts as written is mostly not the title's doing, or not all
+/// of it: a word the title wrote, and around it what shaders wrote and the
+/// title never touched; or only what the relay put into title memory, which
+/// the card and the CPU's side hold already ([`Shadow::card_merge_relay`]).
+/// Sent up whole, such a page goes over whatever the card holds there that
+/// did not come back yet, or never will (a write through a view nobody
+/// declared): what stood on the card, newer, was gone.
+///
+/// What it rests on: the CPU's side is what the card's side was last known
+/// to hold, for every range no shader may be writing (no refresh touches
+/// the others). So a dword goes up only if title memory holds another value
+/// of it than the CPU's side, which then holds it too; title memory is read
+/// once, what is compared is what is stored and sent. Dwords, not bytes:
+/// no shader writes less, and the title's bytes beside a changed one in its
+/// dword are those the CPU's side holds.
+///
+/// A page never taken goes up whole as long as no shader's write was ever
+/// declared for the copy. After that it is compared as any other: the CPU's
+/// side and the card's began as zeros, both.
+///
+/// What it cannot know: that the title wrote a value over the same value.
+/// Where a shader wrote in between, through a view nobody declared, the
+/// shader's stays.
+fn send_changed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::mode() != 0 {
+            return false;
+        }
+        std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0")
+    })
+}
+
+/// Since the last frame-rate line, of pages taken into copies in the
+/// card's memory ([`send_changed`]): bytes compared, those of pages that
+/// held the same, bytes to go up, and the runs they are.
+static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`SEND`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn send_stats() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+}
+
+/// Whether what shaders wrote goes into title memory run by run
+/// ([`put_changed`]; on by default, `VICTORY_EXACT_BACK=0` writes the whole
+/// stretch from the first changed byte to the last, as before).
+pub(crate) fn exact_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_BACK").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line: pieces put back by [`put_changed`], the
+/// writes they took, the bytes written, and the pieces whose runs were
+/// joined over bytes that had not changed.
+pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The dwords (of title memory from `at` on) where `merged` differs from
+/// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
+/// lie between.
+fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (from, n) in changed_runs(merged, title) {
+        // Shaders write dwords: the whole of each.
+        let lo = ((at + from) & !3).max(at) - at;
+        let hi = ((at + from + n + 3) & !3).min(at + title.len()) - at;
+        match runs.last_mut() {
+            Some((a, len)) if lo <= *a + *len + gap => *len = (*len).max(hi - *a),
+            _ => runs.push((lo, hi - lo)),
+        }
+    }
+    runs
+}
+
+/// [`dword_runs`] with no gap, the fast way where it can be: a frame compares
+/// 12 MB this way and finds 80,000 runs.
+fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_avx2(title, held) };
+    }
+    dword_runs(at, title, held, 0)
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => runs.push((from, len)),
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let same = unsafe {
+                _mm256_cmpeq_epi32(
+                    _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast()),
+                    _mm256_loadu_si256(held.as_ptr().add(i + 32 * k).cast()),
+                )
+            };
+            differ |= u64::from(!_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
+/// [`word_runs`] and, in the same pass, `held` made equal to `title`: each
+/// 32-byte piece that differs is stored into `held` where it was compared,
+/// with no second pass over the runs and none of their tens of thousands of
+/// small copies a frame (trustno1 PR #1637). The dwords of such a piece that
+/// did not differ are stored with the bytes they had.
+fn word_runs_and_update(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_and_update_avx2(title, held) };
+    }
+    let runs = dword_runs(at, title, held, 0);
+    for &(a, len) in &runs {
+        held[a..a + len].copy_from_slice(&title[a..a + len]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_and_update_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        let mut differ = 0u64;
+        for k in 0..8 {
+            // SAFETY: inside both slices (`i + 256 <= n`).
+            let mask = unsafe {
+                let tv = _mm256_loadu_si256(title.as_ptr().add(i + 32 * k).cast());
+                let hp = held.as_mut_ptr().add(i + 32 * k).cast();
+                let hv = _mm256_loadu_si256(hp);
+                let same = _mm256_cmpeq_epi32(tv, hv);
+                let m = !_mm256_movemask_ps(_mm256_castsi256_ps(same)) as u8;
+                if m != 0 {
+                    // The dwords of `tv` that match equal `hv`'s: storing
+                    // all 32 bytes changes only those that differ.
+                    _mm256_storeu_si256(hp, tv);
+                }
+                m
+            };
+            differ |= u64::from(mask) << (8 * k);
+        }
+        while differ != 0 {
+            let first = differ.trailing_zeros();
+            let count = (differ >> first).trailing_ones();
+            push(i + 4 * first as usize, 4 * count as usize);
+            if first + count >= 64 {
+                break;
+            }
+            differ &= u64::MAX << (first + count);
+        }
+        i += 256;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
+/// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
+/// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
+fn under_wide() -> bool {
+    crate::toggled!("VICTORY_UNDER_WIDE")
+}
+
+/// What shaders wrote goes into title memory from `at` on: `title` is what
+/// was read there, `merged` the same with their bytes put in. Only the
+/// dwords that differ are written. The whole stretch from the first changed
+/// byte to the last was: between the read and the write the title's own
+/// threads, or data streamed in, may have written the bytes between (a heap
+/// holds what shaders write beside what the CPU does), and those writes were
+/// undone. Beside running title threads (the relay) that is a piece of
+/// memory going back in time now and then: runs pool1, blame1 and seriess2
+/// ended in the title decoding garbage.
+///
+/// shortcut: a piece with very many runs has them joined over small gaps,
+/// where the old race is left.
+fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // A size answered at the builder's call stays: the builder's own store
+    // lands frames later (`crate::dxr`, `VICTORY_BVH_SIZE_ANSWER=1`).
+    let kept = crate::dxr::keep_answers(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
+    crate::watch::landing(at, title.len());
+    if !exact_back() {
+        crate::host::write_mapped(at as *mut u8, merged.as_ptr(), merged.len());
+        return merged.len();
+    }
+    if crate::safecopy::on() {
+        PUT[0].fetch_add(1, Ordering::Relaxed);
+        PUT[2].fetch_add(merged.len() as u64, Ordering::Relaxed);
+        let since = crate::watch::changes();
+        // SAFETY: title memory; a page of it that is not there fails the
+        // put, and the rest is put page by page.
+        if unsafe { crate::safecopy::put_changed(at as *mut u8, title, merged) } {
+            return merged.len();
+        }
+        let mut from = 0;
+        while from < merged.len() {
+            let n = (4096 - (at + from) % 4096).min(merged.len() - from);
+            let (was, now) = (&title[from..from + n], &merged[from..from + n]);
+            // SAFETY: as above.
+            let put = || unsafe { crate::safecopy::put_changed((at + from) as *mut u8, was, now) };
+            // A page that is away only while the runtime changes a mapping
+            // beside it gets its bytes when that is done.
+            if !put() && !crate::watch::again_after_change(since, put) {
+                crate::watch::lost("what shaders wrote", at + from, n);
+            }
+            from += n;
+        }
+        return merged.len();
+    }
+    // (The same runs, found 32 bytes at a time: trustno1 PR #145.)
+    let mut runs = word_runs(at, title, merged);
+    if runs.len() > 64 {
+        runs = dword_runs(at, title, merged, 32);
+        PUT[3].fetch_add(1, Ordering::Relaxed);
+    }
+    let mut written = 0;
+    for &(from, n) in &runs {
+        crate::host::write_mapped((at + from) as *mut u8, merged[from..].as_ptr(), n);
+        written += n;
+    }
+    PUT[0].fetch_add(1, Ordering::Relaxed);
+    PUT[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+    PUT[2].fetch_add(written as u64, Ordering::Relaxed);
+    written
+}
+
+/// For tests of the sends (`crate::host::send`): a copy in the card's
+/// memory of `len` bytes of title memory at `title`, whose card side is
+/// `card` and whose CPU side is `staging`, mapped at `data`. Nothing else
+/// knows it: its sends are made by the test ([`card_dirty`] never has it).
+#[cfg(test)]
+pub(crate) fn card_copy_for_tests(card: ID3D12Resource, staging: ID3D12Resource, data: *mut u8, title: u64, len: u64) -> Arc<Shadow> {
+    let mut shadow = Shadow::new(card, data, 0, title, len);
+    shadow.card = Some(Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+    });
+    Arc::new(shadow)
+}
+
+/// For `crate::land`'s measurement: a piece as [`Shadow::card_merge_relay`]
+/// lands it without `VICTORY_LAND`: `n` bytes at `now`, `held` what the CPU's
+/// side held, both the caller's alone.
+#[cfg(test)]
+pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, title: &mut Vec<u8>) {
+    // SAFETY: the caller's.
+    let (gpu, held) = unsafe { (std::slice::from_raw_parts(now as *const u8, n), std::slice::from_raw_parts_mut(held as *mut u8, n)) };
+    let Some(first) = first_difference(gpu, held) else {
+        return;
+    };
+    let last = last_difference(gpu, held).unwrap_or(first);
+    let n = last + 1 - first;
+    title.clear();
+    title.resize(n, 0);
+    assert!(crate::host::read_into((start + first) as *const u8, title));
+    let was = title.clone();
+    if merge_piece(&gpu[first..=last], &mut held[first..=last], title) {
+        put_changed(start + first, &was, title);
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::{PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_and_update};
+
+    /// A piece put back takes the GPU's bytes where the copy changed and
+    /// the title's everywhere else, reads and writes title memory only from
+    /// the first change to the last, and its scratch holds that stretch and
+    /// no more: not the 64 KiB per range it once was.
+    #[test]
+    fn a_piece_put_back_reads_only_its_stretch() {
+        let old: Vec<u8> = (0..PIECE).map(|i| (i * 7 + i / 251) as u8).collect();
+        // The title wrote 7 and 40,000 since the snapshot; the GPU wrote 5,
+        // 9 and 40,000 (the GPU's byte wins where both wrote).
+        let mut title_memory = old.clone();
+        title_memory[7] ^= 0x11;
+        title_memory[40_000] ^= 0x22;
+        let mut host = old.clone();
+        for at in [5, 9] {
+            host[at] ^= 0x33;
+        }
+        let gpu = host.clone();
+        let mut scratch = Vec::new();
+        let (mut mask, mut runs) = (Vec::new(), Vec::new());
+        let mut asked = None;
+        let read = |first: usize, into: &mut [u8]| {
+            asked = Some((first, into.len()));
+            into.copy_from_slice(&title_memory[first..first + into.len()]);
+            true
+        };
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((5, 5)));
+        assert_eq!(asked, Some((5, 5)));
+        let mut wanted = title_memory[5..10].to_vec();
+        wanted[0] = gpu[5];
+        wanted[4] = gpu[9];
+        assert_eq!(scratch, wanted);
+        assert_eq!(host[5..10], wanted);
+        // Only the GPU's two bytes are written back (upstream #2009).
+        assert_eq!(runs, [(0, 1), (4, 1)]);
+        // The copy outside the stretch is left as it was.
+        assert!(host[..5] == gpu[..5] && host[10..] == gpu[10..]);
+        assert!(scratch.capacity() < PIECE / 2, "scratch of {} bytes for a stretch of 5", scratch.capacity());
+
+        // Nothing differs: title memory is not read.
+        let mut same = old.clone();
+        assert_eq!(back_piece(&mut same, &old, &mut scratch, &mut mask, &mut runs, |_, _| unreachable!()), None);
+        // Title memory not there: nothing to write, the copy unchanged.
+        let mut host = gpu.clone();
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, _| false), None);
+        assert!(host == gpu);
+        // The GPU wrote what the title holds already: nothing to write.
+        let mut title_memory = old.clone();
+        title_memory[5] = gpu[5];
+        title_memory[9] = gpu[9];
+        let mut host = gpu.clone();
+        let read = |first: usize, into: &mut [u8]| {
+            into.copy_from_slice(&title_memory[first..first + into.len()]);
+            true
+        };
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), None);
+        // A whole piece changed: the scratch grows to it.
+        let mut host: Vec<u8> = old.iter().map(|b| !b).collect();
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, |_, into| into.len() == PIECE), Some((0, PIECE)));
+        assert_eq!(scratch.len(), PIECE);
+    }
+
+    /// A byte the shader and the title both changed while the GPU ran keeps
+    /// the title's (the shader computed it from the copy's older data); a
+    /// byte only the shader changed goes back, and only such bytes are in
+    /// the runs to write (PalmVIDev e0b70476, upstream #2009).
+    #[test]
+    fn a_byte_both_changed_keeps_the_titles_and_only_gpu_bytes_are_written() {
+        let old = vec![1u8, 2, 3, 4, 5, 6];
+        let mut host = old.clone();
+        host[1] = 20; // the GPU alone
+        host[3] = 40; // both
+        host[4] = 50; // the GPU alone
+        let mut title_memory = old.clone();
+        title_memory[3] = 44;
+        title_memory[5] = 66; // the title alone
+        let (mut scratch, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let read = |first: usize, into: &mut [u8]| {
+            into.copy_from_slice(&title_memory[first..first + into.len()]);
+            true
+        };
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((1, 4)));
+        assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
+        assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
+        assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
+    }
+
+
+    /// What shaders wrote reaches a page that is away only while the runtime
+    /// changes a mapping; a page that stays away loses it, and nothing else.
+    #[test]
+    fn a_put_waits_for_a_change_of_mapping() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: a reservation of ours, nothing of it committed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        put_changed(at, &[0; 64], &[3; 64]);
+        let (began, wait) = std::sync::mpsc::channel();
+        let change = std::thread::spawn(move || {
+            let _changing = crate::watch::title_memory_remapping();
+            began.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: the reservation's first page.
+            assert!(!unsafe { VirtualAlloc(at as _, 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        });
+        wait.recv().unwrap();
+        put_changed(at, &[0; 64], &[1; 64]);
+        change.join().unwrap();
+        // SAFETY: committed by now.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, 64) }, [1; 64]);
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(at as _, 0, MEM_RELEASE) };
+    }
+
+    /// Whole dwords around every changed byte and no other, whatever the
+    /// alignment; small gaps joined only when asked.
+    #[test]
+    fn dword_runs_hold_the_dwords_that_changed() {
+        let title: Vec<u8> = (0..200u32).map(|i| (i * 7 + 3) as u8).collect();
+        for at in [0x1000usize, 0x1001, 0x1002, 0x1003] {
+            for changes in [vec![0], vec![199], vec![5, 6], vec![8, 12, 40, 41, 43, 120]] {
+                let mut merged = title.clone();
+                for &c in &changes {
+                    merged[c] ^= 0x55;
+                }
+                let runs = dword_runs(at, &title, &merged, 0);
+                let held: Vec<usize> = runs.iter().flat_map(|&(a, n)| a..a + n).collect();
+                let mut expect: Vec<usize> = (0..200).filter(|i| changes.iter().any(|c| (at + c) / 4 == (at + i) / 4)).collect();
+                expect.dedup();
+                assert_eq!(held, expect, "{at:#x} {changes:?}");
+                let joined = dword_runs(at, &title, &merged, 32);
+                assert!(joined.len() <= runs.len());
+                assert!(runs.iter().all(|r| joined.iter().any(|j| j.0 <= r.0 && r.0 + r.1 <= j.0 + j.1)));
+            }
+        }
+        assert!(dword_runs(0, &title, &title, 0).is_empty());
+    }
+
+    /// The runs hold exactly the bytes that differ: putting them into the
+    /// old bytes gives the new ones, and no run holds an equal byte.
+    /// What looking at a page that did not change costs, against the look
+    /// eight bytes at a time that it was (a frame has some 250 of them, on
+    /// the submitting thread). Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn runs_of_equal_pages() {
+        let (a, b) = (vec![7u8; 64 << 10], vec![7u8; 64 << 10]);
+        let eights = || {
+            let (now, was) = (std::hint::black_box(&a), std::hint::black_box(&b));
+            let mut i = 0;
+            while i + 8 <= now.len() && now[i..i + 8] == was[i..i + 8] {
+                i += 8;
+            }
+            std::hint::black_box(i);
+        };
+        let best = |f: &dyn Fn()| {
+            (0..500)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let runs = || drop(std::hint::black_box(changed_runs(std::hint::black_box(&a), std::hint::black_box(&b))));
+        println!("64 KiB that are the same: {:.1} us by eights, {:.1} us now", best(&eights), best(&runs));
+    }
+
+    #[test]
+    fn word_runs_are_the_dword_runs() {
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for round in 0..200 {
+            let n = 4 * (random() as usize % 400);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut now = was.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 24).min(n - at);
+                for b in &mut now[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            assert_eq!(word_runs(0x1000, &now, &was), dword_runs(0x1000, &now, &was, 0), "round {round}");
+        }
+    }
+
+    #[test]
+    fn word_runs_match_dword_runs_across_64kib_chunk() {
+        let was = vec![0x3Au8; 64 << 10];
+        let mut now = was.clone();
+        for at in [0, 3, 4, 31, 32, 33, 63, 64, 4095, 4096, 32767, 32768, 65532, 65535] {
+            now[at] ^= 0x81;
+        }
+        assert_eq!(word_runs(0x10000, &now, &was), dword_runs(0x10000, &now, &was, 0));
+    }
+
+    /// The pass that compares and copies at once gives the runs of
+    /// [`word_runs`] and leaves the copy equal to title memory (trustno1 PR
+    /// #1637's test).
+    #[test]
+    fn word_runs_and_update_matches_word_runs_and_copies_exactly() {
+        let mut seed = 19u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let check = |at: usize, title: &[u8], was: &[u8], tag: &str| {
+            let expected_runs = word_runs(at, title, was);
+            let mut held = was.to_vec();
+            let got_runs = word_runs_and_update(at, title, &mut held);
+            assert_eq!(got_runs, expected_runs, "runs mismatch ({tag})");
+            assert_eq!(held, title, "updated bytes mismatch ({tag})");
+        };
+        for round in 0..200 {
+            let n = 4 * (random() as usize % 512);
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut title = was.clone();
+            for _ in 0..random() % 200 {
+                if n == 0 {
+                    break;
+                }
+                let at = random() as usize % n;
+                let len = (random() as usize % 32).min(n - at);
+                for b in &mut title[at..at + len] {
+                    *b = random() as u8;
+                }
+            }
+            check(0x1000, &title, &was, &format!("aligned round {round}"));
+        }
+        // The slow way: an address or a length that is not whole dwords.
+        for &(at, n) in &[(0x1001, 0), (0x1001, 1), (0x1001, 19), (0x1003, 275), (0x1000, 37)] {
+            let was: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let title: Vec<u8> = was.iter().enumerate().map(|(i, &b)| if i % 3 == 0 { b ^ 0x5a } else { b }).collect();
+            check(at, &title, &was, &format!("fallback at={at:#x} n={n}"));
+        }
+        // All differ (a mask of 64 dwords, `first + count >= 64`) and none.
+        for &n in &[0usize, 4, 256, 512, 772] {
+            let was: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            let all_diff: Vec<u8> = was.iter().map(|&b| b ^ 0xff).collect();
+            check(0x1000, &all_diff, &was, &format!("all-differ n={n}"));
+            check(0x1000, &was, &was, &format!("none-differ n={n}"));
+        }
+    }
+
+    /// What a refresh's 64 KiB costs compared and then copied run by run,
+    /// against compared and copied in one pass, with one dword in sixteen
+    /// changed (a frame finds 80,000 runs in 12 MB). Run with `--ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn word_runs_and_update_against_two_passes() {
+        let n = 64usize << 10;
+        let was: Vec<u8> = (0..n).map(|i| (i * 31 + 7) as u8).collect();
+        let mut title = was.clone();
+        for at in (0..n).step_by(64) {
+            title[at] ^= 0x5a;
+        }
+        let best = |f: &dyn Fn(&mut [u8]) -> usize| {
+            (0..400)
+                .map(|_| {
+                    let mut held = was.clone();
+                    let began = std::time::Instant::now();
+                    std::hint::black_box(f(std::hint::black_box(&mut held)));
+                    began.elapsed().as_secs_f64() * 1e6
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let two = best(&|held| {
+            let runs = word_runs(0x10000, &title, held);
+            for &(a, len) in &runs {
+                held[a..a + len].copy_from_slice(&title[a..a + len]);
+            }
+            runs.len()
+        });
+        let one = best(&|held| word_runs_and_update(0x10000, &title, held).len());
+        println!("64 KiB, one dword in sixteen changed: {two:.1} us in two passes, {one:.1} us in one");
+    }
+
+    #[test]
+    fn changed_runs_are_exactly_the_bytes_that_differ() {
+        let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
+        for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
+            let mut now = was.clone();
+            for &at in &changes {
+                now[at] ^= 0x41;
+            }
+            let runs = changed_runs(&now, &was);
+            let mut put = was.clone();
+            let mut held = Vec::new();
+            for &(at, n) in &runs {
+                assert!(n > 0);
+                put[at..at + n].copy_from_slice(&now[at..at + n]);
+                held.extend(at..at + n);
+            }
+            assert_eq!(put, now, "{changes:?}");
+            assert_eq!(held, changes, "{changes:?}");
+            // Runs do not touch: two that did would be one.
+            assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
+        }
+        assert!(changed_runs(&[], &[]).is_empty());
+    }
+}
+
+/// Host copies alive (also those only a list, a descriptor pass or a
+/// snapshot still holds) and the bytes of title memory they copy.
+static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Drop for Shadow {
+    fn drop(&mut self) {
+        // What it holds ahead of title memory goes there while the CPU
+        // side is still mapped.
+        if let Some(slot) = self.lazy.get_mut().checked_sub(2) {
+            crate::lazy::release(slot, self.id);
+        }
+        crate::lazy::copy_gone(self.id, self.start as usize);
+        if self.place.is_some() {
+            // Never counted with the copies (`Shadow::placed`).
+            crate::inplace::gone(self.window, self.len);
+            return;
+        }
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
+            KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        }
+        let window = self.window;
+        if self.mapped && window {
+            WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        } else if self.mapped {
+            // A write-combined buffer's (`wc_bar`), counted with card sides.
+            CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
+        }
+        if let Some(card) = self.card.take() {
+            if self.arena == Arena::OnCard {
+                ARENA_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if self.arena == Arena::Spilled {
+                ARENA_SPILLED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else if window {
+                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            } else {
+                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+            }
+            if card.before.into_inner().unwrap_or_else(|e| e.into_inner()).is_some() {
+                CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+            }
+            if window && !self.mapped && card.size == WINDOW && spare_windows() && crate::host::references(&self.buffer) == 1 {
+                let headroom = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_none_or(|[budget, used, ..]| used + WINDOW <= budget / 100 * 92);
+                if headroom {
+                    let mut spare = SPARE_WINDOW_CARDS.lock().unwrap_or_else(|e| e.into_inner());
+                    if spare.len() < MAX_SPARE_WINDOWS {
+                        spare.push(self.buffer.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a copy's snapshot is kept from one submission to the next and
+/// only the pieces that changed in between are taken again
+/// (`VICTORY_KEEP_SNAPSHOTS=1`; off by default).
+///
+/// A snapshot is the copy's bytes before a submission, to find what its
+/// shaders wrote. Taken anew for every submission it is 1,050 MB of copying
+/// a frame (72-86 ms in gameplay, runs 61 and 62) for buffers of which
+/// 100 MB changed. Kept, a piece of it is taken again only after something
+/// changed the copy there: a refresh from title memory ([`Shadow::copy`]),
+/// shader writes found after a submission, or the bytes put back then
+/// ([`Shadow::copy_back`]).
+///
+/// What it assumes, and why it is not on by default: that nothing else
+/// writes a copy. A shader that writes a buffer through a view we did not
+/// declare as written (we declare the unordered-access views of shaders
+/// that can store) changes the copy unseen; with a fresh snapshot that
+/// write is simply never put back, with a kept one it would be taken for a
+/// write of a later submission and put back then, over whatever the title
+/// wrote there since.
+fn keeps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_SNAPSHOTS").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of the snapshots kept, and the most that may be.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `VICTORY_KEEP_SNAPSHOTS_MB`, 256 unless set (it was 768: run 80, with
+/// kept snapshots beside copies in the card's memory, ran the PC out of
+/// memory in 27 s; kept snapshots are the PC's memory, all of it resident).
+fn kept_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_KEEP_SNAPSHOTS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256) << 20
+    })
+}
+
+/// The 64 KiB pieces, cut at multiples of 64 KiB of title memory, that
+/// hold offsets `[from, to)` of a copy of memory from `start` on
+/// (`from < to`); piece 0 holds offset 0.
+fn pieces_of(start: usize, from: usize, to: usize) -> std::ops::Range<usize> {
+    let first = start / PIECE;
+    (start + from) / PIECE - first..(start + to - 1) / PIECE - first + 1
+}
+
+/// The offsets that piece `piece` holds of a copy of `len` bytes of memory
+/// from `start` on.
+fn piece_at(start: usize, len: usize, piece: usize) -> (usize, usize) {
+    let first = start / PIECE;
+    let lo = ((first + piece) * PIECE).saturating_sub(start);
+    let hi = ((first + piece + 1) * PIECE - start).min(len);
+    (lo, hi)
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::{PIECE, piece_at, pieces_of};
+
+    /// The pieces cover a copy without gaps, each cut where the compare
+    /// cuts (at multiples of 64 KiB of title memory).
+    #[test]
+    fn pieces_cover_the_copy_as_the_compare_cuts_it() {
+        for start in [0usize, 1, 4096, PIECE - 1, PIECE, PIECE + 77, 5 * PIECE + 12345] {
+            for len in [1usize, 100, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 500] {
+                let count = pieces_of(start, 0, len).end;
+                let mut at = 0;
+                for piece in 0..count {
+                    let (lo, hi) = piece_at(start, len, piece);
+                    assert_eq!(lo, at, "{start} {len} {piece}");
+                    // As `Shadow::differing` cuts: to the next multiple.
+                    let n = (PIECE - (start + at) % PIECE).min(len - at);
+                    assert_eq!(hi, at + n, "{start} {len} {piece}");
+                    assert_eq!(pieces_of(start, lo, hi), piece..piece + 1);
+                    assert_eq!(pieces_of(start, hi - 1, hi), piece..piece + 1);
+                    at = hi;
+                }
+                assert_eq!(at, len, "{start} {len}");
+                assert_eq!(pieces_of(start, 0, len), 0..count);
+            }
+        }
+    }
+}
+
+/// The pages of `[a, e)` (title addresses, `a < e`) that a copy whose
+/// first page is `base` must take from title memory before it holds the
+/// title's bytes: those it never took (`copied` 0), whether or not the
+/// title wrote them since tracking began, and those `written` (as
+/// `crate::watch::writes` gives it, by page in order) shows written after
+/// the copy took them. As [`Shadow::copy_stale`] decides it.
+///
+/// [`Shadow::stale_under_writes`] and [`Shadow::merge_under_writes`] looked
+/// at `written` alone, so a page of a range shaders may be writing that the
+/// copy never took, and the title had not written lately, was neither
+/// merged nor a reason to settle; the refresh leaves such ranges alone, and
+/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
+/// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
+fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    // `written`: by page, each once; one walk beside the pages' (trustno1
+    // PR #1637; a search per page before).
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base];
+        if at == 0 {
+            out.push(page);
+            continue;
+        }
+        while wi < written.len() && written[wi].0 < page {
+            wi += 1;
+        }
+        if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+            out.push(page);
+        }
+    }
+    out
+}
+
+/// `runs` (from, to, whether the copy held it before), cut in those of pages
+/// held before (`pages`: page number and asking, in order) to the parts of
+/// each page that were written since (`parts`: a bit for each 4 KiB).
+fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
+    const PART: usize = PAGE / 16;
+    if parts.iter().all(|&p| p == u16::MAX) {
+        return runs;
+    }
+    let mut out: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    let mut pages = pages.iter().zip(parts).peekable();
+    for (from, to, known) in runs {
+        if !known {
+            out.push((from, to, known));
+            continue;
+        }
+        while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
+            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
+                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+                if a >= b {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((_, end, true)) if *end == a => *end = b,
+                    _ => out.push((a, b, true)),
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod merge_stripe_tests {
+    use super::{MERGE_STRIPES, PAGE, Shadow, merge_mask};
+
+    /// trustno1 PR #1157: a page's stripe is its number's low bits; 64 pages
+    /// or more take them all.
+    #[test]
+    fn the_stripes_of_a_range_of_pages() {
+        assert_eq!(merge_mask(5, 5), 0);
+        assert_eq!(merge_mask(5, 6), 1 << 5);
+        assert_eq!(merge_mask(63, 65), 1 << 63 | 1);
+        assert_eq!(merge_mask(130, 133), 0b111 << 2);
+        assert_eq!(merge_mask(7, 7 + MERGE_STRIPES), u64::MAX);
+        assert_eq!(merge_mask(7, 7 + MERGE_STRIPES - 1), !(1 << 6));
+    }
+
+    /// A merge holding one page's stripe alone keeps out a landing of that
+    /// page, not of another.
+    #[test]
+    fn a_merge_of_one_page_keeps_out_landings_of_that_page_only() {
+        let mut side = vec![0u8; 4 * PAGE];
+        let copy = Shadow::unbacked(0x40_0000_0000, side.as_mut_ptr(), side.len() as u64, true);
+        let first = 0x40_0000_0000 / PAGE;
+        let held = copy.merge_write_mask(merge_mask(first + 1, first + 2));
+        let stripes = copy.merge_stripes();
+        assert!(stripes[(first + 1) % MERGE_STRIPES].try_read().is_err());
+        assert!(stripes[first % MERGE_STRIPES].try_read().is_ok());
+        assert!(stripes[(first + 2) % MERGE_STRIPES].try_write().is_ok());
+        drop(held);
+        let landing = copy.merge_read_mask(merge_mask(first, first + 3));
+        assert!(copy.merge_stripes()[(first + 1) % MERGE_STRIPES].try_write().is_err());
+        assert!(copy.merge_stripes()[(first + 3) % MERGE_STRIPES].try_write().is_ok());
+        drop(landing);
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::{KERNEL_PAGE, Shadow};
+
+    /// A page that only a landing wrote is not sent up again; one the title
+    /// wrote too is, and so is every page no landing was noted in.
+    #[test]
+    fn what_a_landing_wrote_is_not_sent_up_again() {
+        const PAGES: usize = 6;
+        let room = vec![7u8; (PAGES + 1) * KERNEL_PAGE];
+        let title = room.as_ptr() as usize;
+        let title = title.next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![7u8; PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        let write = |page: usize| {
+            // SAFETY: in `room`.
+            unsafe { ((title + page * KERNEL_PAGE + 9) as *mut u8).write_volatile(8) }
+        };
+        let page = |from: usize, to: usize| (title + from * KERNEL_PAGE, title + to * KERNEL_PAGE);
+        copy.note_landing(KERNEL_PAGE, 4 * KERNEL_PAGE);
+        // Page 2: the title's too.
+        write(2);
+        let (from, to) = page(0, 6);
+        copy.take_landed(from, to);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+        assert_eq!(super::joined(dirty), [part(0, 1), part(2, 3), part(4, 6)]);
+        assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
+        // Looked at: from here on as any other.
+        let (from, to) = page(1, 2);
+        copy.take_landed(from, to);
+        assert_eq!(copy.take_dirty(), [part(1, 2)]);
+        // In part: looked at again when the rest is.
+        copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
+        let (from, to) = page(3, 4);
+        copy.take_landed(from, from + 100);
+        copy.take_landed(from, to);
+        assert_eq!(copy.take_dirty(), []);
+        drop(room);
+    }
+}
+
+#[cfg(test)]
+mod card_end_tests {
+    use super::{PIECE, Shadow};
+
+    /// What goes up to a copy's card side never reaches past its card
+    /// buffer: the pairs pass (`host::send`) stores each changed word at its
+    /// offset through a root view, which has no bounds, so an offset past the
+    /// buffer is a write to wherever the card's address space goes on
+    /// (run 14: 1 MiB past a 2 MiB copy). A range half past it is cut to it,
+    /// one all past it is left out, and both are counted.
+    #[test]
+    fn ranges_past_the_card_buffer_are_cut_to_it() {
+        let mut side = vec![0u8; 2 * PIECE];
+        let copy = Shadow::unbacked(0x40_0000, side.as_mut_ptr(), (2 * PIECE) as u64, true);
+        let before = super::PAST_CARD_END[0].load(std::sync::atomic::Ordering::Relaxed);
+        copy.resend(PIECE, 3 * PIECE);
+        copy.resend(4 * PIECE, 5 * PIECE);
+        copy.resend(16, 32);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [(16, 32), (PIECE, 2 * PIECE)]);
+        let after = super::PAST_CARD_END[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after >= before + 2, "{before} {after}");
+        drop(side);
+    }
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::{PAGE, by_parts};
+
+    #[test]
+    fn runs_are_cut_to_the_parts_written() {
+        const P: usize = PAGE / 16;
+        let at = |page: usize, part: usize| page * PAGE + part * P;
+        // Pages 10 and 11 again (from the middle of 10's part 1 on), 12
+        // never taken, 14 again.
+        let runs = vec![
+            (at(10, 1) + 100, at(12, 0), true),
+            (at(12, 0), at(13, 0), false),
+            (at(14, 0), at(14, 9) + 7, true),
+        ];
+        let pages = [(10, 5), (11, 5), (14, 6)];
+        assert_eq!(by_parts(runs.clone(), &pages, &[u16::MAX; 3]), runs);
+        assert_eq!(
+            by_parts(runs, &pages, &[0b1000_0000_0000_0011, 0b11, 0b10_0000_0000]),
+            [
+                (at(10, 1) + 100, at(10, 2), true),
+                (at(10, 15), at(11, 2), true),
+                (at(12, 0), at(13, 0), false),
+                (at(14, 9), at(14, 9) + 7, true),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    use super::*;
+
+    /// With a range taken whole before, the walk over the written pages
+    /// alone finds the runs, the pages to cut to their parts and the notes
+    /// that the walk over every page finds (VIctory-NVIDIA PR #2049's test).
+    #[test]
+    fn collect_stale_runs_sparse_ranged_matches_dense_scan() {
+        let base = 100usize;
+        let pages = 32usize;
+        let start = base * PAGE + 256;
+        let end = (base + pages) * PAGE - 128;
+        let from = base * PAGE + 512;
+        let to = (base + pages - 1) * PAGE + 1024;
+        let ranged = 10u64;
+        let now = 50u64;
+        let init: Vec<u64> = (0..pages)
+            .map(|i| match i % 5 {
+                0 => 0,
+                1 => 5,
+                2 => 10,
+                3 => 25,
+                _ => 0,
+            })
+            .collect();
+        // (Pages before and after the range among them.)
+        let written: Vec<(usize, u64)> = vec![
+            (base - 1, 99),
+            (base, 12),
+            (base + 1, 15),
+            (base + 3, 20),
+            (base + 5, 10),
+            (base + 8, 30),
+            (base + 9, 11),
+            (base + 10, 11),
+            (base + pages - 1, 40),
+            (base + pages + 2, 99),
+        ];
+        let mut sparse_cells = init.clone();
+        let (sparse_runs, sparse_again) = Shadow::collect_stale_runs(start, end, base, &mut sparse_cells, from, to, now, ranged, &written);
+        // Every page: each as if taken at `ranged` at least, and no range.
+        let mut dense_cells: Vec<u64> = init.iter().map(|&v| v.max(ranged)).collect();
+        let (dense_runs, dense_again) = Shadow::collect_stale_runs(start, end, base, &mut dense_cells, from, to, now, 0, &written);
+        assert!(!sparse_runs.is_empty());
+        assert_eq!(sparse_runs, dense_runs);
+        assert_eq!(sparse_again, dense_again);
+        for i in 0..pages {
+            assert_eq!(sparse_cells[i].max(ranged), dense_cells[i], "page offset {i}");
+        }
+        // The pages at the ends are in the range only in part: not noted.
+        assert_ne!(sparse_cells[0], now);
+        assert_ne!(sparse_cells[pages - 1], now);
+        assert_eq!(sparse_cells[1], now);
+        assert_eq!(sparse_cells[8], now);
+        let mut empty_cells = vec![0u64; pages];
+        let (r, a) = Shadow::collect_stale_runs(start, end, base, &mut empty_cells, from, to, now, ranged, &[]);
+        assert!(r.is_empty() && a.is_empty());
+    }
+
+    /// The walk over every page (no range taken whole) starts at the range's
+    /// first page whatever `written` holds before it.
+    #[test]
+    fn collect_stale_runs_passes_writes_before_the_range() {
+        let base = 100usize;
+        let (start, end) = (base * PAGE, (base + 8) * PAGE);
+        let (from, to) = ((base + 2) * PAGE, (base + 6) * PAGE);
+        let mut cells = vec![5u64; 8];
+        let written = [(base, 9), (base + 1, 9), (base + 3, 9), (base + 7, 9)];
+        let (runs, again) = Shadow::collect_stale_runs(start, end, base, &mut cells, from, to, 20, 0, &written);
+        assert_eq!(runs, [((base + 3) * PAGE, (base + 4) * PAGE, true)]);
+        assert_eq!(again, [(base + 3, 5)]);
+        assert_eq!(cells, [5, 5, 5, 20, 5, 5, 5, 5]);
+    }
+
+    /// The compare after a submission (`Shadow::differing`) cuts a range of
+    /// 32 MiB or more into slices on several threads, each cut on a piece of
+    /// title memory. A copy that starts 32 KiB into a piece, compared from
+    /// its first byte: the first cut lay below the copy's start, so the
+    /// subtraction wrapped (and panicked with overflow checks), and in a
+    /// release build the first slice was never compared. Every changed byte
+    /// is found, in the first slice too, and no unchanged piece. (From
+    /// An upstream fork (mandy 473c21d71), fxceless PR 1407; the fix itself is
+    /// trustno1 78e99b9's `scan_boundary`.)
+    #[test]
+    fn a_big_compare_finds_changes_in_its_first_slice() {
+        const LEN: usize = 48 << 20;
+        let before = vec![0u8; LEN];
+        let mut copy = before.clone();
+        let changed = [0usize, 100, (64 << 10) - 1, (64 << 10) + 5, 3 << 20, 20 << 20, 40 << 20, LEN - 1];
+        for &at in &changed {
+            copy[at] = 1;
+        }
+        // A title address 32 KiB into a 64 KiB piece (never read: the
+        // compare reads the copy's own bytes).
+        let start = 0x0012_3456_8000u64;
+        let shadow = Shadow::unbacked(start, copy.as_mut_ptr(), LEN as u64, false);
+        let found = shadow.differing(0, LEN, &before);
+        for &at in &changed {
+            assert!(found.iter().any(|&(a, n)| (a..a + n).contains(&at)), "the change at {at:#x} was not found: {found:x?}");
+        }
+        for &(a, n) in &found {
+            assert!(changed.iter().any(|&at| (a..a + n).contains(&at)), "an unchanged piece at {a:#x}+{n:#x}");
+            // Cut on pieces of title memory: each ends on a piece or at the range's end.
+            assert!((start as usize + a + n).is_multiple_of(PIECE) || a + n == LEN, "{a:#x}+{n:#x}");
+        }
+    }
+
+    #[test]
+    fn pages_never_taken_are_stale_written_or_not() {
+        let base = 0x100;
+        let copied = [5, 0, 5, 5];
+        let at = |page: usize| page * PAGE;
+        // Page 0x101 was never taken; page 0x102 was written after it was
+        // taken, page 0x103 before.
+        let written = [(0x102, 6), (0x103, 4)];
+        assert_eq!(stale_pages_in(base, &copied, at(0x100), at(0x104), &written), [0x101, 0x102]);
+        // Part of a page counts as the page; pages outside the copy do not.
+        assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
+        assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        // The walk passes entries below the first page, gaps between written
+        // pages, and entries past the last.
+        let copied6 = [5, 5, 0, 5, 5, 5];
+        let sparse = [(0x0f0, 9), (0x0ff, 9), (0x100, 4), (0x103, 9), (0x105, 7), (0x110, 9)];
+        assert_eq!(stale_pages_in(base, &copied6, at(0x100), at(0x106), &sparse), [0x102, 0x103, 0x105]);
+    }
+}
+
+/// Copies of windows outside buffers let go since the start, and their
+/// bytes.
+static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the memory line: the windows let go since the start and their
+/// bytes, and of the bytes of the windows alive, how many lie between the
+/// lowest and the highest address ever asked for in each.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn windows() -> [u64; 3] {
+    let asked: u64 = {
+        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        loose
+            .values()
+            .map(|s| {
+                let low = s.asked[0].load(Ordering::Relaxed);
+                let high = s.asked[1].load(Ordering::Relaxed);
+                high.saturating_sub(low)
+            })
+            .sum()
+    };
+    [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
+}
+
+/// For the memory line, of the windows alive: the bytes of their pages
+/// ever copied from title memory (the rest of each window is memory the
+/// host zeroed and nothing read: what a window made no bigger than what is
+/// read would not hold); the windows a descriptor slot shows and their
+/// bytes (they stay until the title writes the slot again); the windows a
+/// list or a pass over the heap holds and their bytes; the windows asked
+/// for without a length (root views, which keep the 4 MiB grid) and their
+/// bytes; and the window grid in bytes ([`window`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_use() -> [u64; 8] {
+    let mut out = [0u64; 8];
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    for s in loose.values() {
+        let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
+        out[0] += (pages * PAGE as u64).min(s.len);
+        if crate::host::references(&s.buffer) > 1 {
+            out[1] += 1;
+            out[2] += s.len;
+        }
+        if Arc::strong_count(s) > 1 {
+            out[3] += 1;
+            out[4] += s.len;
+        }
+        if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+            out[5] += 1;
+            out[6] += s.len;
+        }
+    }
+    out[7] = window();
+    out
+}
+
+/// Lets go of the copies of windows outside buffers that nothing names any
+/// more. They were never freed, and the world's streaming keeps asking for
+/// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
+/// eight minutes later (run 24). A window goes when
+/// - only the table of windows holds its copy: no list not yet reset reads
+///   or writes it, no pass over the heap keeps its range, no submission is
+///   comparing it;
+/// - only the copy holds its host buffer: no descriptor slot views it (a
+///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
+///   it through a slot made earlier;
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+///
+/// The next read of that memory makes a new copy and copies the window
+/// again. Called before a submission starts, by the thread that submits.
+pub(crate) fn let_go_idle() {
+    const IDLE_FRAMES: u64 = 4;
+    trim_exact_pool(crate::residency::pressured());
+    let gone: Vec<Arc<Shadow>> = {
+        // Held from the look to the removal: `loose` hands a copy out
+        // under the same lock, so none is handed out in between.
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if map.is_empty() {
+            return;
+        }
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle: Vec<(u64, u64)> = map
+            .iter()
+            .filter(|(_, s)| {
+                Arc::strong_count(s) == 1
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::references(&s.buffer) == 1
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+    };
+    if !gone.is_empty() {
+        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+        crate::host::trail(|| {
+            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+        });
+    }
+    for shadow in gone {
+        LET_GO[0].fetch_add(1, Ordering::Relaxed);
+        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        // Nothing runs now and nothing names it: freed at once unless a
+        // submission is running after all.
+        crate::host::retire(shadow);
+    }
+}
+
+/// For the memory line: host copies alive and their bytes, of them the
+/// windows of memory outside buffers and their bytes, and the snapshot
+/// buffers kept for reuse and the bytes they reserve.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn memory() -> [u64; 6] {
+    let (windows, window_bytes) = {
+        let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::new();
+        let bytes: u64 = loose
+            .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .map(|s| s.len)
+            .sum();
+        (seen.len() as u64, bytes)
+    };
+    let (kept, kept_bytes) = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+    };
+    [
+        LIVE[0].load(Ordering::Relaxed),
+        LIVE[1].load(Ordering::Relaxed),
+        windows,
+        window_bytes,
+        kept,
+        kept_bytes,
+    ]
+}
+
+// SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
+// written only on the submitting thread.
+unsafe impl Send for Shadow {}
+// SAFETY: as above.
+unsafe impl Sync for Shadow {}
+
+impl Shadow {
+    /// The host GPU address of a title address inside the buffer.
+    pub(crate) fn gpu(&self, address: u64) -> u64 {
+        self.gpu + (address - self.start)
+    }
+
+    /// The title memory the copy is of: its start and length.
+    pub(crate) fn span(&self) -> (u64, u64) {
+        (self.start, self.len)
+    }
+
+    /// The offset of a title address in the copy, if it lies in it.
+    pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
+        address.checked_sub(self.start).filter(|&at| at < self.len)
+    }
+
+    /// Bytes from a title address to the buffer's end.
+    pub(crate) fn left(&self, address: u64) -> u64 {
+        (self.start + self.len).saturating_sub(address)
+    }
+
+    /// Whether the memory behind the copy turned out not to be write-watched:
+    /// every refresh then copies its whole range.
+    pub(crate) fn unwatched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
+    /// Whether a submission asks the kernel about the copy's ranges ahead:
+    /// not of memory that is not watched, nor of view memory, which the
+    /// kernel would refuse (and with it the ranges asked about together).
+    pub(crate) fn asked_ahead(&self) -> bool {
+        let watched = self.watched.load(Ordering::Relaxed);
+        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
+    }
+
+    /// The copy's own number (see the field).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether it is no copy but title memory in place (`crate::inplace`).
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
+    /// Offset of a title address from the buffer's start.
+    pub(crate) fn offset(&self, address: u64) -> u64 {
+        address - self.start + self.place.as_ref().map_or(0, |place| place.1)
+    }
+
+    /// Title memory `[start, start + len)` in place: `placed` is a buffer
+    /// over it in a heap opened on it. Shaped as a copy so that everything
+    /// that binds, views or keeps a copy works on it unchanged; what
+    /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
+    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+        crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
+        let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
+        // Not a copy: not counted with them, and nothing asks what the
+        // title wrote there.
+        LIVE[0].fetch_sub(1, Ordering::Relaxed);
+        LIVE[1].fetch_sub(len, Ordering::Relaxed);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.window = window;
+        shadow.place = Some((placed.heap, placed.bias));
+        shadow
+    }
+
+    /// Brings `len` bytes at `address` up to date when `list` is submitted,
+    /// and keeps the copy alive until the list is reset.
+    pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        let len = len.min(self.start + self.len - address);
+        list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    /// Whether the buffer shaders read lies in the PC's memory, so that the
+    /// card fetches every load from it over the bus: a buffer the CPU maps
+    /// in system memory (`Host::shared_buffer`, upload memory, title memory
+    /// in place), not one in the card's own memory (`Host::uav_buffer`,
+    /// `Host::mapped_card_buffer`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn in_pc_memory(&self) -> bool {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0,
+        };
+        *self.pc.get_or_init(|| {
+            let mut heap = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a live buffer; a plain query into our own struct.
+            if unsafe { self.buffer.GetHeapProperties(Some(&mut heap), None) }.is_err() {
+                return false;
+            }
+            heap.Type == D3D12_HEAP_TYPE_UPLOAD
+                || heap.Type == D3D12_HEAP_TYPE_READBACK
+                || (heap.Type == D3D12_HEAP_TYPE_CUSTOM && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
+        })
+    }
+
+    /// The bytes of the host buffer.
+    /// [`Shadow::merging`]'s stripes.
+    fn merge_stripes(&self) -> &[RwLock<()>; MERGE_STRIPES] {
+        self.merging.get_or_init(|| Box::new(std::array::from_fn(|_| RwLock::new(()))))
+    }
+
+    /// The stripes of `mask` held shared, in rising order.
+    fn merge_read_mask(&self, mut mask: u64) -> Vec<std::sync::RwLockReadGuard<'_, ()>> {
+        let stripes = self.merge_stripes();
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            guards.push(stripes[mask.trailing_zeros() as usize].read().unwrap_or_else(|e| e.into_inner()));
+            mask &= mask - 1;
+        }
+        guards
+    }
+
+    /// The stripes of `mask` held alone, in rising order.
+    fn merge_write_mask(&self, mut mask: u64) -> Vec<std::sync::RwLockWriteGuard<'_, ()>> {
+        let stripes = self.merge_stripes();
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            guards.push(stripes[mask.trailing_zeros() as usize].write().unwrap_or_else(|e| e.into_inner()));
+            mask &= mask - 1;
+        }
+        guards
+    }
+
+    pub(crate) fn width(&self) -> u64 {
+        // SAFETY: a live buffer.
+        *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
+    }
+
+    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
+        LIVE[0].fetch_add(1, Ordering::Relaxed);
+        LIVE[1].fetch_add(len, Ordering::Relaxed);
+        let id = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        // Copies of the same memory: none of them is lazy (`crate::lazy`).
+        crate::lazy::copy_made(id, start as usize, len as usize);
+        Shadow {
+            landings: Mutex::default(),
+            landing: Default::default(),
+            width: Default::default(),
+            #[cfg(feature = "diagnostics")]
+            pc: Default::default(),
+            buffer,
+            data,
+            gpu,
+            start,
+            len,
+            copied: Mutex::new(CopiedState {
+                pages: vec![0; pages as usize],
+                ranged: Default::default(),
+            }),
+            watched: AtomicU8::new(0),
+            pending: Mutex::default(),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
+            flights: Mutex::default(),
+            before: Mutex::default(),
+            merging: std::sync::OnceLock::new(),
+            kept: Mutex::default(),
+            used: AtomicU64::new(crate::host::moment()),
+            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
+            unsized_asks: AtomicU64::new(0),
+            written: Default::default(),
+            id,
+            card: None,
+            window: false,
+            changes_only: Default::default(),
+            arena: Arena::No,
+            wc: AtomicU8::new(0),
+            mapped: false,
+            place: None,
+            lazy: AtomicUsize::new(0),
+        }
+    }
+
+    /// `[address, address + len)` cut to the buffer, as offsets in the copy.
+    fn inside(&self, address: usize, len: usize) -> (usize, usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let from = address.clamp(start, end);
+        (from - start, (address + len).clamp(from, end) - start)
+    }
+
+    /// Shaders of `list` may write `[address, address + len)` of the copy
+    /// (unordered access): after the list's submission has run, the range
+    /// is copied back into title memory, where the title reads it; until
+    /// then no refresh copies title memory over it. Call after the
+    /// [`Shadow::refresh`] that gives the shaders the title's data.
+    ///
+    /// shortcut: what shaders wrote is found by keeping the range's bytes
+    /// before the submission (a copy per declared range and submission);
+    /// a GPU-side dirty mask would save that if big ranges make it slow.
+    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // In place the shaders write title memory itself: no snapshot, no
+        // compare, nothing to copy back, and no wait on its account.
+        // shortcut: another host copy of the same bytes (a title buffer
+        // inside this one with a copy of its own, a texture in it) is not
+        // told: the card's writes are not seen by write watching.
+        if self.place.is_some() {
+            return;
+        }
+        // Write-combined title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
+        // which the CPU would read through the bus): what shaders write stays
+        // on the card.
+        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+            && self.write_combined()
+        {
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
+        self.written.store(true, Ordering::Relaxed);
+        let len = len.min(self.left(address));
+        list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Shaders of `list` may write `[address, address + len)` through an
+    /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
+    /// copies recorded by the host, `CopyBufferRegion` destinations), this
+    /// leaves out sub-ranges whose title page protection forbids GPU writes
+    /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP=1`.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
+        self.shader_writes_as(list, address, len, pipeline, gpu_ro_skip());
+    }
+
+    /// [`Shadow::shader_writes`] with the switch given (for tests).
+    pub(crate) fn shader_writes_as(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize, skip: bool) {
+        let _ = pipeline;
+        if self.place.is_some()
+            || (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+                && self.write_combined()
+        {
+            // (As `gpu_writes` does: in place, or left on the card.)
+            #[cfg(feature = "diagnostics")]
+            crate::host::wide_write(address, len, pipeline);
+            self.gpu_writes(list, address, len);
+            return;
+        }
+        let asked = len;
+        let len = len.min(self.left(address));
+        // (Counted whether left out or not: the frame-rate line says how much
+        // the switch is about.)
+        if let Some(ranges) = writable_subranges(address, len) {
+            let kept: u64 = ranges.iter().map(|&(a, b)| b - a).sum();
+            let clipped = len - kept;
+            GPU_RO_LEFT.fetch_add(clipped, Ordering::Relaxed);
+            if skip && !gpu_ro_check() {
+                static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
+                let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+                let set = seen.get_or_insert_with(Default::default);
+                if set.len() < 64 && set.insert((address, len)) {
+                    let kept_desc: Vec<String> = ranges.iter().map(|&(a, b)| format!("{a:#x}..{b:#x}")).collect();
+                    tracing::info!(
+                        declared = format_args!("{address:#x}..{:#x}", address + len),
+                        clipped_mb = format_args!("{:.1}", clipped as f64 / 1e6),
+                        kept = kept_desc.join(", "),
+                        "shader UAV write: GPU-read-only part left out (VICTORY_GPU_RO_SKIP=1)"
+                    );
+                }
+                drop(seen);
+                if !ranges.is_empty() {
+                    self.written.store(true, Ordering::Relaxed);
+                    for (a, b) in ranges {
+                        #[cfg(feature = "diagnostics")]
+                        crate::host::wide_write(a, b - a, pipeline);
+                        list.defer_gpu_write(self, a as usize, (b - a) as usize);
+                    }
+                }
+                return;
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::host::wide_write(address, asked, pipeline);
+        self.gpu_writes(list, address, asked);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); found once.
+    fn write_combined(&self) -> bool {
+        // 0 unknown, 1 no, 2 yes.
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
+    }
+
+    /// At submission, after the range's refresh: a submitted list's shaders
+    /// write this range. Its bytes are kept to tell later what the GPU wrote:
+    /// one snapshot per copy and submission, each byte taken once, when the
+    /// first range holding it is declared (the world declares overlapping
+    /// views of its 174 MB heap dozens of times, from different offsets: a
+    /// snapshot grown to cover each was copied whole every time), in reused
+    /// memory (fresh snapshots cost ~2.3 million page faults per world
+    /// frame).
+    pub(crate) fn writing(&self, address: usize, len: usize) {
+        if self.place.is_some() {
+            return;
+        }
+        let range = (address, address + len);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // With the copy-back on its own thread: counted for this submission
+        // (once), whether or not an earlier one still holds the range.
+        if relay() {
+            self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
+        }
+        // Dispatches declare the same ranges thousands of times.
+        if pending.contains(&range) {
+            return;
+        }
+        // In the card's memory: no snapshot. What shaders wrote is found on
+        // the card (`Host::card_before` reads the declared ranges from the
+        // lists).
+        if self.card.is_some() {
+            pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
+            return;
+        }
+        // The parts no declared range holds yet: their bytes are taken now,
+        // just after the range's refresh (a part declared earlier has not
+        // been refreshed since, and keeps the bytes taken then).
+        let mut parts = vec![self.inside(address, len)];
+        for &(a, e) in pending.iter() {
+            let (a, e) = self.inside(a, e - a);
+            let mut rest = Vec::with_capacity(parts.len() + 1);
+            for (from, to) in parts {
+                if e <= from || a >= to {
+                    rest.push((from, to));
+                    continue;
+                }
+                if from < a {
+                    rest.push((from, a));
+                }
+                if e < to {
+                    rest.push((e, to));
+                }
+            }
+            parts = rest;
+        }
+        pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
+        let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
+        BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        let total = self.len as usize;
+        let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = before.get_or_insert_with(|| pooled(total));
+        if keeps() {
+            // Piece by piece, and only the pieces not known current. A
+            // piece the part holds whole is current from now on; of a
+            // piece it holds partly only the part's bytes are taken, as
+            // without the switch, and it is taken again next time (the
+            // rest of it may belong to a range declared earlier, whose
+            // bytes stay as they were taken).
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.0.is_empty() {
+                kept.0 = vec![false; self.pieces(0, total.max(1)).end];
+            }
+            for (from, to) in parts {
+                if from >= to {
+                    continue;
+                }
+                for piece in self.pieces(from, to) {
+                    if kept.0[piece] {
+                        continue;
+                    }
+                    let (lo, hi) = self.piece(piece);
+                    let whole = from <= lo && hi <= to;
+                    let (lo, hi) = (lo.max(from), hi.min(to));
+                    // SAFETY: as below; `hi <= total`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                    }
+                    kept.0[piece] = whole;
+                }
+            }
+            return;
+        }
+        if wide_back() {
+            // Noted, and taken with the submission's other snapshots when
+            // its refreshes are done (`take_snapshots`): the range is
+            // declared from here on, so nothing changes its bytes before
+            // then. The snapshot's memory stays where it is until the
+            // range is done with (`copy_back_done`).
+            let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+            snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
+            return;
+        }
+        for (from, to) in parts {
+            if from < to {
+                // SAFETY: the copy's mapping and the snapshot's allocation
+                // (`pooled`) both hold `total` bytes, and `to <= total`.
+                unsafe {
+                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                }
+            }
+        }
+    }
+
+    /// After the submission ran: copies the bytes its shaders wrote back
+    /// into title memory (unmapped pages left alone), and only those: the
+    /// title's threads write the same buffers while the GPU runs (its
+    /// command memory shares the big GPU heap with what shaders write), and
+    /// putting back the copy's older bytes there broke the title's own
+    /// records (a fence list read as -1, title+0x4e9b54a). Returns the bytes
+    /// written. The range must lie in ranges declared with
+    /// [`Shadow::writing`] and not yet done: `Host::execute` passes the
+    /// union of a submission's ranges, each byte once, then calls
+    /// [`Shadow::copy_back_done`].
+    pub(crate) fn copy_back(&self, address: usize, len: usize) -> usize {
+        self.copy_back_with(address, len, None)
+    }
+
+    /// Verification (`VICTORY_GPU_RO_CHECK=1`): warns if a merge of what the
+    /// card wrote into title memory changed bytes inside a region the title
+    /// made read-only for the card. Covers copies with and without a card
+    /// side, compared and uncompared ranges, the relay's landings and the
+    /// synchronous paths (VIctory-NVIDIA PR #1014, commit 05750553; before it
+    /// only the relay's compared ranges were looked at, `CardPlan::check_gpu_ro`).
+    fn check_gpu_ro_merge(&self, title_at: usize, len: usize, path: &'static str) {
+        if !gpu_ro_check() || len == 0 {
+            return;
+        }
+        let (at, len) = (title_at as u64, len as u64);
+        if overlaps_gpu_readonly(at, len) {
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            let n = WARNED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    hit = n,
+                    path,
+                    range = format_args!("{at:#x}..{:#x}", at + len),
+                    shadow = format_args!("{:#x}+{:#x}", self.start, self.len),
+                    card = self.card.is_some(),
+                    "VICTORY_GPU_RO_CHECK: GPU write merged into a GPU-read-only region"
+                );
+            }
+        }
+    }
+
+    /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
+    /// that differ from the snapshot, found beforehand ([`find_all`]).
+    pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        if self.place.is_some() {
+            return 0;
+        }
+        let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let mut written = 0;
+        let (from, to) = self.inside(address, len);
+        let start = self.start as usize;
+        self.compared(from, to);
+        if let Some(before) = &*snapshot
+            && from < to
+        {
+            // SAFETY: `writing` set the snapshot's bytes of every declared
+            // range, at the copy's offsets.
+            let before = unsafe { std::slice::from_raw_parts(before.as_ptr().add(from), to - from) };
+            // By 64 KiB piece: the copy compared with its bytes before the
+            // submission (on several threads: gigabytes a frame, bound by
+            // memory speed), title memory read only where the GPU wrote.
+            #[cfg(feature = "diagnostics")]
+            let scanning = std::time::Instant::now();
+            let differing = match found {
+                Some(found) => found,
+                None => self.differing(from, to, before),
+            };
+            #[cfg(feature = "diagnostics")]
+            let syncing = {
+                use crate::copystat::{C, add};
+                add(C::BackScanUs, scanning.elapsed().as_micros() as u64);
+                add(C::BackDiffer, differing.len() as u64);
+                std::time::Instant::now()
+            };
+            // Where the copy changes (the GPU wrote, and below the title's
+            // bytes come in), a kept snapshot is no longer current.
+            for &(at, n) in &differing {
+                self.changed(at, at + n);
+            }
+            // Sized to each stretch read (`back_piece`): a zeroed 64 KiB per
+            // range, most of whose ranges differ nowhere, was most of the
+            // work for small ranges.
+            let (mut title, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+            for (at, n) in differing {
+                // SAFETY: inside the mapping; only the submitting thread
+                // writes it.
+                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                let old = &before[at - from..at - from + n];
+                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
+                let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
+                    continue;
+                };
+                // Title memory as read, beside it with the card's bytes put
+                // in: only the dwords that differ are written.
+                let was: Vec<u8> = title.iter().zip(&mask).map(|(now, changed)| now ^ changed).collect();
+                if !runs.is_empty() {
+                    let put = put_changed(start + at + first, &was[..n], &title[..n]);
+                    if put > 0 {
+                        self.check_gpu_ro_merge(start + at + first, n, "copy_back");
+                    }
+                    written += put;
+                }
+            }
+            // Our write shows as a title write at the copy's next refresh,
+            // which copies those pages once more (some dozens of MB a
+            // frame). Asking about the whole range here, to note them
+            // current, cost more: 19-31 askings a frame over 110-174 MB of
+            // view memory, each a walk of its guards.
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
+        }
+        written
+    }
+
+    /// Offsets `[from, to)` of the copy are compared with the snapshot: for
+    /// the frame line's counts.
+    fn compared(&self, from: usize, to: usize) {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
+        BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
+        BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
+        if !self.window && self.len >= 1 << 20 {
+            BACK_CLASS[4].fetch_add((to - from) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// [`relay`]: the declared range `[address, address + len)` of a copy
+    /// in the PC's memory is about to be looked through
+    /// (`crate::shadow::find_all`) by the thread that settles: counted as
+    /// [`Shadow::copy_back_with`] counts it.
+    pub(crate) fn relay_compared(&self, address: usize, len: usize) {
+        let (from, to) = self.inside(address, len);
+        self.compared(from, to);
+    }
+
+    /// [`relay`], for a copy in the PC's memory: offsets `[at, at + n)`
+    /// are a 64 KiB piece of a declared range that differed from the
+    /// snapshot when it was looked through. What the card wrote there
+    /// since the snapshot was last brought up goes into title memory, from
+    /// the first to the last such byte, and into the snapshot, so that the
+    /// next flight's merge finds only what the card writes from now on.
+    /// The copy is read once and never written: a later flight's shaders
+    /// may be writing it at this moment. Under the snapshot's lock, which
+    /// [`Shadow::merge_under_writes`] holds while it reads title memory
+    /// and puts the title's bytes into the copy and the snapshot: the two
+    /// never see each other half done. `now` and `title` are scratch
+    /// memory. Returns the bytes written to title memory.
+    pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+        let start = self.start as usize;
+        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+            return 0;
+        }
+        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(before) = snapshot.as_mut() else {
+            return 0;
+        };
+        now.clear();
+        now.reserve(n);
+        // SAFETY: inside the copy's mapping (checked above), read into
+        // room just reserved; the card may write the mapping meanwhile, and
+        // each byte read is one it held at some moment.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            now.set_len(n);
+        }
+        // SAFETY: the snapshot's allocation holds the copy's length
+        // (`writing`), and these offsets are in a range declared and not
+        // done with, whose bytes it holds; nothing else touches them
+        // without the lock held here.
+        let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
+        let Some(first) = first_difference(now, held) else {
+            return 0;
+        };
+        let last = last_difference(now, held).unwrap_or(first);
+        let (at, n) = (at + first, last + 1 - first);
+        let (now, held) = (&now[first..=last], &mut held[first..=last]);
+        title.clear();
+        title.resize(n, 0);
+        // Title memory not there: looked at again when the next flight
+        // that declared the range lands (the snapshot stays as it is).
+        if !crate::host::read_into((start + at) as *const u8, title) {
+            return 0;
+        }
+        let was = title.clone();
+        if !merge_piece(now, held, title) {
+            return 0;
+        }
+        let put = put_changed(start + at, &was, title);
+        if put > 0 {
+            self.check_gpu_ro_merge(start + at, n, "relay_merge");
+        }
+        put
+    }
+
+    /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
+    /// `[from, to)` of the copy that differ from `before` (the bytes from
+    /// `from` on), as (offset, bytes) in order; compared on several threads
+    /// when the range is big.
+    fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+        let (start, data) = (self.start as usize, self.data as usize);
+        let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
+            let mut found = Vec::new();
+            let mut at = a;
+            while at < b {
+                let n = (PIECE - (start + at) % PIECE).min(b - at);
+                // SAFETY: inside the mapping, which nothing writes while a
+                // submission's results are compared.
+                let host = unsafe { std::slice::from_raw_parts((data + at) as *const u8, n) };
+                if host != &before[at - from..at - from + n] {
+                    found.push((at, n));
+                }
+                at += n;
+            }
+            found
+        };
+        const PER_THREAD: usize = 16 << 20;
+        let threads = ((to - from) / PER_THREAD).clamp(1, 8);
+        if threads == 1 {
+            return scan(from, to);
+        }
+        // Cut on piece boundaries, so that every thread sees whole pieces.
+        let cut = |i: usize| {
+            if i == threads {
+                return to;
+            }
+            let at = from + (to - from) / threads * i;
+            scan_boundary(start, from, at)
+        };
+        let scan = &scan;
+        std::thread::scope(|s| {
+            let parts: Vec<_> = (0..threads)
+                .map(|i| {
+                    let (a, b) = (cut(i), cut(i + 1));
+                    s.spawn(move || scan(a, b))
+                })
+                .collect();
+            parts
+                .into_iter()
+                .flat_map(|part| match part.join() {
+                    Ok(found) => found,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                })
+                .collect()
+        })
+    }
+
+    /// After [`Shadow::copy_back`] of a submission's ranges: every submitted
+    /// step that declared one of `ranges` (`(address, end)`, as declared) is
+    /// done with it (one submission runs at a time), and the snapshot with
+    /// the last range.
+    ///
+    /// With [`relay`] several submissions may hold a range: `ranges` are
+    /// those of one of them (each once), and a range is done with when the
+    /// last submission that declared it is ([`Flights`]).
+    pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
+        if self.place.is_some() {
+            return;
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if relay() {
+            let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
+            pending.retain(|r| free.binary_search(r).is_err());
+        } else {
+            pending.retain(|r| !ranges.contains(r));
+        }
+        let still_pending = !pending.is_empty();
+        self.has_pending.store(still_pending, Ordering::Release);
+        if still_pending || self.card.is_some() {
+            return;
+        }
+        if keeps() {
+            // Kept for the next submission, if it is worth it (a megabyte
+            // or more) and there is room.
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            if !kept.1 && self.len >= 1 << 20 {
+                if KEPT_BYTES.fetch_add(self.len, Ordering::Relaxed) + self.len <= kept_most() {
+                    kept.1 = true;
+                } else {
+                    KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+                }
+            }
+            if kept.1 {
+                return;
+            }
+            // Given back: nothing of it is current next time. (The lock
+            // on the pieces ends here: `copy_back` takes it while it holds
+            // the snapshot's.)
+            kept.0.clear();
+        }
+        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_back(bytes);
+        }
+    }
+
+    /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
+    /// [`Shadow::differing`] cuts them) that hold offsets `[from, to)` of
+    /// the copy; `from < to`.
+    fn pieces(&self, from: usize, to: usize) -> std::ops::Range<usize> {
+        pieces_of(self.start as usize, from, to)
+    }
+
+    /// The offsets in the copy that piece `piece` holds.
+    fn piece(&self, piece: usize) -> (usize, usize) {
+        piece_at(self.start as usize, self.len as usize, piece)
+    }
+
+    /// The copy's bytes at offsets `[from, to)` change: a kept snapshot is
+    /// not current there any more.
+    fn changed(&self, from: usize, to: usize) {
+        if !keeps() || from >= to {
+            return;
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.is_empty() {
+            return;
+        }
+        for piece in self.pieces(from, to) {
+            kept.0[piece] = false;
+        }
+    }
+
+    /// Whether shaders of a submission not yet copied back may be writing
+    /// the copy.
+    pub(crate) fn writes_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
+    /// Whether one of those submissions may be writing in title memory
+    /// `[from, to)`.
+    pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+    }
+
+    /// Whether [`Shadow::update`] of `[address, address + len)` would leave
+    /// title bytes behind: a range shaders may be writing holds a page the
+    /// title wrote since the copy last took it. The answer comes from the
+    /// write-watch journal alone, as the submission's one asking left it
+    /// (`crate::watch::asked`); where the journal cannot say (memory not
+    /// write-watched, a range not asked about) it is yes. A page the copy
+    /// never took whole counts as written if the title ever wrote it.
+    ///
+    /// For submissions sent to the card without a wait
+    /// (`crate::host::late`): the ranges are those of flights in the air,
+    /// which are then settled before this refresh.
+    pub(crate) fn stale_under_writes(&self, address: usize, len: usize) -> bool {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return false;
+        }
+        let busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to)))
+            .collect();
+        if busy.is_empty() {
+            return false;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            return true;
+        }
+        let base = start / PAGE;
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
+            Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
+            None => true,
+        })
+    }
+
+    /// Where [`Shadow::stale_under_writes`] says yes: puts the bytes the
+    /// title changed into the copy, in the ranges shaders may be writing,
+    /// and only those bytes, so that what the shaders write beside them
+    /// stays (`crate::host::late_exact`). For each page of such a range
+    /// that the title wrote since the copy last took it, title memory as
+    /// it is now is compared with what the copy held when the range was
+    /// given to the shaders: the copy's CPU side for a copy in the card's
+    /// memory (the changed runs go up before the next submission, each a
+    /// copy of its own bytes, `runs_left` of them at most), the snapshot
+    /// for the others (the changed bytes go into the copy and into the
+    /// snapshot, so the compare after the card ran takes them for the
+    /// title's and not the shaders').
+    ///
+    /// Whether the caller must still settle the flights: the journal
+    /// cannot say what was written, a snapshot is missing, or `runs_left`
+    /// ran out. Pages done before that stay done.
+    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return false;
+        }
+        let busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&(a, e)| a < to && e > from)
+            .map(|&(a, e)| (a.max(from), e.min(to)))
+            .collect();
+        if busy.is_empty() {
+            return false;
+        }
+        if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+            note_stale(0);
+            return true;
+        }
+        // The declared ranges overlap (views of the title's whole heap from
+        // dozens of offsets): as one range each page is asked about and
+        // compared once. Every byte of it is in a declared range, and of a
+        // copy in the PC's memory in the snapshot.
+        let busy = if crate::watch::light() { joined(busy) } else { busy };
+        let base = start / PAGE;
+        for (a, e) in busy {
+            // As the refresh itself asks (`update_free`): the journal if
+            // the submission's asking covered the range, else the kernel,
+            // else the guards. The journal alone said nothing for copies
+            // of view memory, which is guarded and not write-watched, and
+            // those were all of run 99's cases: the flights were settled
+            // 4-5 times a frame for "0 pages looked at".
+            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                note_stale(1);
+                return true;
+            };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                stale_pages_in(base, &copied.pages, a, e, &written)
+            };
+            if stale.is_empty() {
+                continue;
+            }
+            // The lock of the copy's reference (the snapshot, or the
+            // CPU's side of a copy in the card's memory), from before
+            // title memory is read until the title's bytes are in: with
+            // the copy-back on its own thread ([`relay`]) that thread
+            // puts what the card wrote into title memory and into the
+            // reference under the same lock, and a page read before
+            // such a merge and compared after it would take the card's
+            // bytes for the title's. By page ([`Shadow::merging`]): of a
+            // copy in the card's memory each page's stripe alone, from
+            // before it is read until its changed runs are noted; of a
+            // snapshot all the stale pages' stripes, and the snapshot's
+            // lock, throughout.
+            let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
+            let over = std::sync::atomic::AtomicBool::new(false);
+            let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
+            // Pages taken, if the range holds all of the page that is in the
+            // copy; else the rest of it is the refresh's, which notes only
+            // whole pages, and the page is looked at again.
+            let taken_flags: Vec<std::sync::atomic::AtomicBool> =
+                stale.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+            // A page's part in the range, compared and put in: the runs it
+            // changed noted; none for a page that is not there (left as it
+            // is, and looked at again next time); an error past `left`.
+            let merge_one = |i: usize, held: usize| {
+                let page = stale[i];
+                let (lo, hi) = page_of(i);
+                // SAFETY: the reference holds the copy's bytes at the copy's
+                // offsets, and these are in a declared range; the locks the
+                // caller holds keep out what else writes them, and no two
+                // pages are the same.
+                match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
+                    Ok(Some(runs)) => {
+                        MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                        self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                        if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                            taken_flags[i].store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => over.store(true, Ordering::Relaxed),
+                }
+            };
+            if self.card.is_some() {
+                // The CPU side's lock, throughout, as before: the landing
+                // piece by piece (`VICTORY_LAND=0`, [`Shadow::card_merge_relay`])
+                // takes it and no stripe. (Upstream's form left it out.)
+                let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                let held = self.data as usize;
+                let one = |i: usize| {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        let _stripe = self.merge_write_mask(merge_mask(stale[i], stale[i] + 1));
+                        merge_one(i, held);
+                    }
+                };
+                // (Not on the threads of `wide`: the thread that waits there
+                // takes whatever work comes, and a landing's takes the lock.)
+                if stale.len() > 2 && under_wide() {
+                    crate::land::each_under(stale.len(), &one);
+                } else {
+                    (0..stale.len()).for_each(one);
+                }
+            } else {
+                let mask = stale.iter().fold(0u64, |mask, &page| mask | merge_mask(page, page + 1));
+                let merging = self.merge_write_mask(mask);
+                let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+                let held = before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize);
+                if held == 0 {
+                    note_stale(3);
+                    return true;
+                }
+                let one = |i: usize| {
+                    let (lo, hi) = page_of(i);
+                    if lo < hi && !over.load(Ordering::Relaxed) {
+                        merge_one(i, held);
+                    }
+                };
+                if stale.len() > 2 && under_wide() {
+                    crate::land::each_under(stale.len(), &one);
+                } else {
+                    (0..stale.len()).for_each(one);
+                }
+                drop(before);
+                drop(merging);
+            }
+            *runs_left = left.into_inner().max(0) as usize;
+            let taken: Vec<usize> =
+                stale.iter().zip(&taken_flags).filter(|(_, t)| t.load(Ordering::Relaxed)).map(|(&page, _)| page).collect();
+            {
+                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                for page in taken {
+                    if let Some(at) = copied.pages.get_mut(page - base) {
+                        *at = now;
+                    }
+                }
+            }
+            if over.into_inner() {
+                note_stale(2);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
+    /// page, compared with the reference, which begins at `held`, and put in.
+    /// The runs that changed, none if it cannot be read, and an error if
+    /// there were more to copy one by one than `left`.
+    ///
+    /// # Safety
+    /// The reference holds the copy's length, and nothing else writes these
+    /// bytes of it during the call.
+    unsafe fn merge_page_under_writes(
+        &self,
+        lo: usize,
+        n: usize,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let title = &mut title[..n];
+            if !crate::host::read_into(lo as *const u8, title) {
+                return Ok(None);
+            }
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            let at = lo - self.start as usize;
+            // SAFETY: the caller's.
+            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some() {
+                // Whole words go up as pairs, all of them in one
+                // dispatch: only what is a copy of its own counts.
+                let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
+                let copies = runs.iter().filter(own).count() as i64;
+                if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                    return Err(());
+                }
+                let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
+                for &(r, m) in &runs {
+                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                }
+                if let Some(was) = was {
+                    crate::host::upcheck::note(self.id, at, &was, held);
+                }
+                return Ok(Some(runs));
+            }
+            let runs = changed_runs(title, held);
+            for &(r, m) in &runs {
+                // SAFETY: inside the copy's mapping. The card may be
+                // writing the copy beside these bytes; they are
+                // written here and nothing around them.
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                held[r..r + m].copy_from_slice(&title[r..r + m]);
+            }
+            Ok(Some(runs))
+        })
+    }
+
+    /// At submission: copies what changed of `[address, address + len)`
+    /// since it was last copied (all of it if the memory is not
+    /// write-watched). Returns the bytes copied.
+    pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        // In place: the card reads title memory itself.
+        if self.place.is_some() {
+            return 0;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return 0;
+        }
+        let mut busy: Vec<(usize, usize)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .filter(|&(a, e)| a < to && e > from)
+            .collect();
+        if !busy.is_empty() {
+            // Around ranges shaders are writing: the gaps, each as below
+            // (in the world most submissions have such ranges; copying the
+            // gaps whole cost ~1 s per frame).
+            busy.sort_unstable();
+            let (mut at, mut bytes) = (from, 0);
+            for (a, e) in busy {
+                if a > at {
+                    bytes += self.update_free(at, a);
+                }
+                at = at.max(e);
+            }
+            if at < to {
+                bytes += self.update_free(at, to);
+            }
+            return bytes;
+        }
+        self.update_free(from, to)
+    }
+
+    /// Whether [`Shadow::update`] of `[address, address + len)` would copy
+    /// nothing, using an already-held [`crate::watch::ReadJournal`]. Why
+    /// not is counted ([`NOT_NEW`]).
+    pub(crate) fn nothing_new_in(&self, journal: &crate::watch::ReadJournal, address: usize, len: usize) -> bool {
+        match self.why_not_new_in(journal, address, len) {
+            Ok(()) => true,
+            Err(why) => {
+                NOT_NEW[why as usize].fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// [`Shadow::nothing_new_in`], with why not.
+    pub(crate) fn why_not_new_in(
+        &self,
+        journal: &crate::watch::ReadJournal,
+        address: usize,
+        len: usize,
+    ) -> Result<(), crate::watch::NotNew> {
+        use crate::watch::NotNew;
+        if self.place.is_some() {
+            return Ok(());
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return Ok(());
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) || !crate::watch::light() {
+            return Err(NotNew::Unwatched);
+        }
+        // Check lock-free flags and write-watch coverage before taking copied's mutex.
+        //
+        // The caller holds the journal's read lock, and the other paths take `copied` first
+        // and the journal after it (`copy_stale` -> `watch::parts_written`,
+        // `stale_under_writes` -> `watch::asked`), while `watch::writes` takes the journal's
+        // write lock. With a writer waiting, a new reader waits too (std's RwLock on Linux),
+        // so blocking on `copied` here can close a cycle between three refresh workers. Not
+        // blocked: a contended lock answers `false` ("it would have to ask"), which only
+        // costs the update this would have spared.
+        if self.has_pending.load(Ordering::Acquire) {
+            let Ok(pending) = self.pending.try_lock() else {
+                return Err(NotNew::Busy);
+            };
+            if pending.iter().any(|&(a, e)| a < to && e > from) {
+                return Err(NotNew::Writing);
+            }
+        }
+        if !journal.covered(from, to) {
+            return Err(NotNew::Uncovered);
+        }
+        let Ok(copied) = self.copied.try_lock() else {
+            return Err(NotNew::Busy);
+        };
+        journal.why_not_new(from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to))?;
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        Ok(())
+    }
+
+    /// Whether [`Shadow::update`] of `[address, address + len)` would copy
+    /// nothing, and knows it without asking anything
+    /// (`crate::watch::nothing_new`). `false` if it would have to ask.
+    pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) || !crate::watch::light() {
+            // (Counted where it is found out, not before the journal's lock
+            // is taken for nothing: a range outside the copy is none.)
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            if address.max(start) < (address + len).min(end) {
+                NOT_NEW[crate::watch::NotNew::Unwatched as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        let journal = crate::watch::read_journal();
+        self.nothing_new_in(&journal, address, len)
+    }
+
+    /// [`Shadow::nothing_new`], with why not.
+    #[cfg(test)]
+    pub(crate) fn why_not_new(&self, address: usize, len: usize) -> Result<(), crate::watch::NotNew> {
+        self.why_not_new_in(&crate::watch::read_journal(), address, len)
+    }
+
+    /// The latest asking after which a range that holds `[from, to)` was
+    /// taken whole (0: none is known). The caller holds `copied`'s lock.
+    #[inline]
+    fn ranged_in(ranged: &[(usize, usize, u64); 2], from: usize, to: usize) -> u64 {
+        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
+    /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
+    /// shader writes.
+    fn update_free(&self, from: usize, to: usize) -> usize {
+        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                // (A range whose blocks rest after a write has no guard now.)
+                let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let copied = self.copy_stale(from, to, now, &written);
+                self.refresh_check(from, to);
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
+                }
+                return copied;
+            }
+            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        self.copy(from, to);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        to - from
+    }
+
+    /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
+    /// refresh of `[from, to)` that trusted the write watch or the guards,
+    /// the first 256 bytes of every 64 KiB block of it are read from title
+    /// memory and compared with the copy. A block that differs on three
+    /// refreshes in a row was changed with nothing to tell of it (a write
+    /// through another view of its pages, as DirectStorage's page
+    /// destinations make) and the card reads old bytes there: said with
+    /// the copy and the address. One that differs once is a write of the
+    /// title's that arrived between the refresh and the look.
+    ///
+    /// Each such block is put in one of three kinds ([`Shadow::stale_kind`]):
+    /// `late`, the write watch holds a write of its first 4 KiB that no
+    /// asking took yet (the write came after the asking this refresh went
+    /// by: with `VICTORY_ASK_ONCE` that is the submission's one asking, so a
+    /// block the title writes while submissions are prepared differs at
+    /// every refresh of a submission and is taken at the next); `uncopied`,
+    /// the journal has a write of it newer than the copy took and the copy
+    /// did not take it; `lost`, nothing tells of a write (the watch or
+    /// what feeds it missed one). Counted by kind in the line, and told
+    /// for every such block at `debug` on target `victory_refresh_stale`
+    /// (`address`, `said`, `kind`) for the runtime's own facts about it.
+    fn refresh_check(&self, from: usize, to: usize) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+            return;
+        }
+        const SAMPLE: usize = 256;
+        // Blocks found differing: how many refreshes in a row.
+        static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        // By kind: late, uncopied, lost, not known (the watch refused).
+        static KINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        const KIND: [&str; 4] = ["late", "uncopied", "lost", "refused"];
+        let start = self.start as usize;
+        let mut title = [0u8; SAMPLE];
+        let mut at = from;
+        while at < to {
+            let n = SAMPLE.min(to - at);
+            if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                // SAFETY: `[from, to)` lies inside the buffer (`update`),
+                // so these bytes are inside the copy's mapping.
+                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                let third = {
+                    let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = map.get_or_insert_with(Default::default);
+                    if copy == &title[..n] {
+                        map.remove(&at);
+                        false
+                    } else {
+                        let times = map.entry(at).or_insert(0);
+                        *times += 1;
+                        *times == 3
+                    }
+                };
+                if third {
+                    let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+                    let (kind, pending, noted, taken, latest) = self.stale_kind(at);
+                    KINDS[kind].fetch_add(1, Ordering::Relaxed);
+                    // (Before the line: the runtime's facts follow it.)
+                    tracing::debug!(target: "victory_refresh_stale", address = at as u64, said, kind = KIND[kind], "stale block");
+                    if said <= 64 || said.is_power_of_two() {
+                        let standing = crate::watch::asked(from, to).map(|(n, _)| n);
+                        let k = |i: usize| KINDS[i].load(Ordering::Relaxed);
+                        tracing::warn!(
+                            said,
+                            copy = self.id,
+                            copy_start = format_args!("{start:#x}"),
+                            copy_bytes = self.len,
+                            address = format_args!("{at:#x}"),
+                            refreshed = format_args!("{from:#x}..{to:#x}"),
+                            on_the_card = self.card.is_some(),
+                            window = self.window,
+                            watched = self.watched.load(Ordering::Relaxed),
+                            kind = KIND[kind],
+                            pending = ?pending,
+                            noted,
+                            taken,
+                            latest,
+                            standing = ?standing,
+                            so_far = format_args!("{} late, {} uncopied, {} lost, {} refused", k(0), k(1), k(2), k(3)),
+                            "a host copy of title memory is stale after its refresh, three times in a row:                                  the memory changed with nothing to tell of it (VICTORY_REFRESH_CHECK=1)"
+                        );
+                    }
+                }
+            }
+            // The first bytes of the next 64 KiB block.
+            at = (at / PAGE + 1) * PAGE;
+        }
+    }
+
+    /// For [`Shadow::refresh_check`]: what is known of the 4 KiB at `at`
+    /// (inside the copy) that differs from title memory. The kind (0 late,
+    /// 1 uncopied, 2 lost, 3 the watch refused to say); its 4 KiB pages the
+    /// watch holds written and untaken; the asking that last noted it
+    /// written in the journal; the asking the copy took it at; the latest
+    /// asking.
+    fn stale_kind(&self, at: usize) -> (usize, Option<usize>, u64, u64, u64) {
+        let part = at & !(KERNEL_PAGE - 1);
+        let pending = crate::watch::pending(part, KERNEL_PAGE);
+        let (noted, latest) = crate::watch::noted(at / PAGE, at % PAGE / KERNEL_PAGE);
+        let taken = {
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let page = (at / PAGE).checked_sub(self.start as usize / PAGE);
+            let ranged = if crate::watch::light() { Self::ranged_in(&copied.ranged, part.max(self.start as usize), part + KERNEL_PAGE) } else { 0 };
+            page.and_then(|p| copied.pages.get(p)).copied().unwrap_or(0).max(ranged)
+        };
+        let kind = match pending {
+            None => 3,
+            Some(n) if n > 0 => 0,
+            _ if noted > taken => 1,
+            _ => 2,
+        };
+        (kind, pending, noted, taken, latest)
+    }
+
+    /// For [`Shadow::copy_stale`] of `[from, to)` in a copy of `[start, end)`
+    /// whose first page is `base`: the runs to take (from, to, whether the
+    /// copy held them before) and the pages taken before and written since,
+    /// with when they were taken, in the order of their runs; the pages
+    /// wholly in the range are noted in `copied_pages` as taken `now`.
+    /// `written`: last writes by page, in page order; `ranged`: the asking
+    /// after which a range that holds this one was taken whole, or 0.
+    ///
+    /// With `ranged` every page of the range was taken, so only a page in
+    /// `written` can be stale: those are walked, and not every page of the
+    /// range (the big heap's copy has 2,800 pages, refreshed in ranges some
+    /// fourteen times a frame; VIctory-NVIDIA PR #2049).
+    #[allow(clippy::too_many_arguments)]
+    fn collect_stale_runs(
+        start: usize,
+        end: usize,
+        base: usize,
+        copied_pages: &mut [u64],
+        from: usize,
+        to: usize,
+        now: u64,
+        ranged: u64,
+        written: &[(usize, u64)],
+    ) -> (Vec<(usize, usize, bool)>, Vec<(usize, u64)>) {
+        let mut runs = Vec::new();
+        // Pages taken before and written since: in the order of their runs.
+        let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let first_page = from / PAGE;
+        let last = (to - 1) / PAGE;
+        if ranged > 0 {
+            let mut run: Option<(usize, usize)> = None;
+            for &(page, write) in &written[written.partition_point(|&(p, _)| p < first_page)..] {
+                if page > last {
+                    break;
+                }
+                let at = &mut copied_pages[page - base];
+                let taken = (*at).max(ranged);
+                if write > taken {
+                    // (A page only partly in the range stays stale for the
+                    // rest, as below.)
+                    if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                        *at = now;
+                    }
+                    again_at.push((page, taken));
+                    match &mut run {
+                        Some((_, end_p)) if *end_p == page => *end_p = page + 1,
+                        Some((first_p, end_p)) => {
+                            runs.push(((*first_p * PAGE).max(from), (*end_p * PAGE).min(to), true));
+                            run = Some((page, page + 1));
+                        }
+                        None => run = Some((page, page + 1)),
+                    }
+                }
+            }
+            if let Some((first_p, end_p)) = run {
+                runs.push(((first_p * PAGE).max(from), (end_p * PAGE).min(to), true));
+            }
+            return (runs, again_at);
+        }
+        let mut writes = written[written.partition_point(|&(p, _)| p < first_page)..].iter().peekable();
+        let mut run = None::<(usize, bool)>;
+        for page in first_page..=last {
+            let write = match writes.peek() {
+                Some(&&(p, w)) if p == page => {
+                    writes.next();
+                    w
+                }
+                _ => 0,
+            };
+            let at = &mut copied_pages[page - base];
+            let taken = *at;
+            if taken == 0 || write > taken {
+                // A page only partly in the range is copied in part: it
+                // stays stale for the rest.
+                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    *at = now;
+                }
+                // Cut where pages taken before meet pages never taken.
+                let again = taken != 0;
+                if again {
+                    again_at.push((page, taken));
+                }
+                if let Some((first, known)) = run
+                    && known != again
+                {
+                    runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+                    run = None;
+                }
+                run.get_or_insert((page, again));
+            } else if let Some((first, known)) = run.take() {
+                runs.push(((first * PAGE).max(from), (page * PAGE).min(to), known));
+            }
+        }
+        // Cut to the range: next to it shaders may be writing the copy.
+        if let Some((first, known)) = run {
+            runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
+        }
+        (runs, again_at)
+    }
+
+    /// Copies the pages of `[from, to)` written after their last copy
+    /// (`written`: last writes by page, in page order; `now`: this
+    /// asking), whole pages within the buffer.
+    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let base = self.start as usize / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // Pages the range holds in part are never noted in `copied`, and
+        // were copied again at every refresh of the range, written or not:
+        // of the heap's buffer views alone two ends for each of 4,400
+        // copies, every frame. A range that was taken whole, and not written
+        // since, is as it was.
+        let ranged = if crate::watch::light() { Self::ranged_in(&copied.ranged, from, to) } else { 0 };
+        let (runs, again_at) = Self::collect_stale_runs(
+            self.start as usize,
+            (self.start + self.len) as usize,
+            base,
+            &mut copied.pages,
+            from,
+            to,
+            now,
+            ranged,
+            written,
+        );
+        // (No page held before: no run to cut to its written parts.)
+        let runs = if again_at.is_empty() { runs } else { by_parts(runs, &again_at, &crate::watch::parts_written(&again_at)) };
+        let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
+        if crate::watch::light() {
+            // All of the range is in the copy as of this asking.
+            copied.ranged[0] = (from, to, now);
+            if to - from >= copied.ranged[1].1 - copied.ranged[1].0 {
+                copied.ranged[1] = (from, to, now);
+            }
+        }
+        bytes
+    }
+
+    /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
+    /// they are long: the big heap's copy has some 4 MB of them in each of
+    /// 14 refreshes a frame, on one thread while the others had nothing.
+    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+        const LONG: usize = 1 << 20;
+        const PART: usize = 256 << 10;
+        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        if bytes < LONG || !crate::watch::light() {
+            for (from, to, known) in runs {
+                self.take(from, to, known);
+            }
+            return bytes;
+        }
+        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        for (from, to, known) in runs {
+            let mut at = from;
+            while at < to {
+                // Whole pages to a part.
+                let next = ((at / PAGE) * PAGE + PART).min(to);
+                parts.push((at, next, known));
+                at = next;
+            }
+        }
+        let this = std::ptr::from_ref(self) as usize;
+        wide_each(parts.len(), move |i| {
+            // SAFETY: `wide_each` returns when every part is done, before
+            // the borrow of `self` ends. The parts lie apart.
+            let this = unsafe { &*(this as *const Shadow) };
+            let (from, to, known) = parts[i];
+            this.take(from, to, known);
+        });
+        bytes
+    }
+
+    /// What shaders wrote in `[from, to)` (offsets) was put into title memory.
+    fn note_landing(&self, from: usize, to: usize) {
+        let first = self.start as usize / KERNEL_PAGE;
+        let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
+        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        if bits.is_empty() {
+            let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
+            bits.resize(all.div_ceil(64), 0);
+        }
+        for page in pages {
+            bits[page / 64] |= 1 << (page % 64);
+        }
+        self.landing.store(true, Ordering::Release);
+    }
+
+    /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
+    /// is written since: where it may be only the landing that wrote it, the
+    /// 4 KiB that title memory and the CPU's side have alike are left as they
+    /// are, and nothing of them is sent ([`land_echo`]).
+    fn take_landed(&self, from: usize, to: usize) -> usize {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // (Given what is not ahead by `take`; asked again all the same: a
+        // page ahead is never read back, whatever its landing bit says.)
+        if let Some(runs) = self.lazy_runs(from, to) {
+            for (a, b) in runs {
+                self.take_landed(a, b);
+            }
+            return to - from;
+        }
+        let start = self.start as usize;
+        let first = start / KERNEL_PAGE;
+        // Runs of pages noted, and not noted (any more).
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        {
+            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut at = from;
+            while at < to {
+                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                let page = at / KERNEL_PAGE - first;
+                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                // (A page looked at in part is looked at again.)
+                if noted && next - at == KERNEL_PAGE {
+                    bits[page / 64] &= !(1 << (page % 64));
+                }
+                match runs.last_mut() {
+                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                    _ => runs.push((at, next, noted)),
+                }
+                at = next;
+            }
+        }
+        TITLE.with_borrow_mut(|title| {
+            for (from, to, noted) in runs {
+                if !noted {
+                    self.copy(from, to);
+                    continue;
+                }
+                title.resize(to - from, 0);
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                let mut at = from;
+                while at < to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    let title = &title[at - from..next - from];
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there: no shader's range
+                    // holds it, and the parts of a refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    if title == held {
+                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    } else {
+                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        held.copy_from_slice(title);
+                        self.changed(at - start, next - start);
+                        self.card_changed(at - start, next - start);
+                    }
+                    at = next;
+                }
+            }
+        });
+        to - from
+    }
+
+    /// Of title memory `[from, to)`, the runs that are not ahead of it in
+    /// this copy (`crate::lazy`: the copy holds the truth there, title
+    /// memory is older and not to be read); `None` if none is.
+    fn lazy_runs(&self, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
+        let slot = self.lazy.load(Ordering::Acquire).checked_sub(2)?;
+        crate::lazy::not_ahead(slot, self.id, from, to)
+    }
+
+    /// Copies title memory `[from, to)` (inside the buffer) into the copy;
+    /// `known`: the copy held it before ([`send_changed`]). Pages ahead of
+    /// title memory (`crate::lazy`) are left out: neither read nor sent, and
+    /// so never compared as a landing's echo ([`Shadow::take_landed`] is
+    /// given what is left).
+    fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if let Some(runs) = self.lazy_runs(from, to) {
+            for (a, b) in runs {
+                self.take_now(a, b, known);
+            }
+            return to - from;
+        }
+        self.take_now(from, to, known)
+    }
+
+    /// [`Shadow::take`] of what is not ahead.
+    fn take_now(&self, from: usize, to: usize, known: bool) -> usize {
+        const TAKE_CHUNK: usize = 64 << 10;
+        thread_local! {
+            /// Up to 64 KiB of title memory read per syscall to amortize kernel transitions.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            static CARD_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+                return self.take_landed(from, to);
+            }
+            return self.copy(from, to);
+        };
+        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let start = self.start as usize;
+        TITLE.with_borrow_mut(|title| {
+            CARD_RUNS.with_borrow_mut(|card_runs| {
+                card_runs.clear();
+                title.resize(TAKE_CHUNK.min(to - from), 0);
+                let mut at = from;
+                while at < to {
+                    let n = (TAKE_CHUNK - at % TAKE_CHUNK).min(to - at);
+                    let title = &mut title[..n];
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                    // SAFETY: inside the mapping of the copy's CPU side, which
+                    // nothing else reads or writes there (the card copies from
+                    // it): no shader's range holds it, and the parts of a
+                    // refresh lie apart.
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                    let was = crate::host::upcheck::on().then(|| held.to_vec());
+                    if whole {
+                        held.copy_from_slice(title);
+                        self.changed(at - start, at - start + n);
+                        match card_runs.last_mut() {
+                            Some(last) if at - start <= last.1 => last.1 = last.1.max(at - start + n),
+                            _ => card_runs.push((at - start, at - start + n)),
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
+                        SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                        SEND[2].fetch_add(n as u64, Ordering::Relaxed);
+                        SEND[3].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        // (Compared and copied in one pass: trustno1 PR #1637.)
+                        let runs = word_runs_and_update(at, title, held);
+                        for &(a, len) in &runs {
+                            self.changed(at - start + a, at - start + a + len);
+                            let (c0, c1) = (at - start + a, at - start + a + len);
+                            match card_runs.last_mut() {
+                                Some(last) if c0 <= last.1 => last.1 = last.1.max(c1),
+                                _ => card_runs.push((c0, c1)),
+                            }
+                        }
+                        if let Some(was) = was {
+                            crate::host::upcheck::note(self.id, at - start, &was, held);
+                        }
+                        SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                        if runs.is_empty() {
+                            SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                        SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                    }
+                    at += n;
+                }
+                if !card_runs.is_empty() {
+                    self.card_changed_runs(card_runs.drain(..));
+                }
+            });
+        });
+        to - from
+    }
+
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// but for pages ahead of it (`crate::lazy`).
+    fn copy(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from < to
+            && let Some(runs) = self.lazy_runs(from, to)
+        {
+            for (a, b) in runs {
+                self.copy_now(a, b);
+            }
+            return to - from;
+        }
+        self.copy_now(from, to)
+    }
+
+    /// [`Shadow::copy`] of what is not ahead.
+    fn copy_now(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+        let at = unsafe { self.data.add(from - start) };
+        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+            for_pieces_of(from - start, to - start, |a, b| {
+                let was = self.card_held(a, b - a);
+                // SAFETY: inside the mapping, as above.
+                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
+            });
+        } else {
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
+        // After the bytes are in: a snapshot taken meanwhile is not current.
+        self.changed(from - start, to - start);
+        self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Whether shaders read and write this copy in the card's own memory
+    /// ([`cards`]).
+    pub(crate) fn carded(&self) -> bool {
+        self.card.is_some()
+    }
+
+    /// Shaders store in it what is not declared: from here on only the dwords
+    /// the title changes go up ([`by_address`]).
+    pub(crate) fn keep_stores(&self) {
+        self.changes_only.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether shaders store in it by address what is not declared
+    /// ([`Shadow::keep_stores`], a window by address).
+    pub(crate) fn stores_kept(&self) -> bool {
+        self.changes_only.load(Ordering::Relaxed)
+    }
+
+    /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
+    #[track_caller]
+    pub(crate) fn resend(&self, from: usize, to: usize) {
+        self.card_changed(from, to);
+    }
+
+    /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
+    /// card's side before the next submission.
+    #[track_caller]
+    fn card_changed(&self, from: usize, to: usize) {
+        self.card_changed_runs(std::iter::once((from, to)));
+    }
+
+    /// [`Shadow::card_changed`] of each of `runs`.
+    ///
+    /// A run past the card buffer's end ([`past_card_end`]) is said, with the
+    /// code that noted it, and cut to the buffer: the pairs pass of
+    /// `host::send` stores each word at its offset through a root view, which
+    /// has no bounds on the card, and the copies of the others read the CPU's
+    /// side past its end.
+    #[track_caller]
+    fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        let caller = std::panic::Location::caller();
+        let size = card.size as usize;
+        let mut runs = runs
+            .filter(|r| r.0 < r.1)
+            .filter_map(|r| if r.1 <= size { Some(r) } else { past_card_end(self, r, size, caller) })
+            .peekable();
+        if runs.peek().is_none() {
+            return;
+        }
+        let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        for (from, to) in runs {
+            match dirty.last_mut() {
+                Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+                _ => dirty.push((from, to)),
+            }
+        }
+        // (Under the lock: what takes the list sees it or finds it set.)
+        if !card.touched.swap(true, Ordering::AcqRel)
+            && let Some(me) = card.me.get()
+        {
+            TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        }
+    }
+
+    /// Whether shaders were ever declared to write it.
+    pub(crate) fn written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// `bytes` were put into title memory at `address`, and the submission
+    /// being prepared copies the same to the copy at that copy's place in its
+    /// list: the reference (the CPU's side of a copy in the card's memory, the
+    /// snapshot) takes them and nothing is sent. What the card makes of them
+    /// is then what differs from them when the submission has run. The range
+    /// is declared written by it, and its sends are taken.
+    pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        let (from, to) = self.inside(address, bytes.len());
+        if from >= to || self.place.is_some() {
+            return;
+        }
+        let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        let start = self.start as usize;
+        let _merging = self.merge_write_mask(merge_mask((start + from) / PAGE, (start + to).div_ceil(PAGE)));
+        if self.card.is_some() {
+            // SAFETY: inside the mapping of the CPU's side, in a range no
+            // refresh writes; the lock keeps the landing out.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+        } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            // SAFETY: the snapshot's allocation holds the copy's length.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+        }
+        self.changed(from, to);
+    }
+
+    /// Of a copy in the card's memory: where its CPU side is.
+    pub(crate) fn card_data(&self) -> *const u8 {
+        self.data
+    }
+
+    /// Diagnostics: of a copy in the card's memory, what its CPU side holds
+    /// at offsets `[at, at + len)` (cut to the copy).
+    pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
+        let to = (at + len).min(self.len as usize);
+        if self.card.is_none() || at >= to {
+            return Vec::new();
+        }
+        // SAFETY: inside the mapping; the caller holds the submission lock,
+        // under which it is written but for what is being landed.
+        unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
+    }
+
+    /// Diagnostics (`crate::stalldump`): what the CPU sees of the copy at
+    /// title addresses `[address, address + len)` (cut to the copy), read
+    /// safely, and what those bytes are.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn cpu_side(&self, address: u64, len: usize) -> (Vec<u8>, &'static str) {
+        let Some(at) = self.offset_in(address) else {
+            return (Vec::new(), "outside the copy");
+        };
+        let to = (at as usize + len).min(self.len as usize);
+        if self.data.is_null() || at as usize >= to {
+            return (Vec::new(), "no CPU mapping");
+        }
+        let mut bytes = vec![0u8; to - at as usize];
+        // (`data` maps the copy from its title start on, also in place.)
+        if !crate::host::read_into(self.data.wrapping_add(at as usize).cast_const(), &mut bytes) {
+            return (Vec::new(), "the CPU mapping did not read");
+        }
+        let what = if self.place.is_some() {
+            "title memory in place: no copy, the card reads these very bytes"
+        } else if self.card.is_some() {
+            "the CPU side (staging, PC memory) of a copy in the card's memory: what was last sent to the card side, but for the dirty runs not sent yet"
+        } else if self.mapped {
+            "a window in the card's memory the CPU maps: the bytes the card reads now"
+        } else {
+            "the copy's buffer in PC memory: the bytes the card reads now"
+        };
+        (bytes, what)
+    }
+
+    /// Diagnostics: the offsets whose bytes have not gone to the card's side
+    /// yet.
+    pub(crate) fn card_dirty_now(&self) -> Vec<(usize, usize)> {
+        self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Of a copy in the card's memory: the CPU's side (PC memory), the
+    /// card side's bytes from before if made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+        let card = self.card.as_ref()?;
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Some((&card.staging, before, card.size))
+    }
+
+    /// Shader writes are declared for a copy in the card's memory: makes
+    /// its "before" twin with `make` (bytes to buffer) if it has none.
+    /// Whether one was made now: the caller fills it, whole, from the
+    /// card's side before the submission's lists run. Without one (no
+    /// memory) every piece of a declared range is fetched.
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+        let Some(card) = &self.card else {
+            return false;
+        };
+        let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_some() {
+            return false;
+        }
+        *before = make(card.size);
+        if before.is_some() {
+            CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
+        }
+        before.is_some()
+    }
+
+    /// The declared range `[address, end)` as the compare on the card
+    /// takes it; `None` if none of it lies in the copy.
+    pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
+        let (from, to) = self.inside(address, end.saturating_sub(address));
+        (from < to).then(|| card_span_of(self.start as usize, from, to))
+    }
+
+    /// The pieces that hold offsets `[from, to)` of the copy (cut to it),
+    /// as the card's hashing takes them.
+    pub(crate) fn card_run(&self, from: usize, to: usize) -> CardSpan {
+        let to = to.min(self.len as usize);
+        card_span_of(self.start as usize, from.min(to.saturating_sub(1)), to)
+    }
+
+    /// The offsets of piece `i` of `span` that lie in the span.
+    pub(crate) fn card_piece(&self, span: &CardSpan, i: u32) -> (usize, usize) {
+        card_piece_of(self.start as usize, self.len as usize, span, i)
+    }
+
+    /// The piece that holds offset `at`.
+    pub(crate) fn card_piece_of(&self, at: usize) -> u32 {
+        self.pieces(at, at + 1).start as u32
+    }
+
+    /// The offsets the compare on the card hashes of a piece: what lies of
+    /// it in the card's buffer (which may be longer than the copy), widened
+    /// to 16 bytes.
+    pub(crate) fn card_hashed(&self, piece: u32) -> (usize, usize) {
+        let size = self.card_hash_size() as usize;
+        card_hashed_of(self.start as usize, size, piece as usize)
+    }
+
+    /// The bytes of the copy the card's hashes cover: the title buffer's own,
+    /// rounded up to the hash's 16-byte step. The card's buffer is the title
+    /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
+    /// give nothing back but those (after fxceless c36971b2).
+    /// `VICTORY_CARD_HASH_LEN=0`: the whole buffer.
+    pub(crate) fn card_hash_size(&self) -> u64 {
+        static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let size = self.card.as_ref().map_or(self.len, |c| c.size);
+        if *OWN.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_LEN").is_none_or(|v| v != "0")) {
+            self.len.next_multiple_of(16).min(size)
+        } else {
+            size
+        }
+    }
+
+    /// The walls trace (`crate::host::walls_trace`): a piece of `fetched`
+    /// bytes of this copy came back from the card and `written` of them
+    /// went into title memory. Summed per buffer and logged once a frame:
+    /// which shader-written buffers the title's CPU could see fresh in
+    /// that frame, and how much of each changed.
+    pub(crate) fn walls_merged(&self, fetched: usize, written: usize) {
+        if !crate::host::walls_trace() {
+            return;
+        }
+        static SEEN: Mutex<(u64, BTreeMap<u64, (u64, u32, u64, u64)>)> = Mutex::new((0, BTreeMap::new()));
+        let frame = crate::frame::current();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.0 != frame {
+            let buffers: Vec<String> = seen
+                .1
+                .iter()
+                .map(|(at, v)| format!("{at:#x}+{:#x}: {} pieces, {} fetched, {} written", v.0, v.1, v.2, v.3))
+                .take(32)
+                .collect();
+            if !buffers.is_empty() {
+                tracing::info!(
+                    frame = seen.0,
+                    count = seen.1.len(),
+                    buffers = ?buffers,
+                    "walls trace: shader-written card buffers merged into title memory in this frame"
+                );
+            }
+            seen.1.clear();
+            seen.0 = frame;
+        }
+        let entry = seen.1.entry(self.start).or_insert((self.len, 0, 0, 0));
+        entry.1 += 1;
+        entry.2 += fetched as u64;
+        entry.3 += written as u64;
+    }
+
+    /// After a submission, for a copy in the card's memory: `gpu` is what
+    /// the card's side holds at offset `at` on, in a piece the compare
+    /// found differing. The bytes shaders wrote (those that differ from the
+    /// CPU's side, which is what the card's side held when they started)
+    /// go into title memory, from the first to the last of them, as
+    /// [`Shadow::copy_back`] puts them; the CPU's side takes the result and
+    /// sends it up before the next submission. `title` is scratch memory.
+    /// Returns the bytes written to title memory.
+    pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
+        let start = self.start as usize;
+        if self.card.is_none() || at + gpu.len() > self.len as usize {
+            return 0;
+        }
+        // What the card alone holds of a lazy copy comes down first
+        // (`crate::lazy::fetch`): the CPU side is compared below. (Pages
+        // only ahead fault in when read, as before.)
+        crate::lazy::fetch::before_compare(start + at, gpu.len());
+        // SAFETY: inside the mapping (checked above); only the submitting
+        // thread writes it.
+        let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let Some(first) = first_difference(gpu, old) else {
+            return 0;
+        };
+        let last = last_difference(gpu, old).unwrap_or(first);
+        let (at, n) = (at + first, last + 1 - first);
+        let (gpu, old) = (&gpu[first..=last], &mut old[first..=last]);
+        title.clear();
+        title.resize(n, 0);
+        let mut written = 0;
+        if crate::host::read_into((start + at) as *const u8, title) {
+            // The stretch as read: what the card did not change is the
+            // title's, and may have been written again since.
+            // As in `copy_back`: the card's byte where it is not what it
+            // was before the submission, else the title's.
+            let mut differs = 0u8;
+            let was = title.clone();
+            for ((t, g), o) in title.iter_mut().zip(gpu).zip(old.iter_mut()) {
+                let wrote = if *g != *o { 0xffu8 } else { 0 };
+                let merged = (*t & !wrote) | (*g & wrote);
+                differs |= merged ^ *t;
+                *t = merged;
+                *o = merged;
+            }
+            if differs != 0 {
+                written = put_changed(start + at, &was, title);
+                if written > 0 {
+                    self.check_gpu_ro_merge(start + at, n, "card_merge");
+                }
+            }
+        } else {
+            // Title memory is not mapped there: the copy keeps what the
+            // card wrote, as before.
+            old.copy_from_slice(gpu);
+        }
+        // The card's side and its "before" take the result.
+        self.card_changed(at, at + n);
+        written
+    }
+
+    /// [`relay`], for a copy in the card's memory: `gpu` is what the
+    /// card's side held at offset `at` on when a fetch sent after send
+    /// `fetched_after` (`crate::host`'s order of the queue) ran, in a piece
+    /// the compare found differing. The bytes that differ from the CPU's
+    /// side are what shaders wrote; they go into title memory, from the
+    /// first to the last of them, and into the CPU's side. Nothing is sent
+    /// up afterwards (the card holds these bytes or newer ones: sending
+    /// them up could undo a later flight's write), and the title's other
+    /// bytes are left to the refresh.
+    ///
+    /// Left out: bytes of the CPU's side that hold title bytes the card
+    /// had not received when the fetch ran, those still to go up and those
+    /// that went up with a later send. There the card's side is the older
+    /// one, and taking it for a shader's write would put it over what the
+    /// title wrote. Under the CPU side's lock (the snapshot's, which such
+    /// a copy has no other use for), as [`Shadow::merge_under_writes`].
+    /// `title` is scratch memory. Returns the bytes written to title
+    /// memory.
+    pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
+        let start = self.start as usize;
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        if at + gpu.len() > self.len as usize {
+            return 0;
+        }
+        // As in `card_merge`.
+        crate::lazy::fetch::before_compare(start + at, gpu.len());
+        let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: inside the mapping (checked above). The offsets are in a
+        // range declared and not done with, which no refresh writes; what
+        // does write it (the title's bytes put in under shader writes)
+        // holds the lock held here.
+        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let Some(first) = first_difference(gpu, held) else {
+            return 0;
+        };
+        let last = last_difference(gpu, held).unwrap_or(first);
+        let (at, n) = (at + first, last + 1 - first);
+        let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
+        let skip: Vec<(usize, usize)> = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
+            sent.near(fetched_after, at, at + n, &mut skip);
+            skip
+        };
+        title.clear();
+        title.resize(n, 0);
+        let mapped = crate::host::read_into((start + at) as *const u8, title);
+        let was = title.clone();
+        let mut changed = false;
+        for (a, b) in outside(at, at + n, skip) {
+            let (a, b) = (a - at, b - at);
+            // Title memory that is not mapped: the CPU's side keeps what
+            // the card wrote, as before; `title` is scratch then.
+            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+        }
+        if !mapped || !changed {
+            return 0;
+        }
+        let put = put_changed(start + at, &was, title);
+        if put > 0 {
+            self.check_gpu_ro_merge(start + at, n, "card_merge_relay");
+        }
+        put
+    }
+}
+
+/// For a runtime's tests of what lazy landing (`VICTORY_LAZY_LAND=1`, `crate::lazy`) needs of
+/// it: a copy in the card's memory of title memory `[title, title + card.len())` (whole 64 KiB
+/// pieces, inside a block told [`crate::title_memory_private`]), holding what title memory
+/// holds now, lands `card` as the card's bytes: the 4 KiB pages where the two differ are then
+/// ahead (inaccessible in title memory until touched). Returns how many bytes are ahead. The
+/// copy has no buffer of the host's and is never let go.
+#[doc(hidden)]
+pub fn title_memory_lazy_test(title: usize, card: &[u8]) -> usize {
+    let len = card.len();
+    if len == 0 || !len.is_multiple_of(PIECE) || !crate::lazy::on() {
+        return 0;
+    }
+    // (Copies an earlier call made, never let go, of memory that was here.)
+    crate::lazy::forget_copies(title, title + len);
+    let held: &'static mut [u8] = Vec::leak(vec![0u8; len]);
+    // SAFETY: title memory the caller owns, readable; our own buffer.
+    if !unsafe { crate::safecopy::copy(held.as_mut_ptr(), title as *const u8, len) } {
+        return 0;
+    }
+    // SAFETY: an interface pointer nothing calls.
+    let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+    let mut shadow = Shadow::new(none(), held.as_mut_ptr(), 0, title as u64, len as u64);
+    shadow.card = Some(Card {
+        staging: none(),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: (len as u64).next_multiple_of(PIECE as u64),
+    });
+    let shadow = Arc::new(shadow);
+    std::mem::forget(shadow.clone());
+    let pieces: Vec<(usize, usize, usize)> =
+        (0..len / PIECE).map(|b| (b * PIECE, (b + 1) * PIECE, card.as_ptr() as usize + b * PIECE)).collect();
+    let mut notes = crate::land::Notes::default();
+    // SAFETY: the card's bytes are `card`'s, which stay as they are.
+    unsafe { shadow.land_card(&pieces, 0, &mut notes) };
+    notes.flush();
+    shadow.lazy_runs(title, title + len).map_or(0, |runs| len - runs.iter().map(|r| r.1 - r.0).sum::<usize>())
+}
+
+/// For tests: copies with no host buffer behind them.
+#[cfg(test)]
+impl Shadow {
+    /// A copy at `data` of title memory `[start, start + len)`, with a card
+    /// side if `card`. It is never let go: there is no buffer to release.
+    pub(crate) fn unbacked(start: u64, data: *mut u8, len: u64, card: bool) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        if card {
+            shadow.card = Some(Card {
+                staging: none(),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size: len.next_multiple_of(PIECE as u64),
+            });
+        }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// What shaders wrote goes into title memory ([`put_changed`]).
+    pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
+        put_changed(at, title, merged);
+    }
+
+    /// What is to go up to the card, noted as sent with `number`, as
+    /// [`card_dirty`] does; notes of sends up to `merged` go.
+    pub(crate) fn send_up(&self, number: u64, merged: u64) -> Vec<(usize, usize)> {
+        let card = self.card.as_ref().unwrap();
+        let mut dirty = card.dirty.lock().unwrap();
+        let ranges = std::mem::take(&mut *dirty);
+        let mut sent = card.sent.lock().unwrap();
+        sent.forget(merged);
+        sent.note(number, ranges.clone());
+        ranges
+    }
+
+    /// What is to go up to the card, taken.
+    pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+    }
+}
+
+impl Shadow {
+    /// [`Shadow::card_merge_relay`] of several pieces, each within one
+    /// 64 KiB block of title memory: from and to (offsets in the copy), and
+    /// where the fetched bytes are. On any thread: several may land pieces
+    /// of one copy, no two the same bytes. Returns the bytes put into title
+    /// memory.
+    ///
+    /// What is left out is as there, asked once for all of them: the notes
+    /// of bytes that went up (or are to go up) behind the fetch only move
+    /// from `dirty` to `sent`, with a later number, and grow only by
+    /// [`Shadow::merge_under_writes`], which the lock held here keeps out.
+    ///
+    /// # Safety
+    /// The third of each piece is the address of its bytes, which stay as
+    /// they are during the call.
+    pub(crate) unsafe fn land_card(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes) -> u64 {
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        let waiting = std::time::Instant::now();
+        let start = self.start as usize;
+        let mask = pieces.iter().filter(|p| p.0 < p.1).fold(0u64, |mask, p| mask | merge_mask((start + p.0) / PAGE, (start + p.1).div_ceil(PAGE)));
+        let _merging = self.merge_read_mask(mask);
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
+        let skip: Vec<(usize, usize)> = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+            sent.near(fetched_after, from, to, &mut skip);
+            skip
+        };
+        let mut put = 0;
+        let lazy = self.lazy_lander();
+        for &(lo, hi, now) in pieces {
+            if lo >= hi || hi > self.len as usize {
+                continue;
+            }
+            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            let mut parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            if let Some(lazy) = &lazy {
+                // The pages that may stay behind take the card's bytes into
+                // the CPU's side alone; the rest lands below, with the
+                // lazy copy's lock let go again.
+                // SAFETY: as below.
+                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, notes, self) };
+            }
+            // SAFETY: inside the mapping (checked above), in a range
+            // declared and not done with, which no refresh writes; the
+            // title's bytes are kept out by the lock; the caller's.
+            // Where title memory is not mapped the CPU's side keeps what
+            // the card wrote, as before.
+            let merged =
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            self.walls_merged(hi - lo, merged as usize);
+            if merged > 0 {
+                self.check_gpu_ro_merge(self.start as usize + lo, hi - lo, "land_card");
+                self.note_landing(lo, hi);
+            }
+            put += merged;
+        }
+        if lazy.is_some() {
+            crate::lazy::tell();
+        }
+        put
+    }
+
+    /// With `crate::lazy`: what lands this copy's pieces lazily, while it
+    /// may (decided at its first landing).
+    fn lazy_lander(&self) -> Option<crate::lazy::Lander> {
+        let mut state = self.lazy.load(Ordering::Acquire);
+        if state == 0 {
+            // Asked again a second later if not now (another copy holds some
+            // of its memory, say).
+            static ASKED: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+            if ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(id, at)| id == self.id && at.elapsed().as_secs() < 1) {
+                return None;
+            }
+            // Private title memory the CPU may not touch, landed through the
+            // CPU's side of a copy in the card's memory (`crate::lazy`).
+            let allowed = self.card.is_some() && self.place.is_none() && !self.window && !self.mapped;
+            let next = match crate::lazy::slot_for(self.id, self.start as usize, self.len as usize, self.data as usize, allowed) {
+                crate::lazy::Lazy::Slot(slot) => slot + 2,
+                crate::lazy::Lazy::Never => 1,
+                crate::lazy::Lazy::NotNow => {
+                    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.id, std::time::Instant::now()));
+                    return None;
+                }
+            };
+            // (Two jobs may ask at once: they are given the same slot.)
+            let _ = self.lazy.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire);
+            state = self.lazy.load(Ordering::Acquire);
+        }
+        let slot = state.checked_sub(2)?;
+        let lander = crate::lazy::lander(slot, self.id);
+        if lander.is_none() {
+            // Let go (read too often, or its memory gone): as before now.
+            self.lazy.store(1, Ordering::Release);
+        }
+        lander
+    }
+
+    /// With `crate::lazy::fetch`: of piece `[lo, hi)` (offsets, within one
+    /// 64 KiB block of title memory) that the compare flagged, the pages the
+    /// card is left alone to hold, not fetched; they go into `claimed`
+    /// (title address, bytes). Returns what is to be fetched (offsets).
+    pub(crate) fn claim_card_only(&self, lo: usize, hi: usize, claimed: &mut Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        let whole = vec![(lo, hi)];
+        let (Some(slot), Some(card)) = (self.lazy.load(Ordering::Acquire).checked_sub(2), &self.card) else {
+            return whole;
+        };
+        if lo >= hi || hi > self.len as usize || !crate::lazy::fetch::on() {
+            return whole;
+        }
+        // Nothing writes the CPU side here meanwhile (title bytes under
+        // shader writes take this lock alone).
+        let start = self.start as usize;
+        let _merging = self.merge_read_mask(merge_mask((start + lo) / PAGE, (start + hi).div_ceil(PAGE)));
+        // Title bytes the card may not have: to go up, or gone up since
+        // the fetches merged so far.
+        let avoid: Vec<(usize, usize)> = {
+            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut avoid: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            // (Sends the card has run: the copy keeps their notes until it
+            // sends again, maybe never. Not those only queued ahead of the
+            // fetches, `RELAY_FETCHED`: the fetch on demand waits for none.)
+            sent.near(CARD_RAN.load(Ordering::Acquire), lo, hi, &mut avoid);
+            avoid.into_iter().map(|(a, b)| (start + a, start + b)).collect()
+        };
+        // SAFETY: the CPU side's mapping holds `[lo, hi)` (checked above);
+        // nothing writes it meanwhile: the piece is in a range declared and
+        // not done with, which no refresh writes, and the lock above.
+        let rest = unsafe {
+            crate::lazy::fetch::claim(slot, self.id, start + lo, hi - lo, self.data.add(lo), &avoid, &self.buffer, self.len as usize, claimed)
+        };
+        rest.into_iter().map(|(a, b)| (a - start, b - start)).collect()
+    }
+
+    /// If offsets `ranges` (to go up to the card) meet what the card alone
+    /// holds (`crate::lazy::fetch`), that comes down first: the CPU side
+    /// takes the card's bytes there, and the copy is lazy no more.
+    pub(crate) fn fetch_if_cards(&self, ranges: &[(usize, usize)]) {
+        if let Some(slot) = self.lazy.load(Ordering::Acquire).checked_sub(2)
+            && crate::lazy::fetch::cards_in(slot, self.id, self.start as usize, ranges)
+        {
+            crate::lazy::fetch::before_send(slot, self.id);
+        }
+    }
+
+    /// Whether any of offsets `ranges` is the card's alone
+    /// (`crate::lazy::fetch`).
+    #[cfg(test)]
+    fn cards_in(&self, ranges: &[(usize, usize)]) -> bool {
+        self.lazy.load(Ordering::Acquire).checked_sub(2).is_some_and(|slot| crate::lazy::fetch::cards_in(slot, self.id, self.start as usize, ranges))
+    }
+
+    /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB
+    /// block of title memory) of a copy in the PC's memory; on any thread,
+    /// as [`Shadow::land_card`]. The copy is read once and never written.
+    /// Returns the bytes put into title memory.
+    pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+            return 0;
+        }
+        let waiting = std::time::Instant::now();
+        let start = self.start as usize;
+        let _merging = self.merge_read_mask(merge_mask((start + at) / PAGE, (start + at + n).div_ceil(PAGE)));
+        crate::land::spent(crate::land::stat::LOCK, waiting);
+        // The snapshot's memory stays where it is until the range is done
+        // with (`copy_back_done`), which comes after this.
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+            return 0;
+        };
+        // SAFETY: inside the copy's mapping (checked above), which only the
+        // card writes there, and inside the snapshot's allocation, which
+        // holds the copy's length (`writing`): these offsets are in a range
+        // declared and not done with, whose bytes it holds, and the lock
+        // keeps out what else writes them. Title memory that is not there
+        // is looked at again when the next flight that declared the range
+        // lands.
+        let merged =
+            unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if merged > 0 {
+            self.check_gpu_ro_merge(self.start as usize + at, n, "land_back");
+        }
+        merged
+    }
+
+    /// What shaders wrote in 64 KiB block `block` (of title memory) of this
+    /// copy was put into title memory beside the guard, which was noted as a
+    /// write with number `now`, `before` the number of the block's last write
+    /// before. If the copy held title memory's bytes of the block ahead of
+    /// that it holds them still, and is noted to ([`crate::land`] says why);
+    /// whether it was.
+    ///
+    /// That it did: it took the whole block after that write, and no other
+    /// came that is not noted yet. Looked at after the note, whatever comes
+    /// later has a number above it: a write of the title's takes the block's
+    /// bit, until an asking has noted it.
+    pub(crate) fn landed(&self, block: usize, before: u64, now: u64) -> bool {
+        let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
+            return false;
+        };
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = copied.pages.get_mut(page) else {
+            return false;
+        };
+        let held = *at != 0 && *at >= before && crate::watch::block_published(block);
+        if held {
+            *at = (*at).max(now);
+        }
+        held
+    }
+
+    /// [`Shadow::landed`] of what this lazy copy holds ahead of title memory
+    /// (`crate::lazy`): its pages in 64 KiB block `block` were noted as
+    /// written with number `now` for everything else that reads the memory;
+    /// this copy holds exactly the card's bytes there, and is noted as up to
+    /// date with the block if it was with the block's last write before
+    /// (`before`). Without that it would take its whole span as written at
+    /// every refresh, only to skip what is ahead.
+    ///
+    /// The guards' bit [`Shadow::landed`] asks for is not: lazy copies are
+    /// of write-watched private memory, never guarded. A write of the
+    /// title's there that no asking has noted yet (the block's other pages,
+    /// landed as before in this job, say) is in the kernel's bits, and the
+    /// next asking notes it with a number above `now`; one noted already has
+    /// a number up to `before`, which the copy took, or it is not noted as
+    /// up to date.
+    pub(crate) fn landed_ahead(&self, block: usize, before: u64, now: u64) -> bool {
+        if self.lazy.load(Ordering::Acquire) < 2 {
+            return false;
+        }
+        let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
+            return false;
+        };
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = copied.pages.get_mut(page) else {
+            return false;
+        };
+        let held = *at != 0 && *at >= before;
+        if held {
+            *at = (*at).max(now);
+        }
+        held
+    }
+}
+
+#[cfg(test)]
+mod land_tests {
+    use super::{Card, PIECE, Shadow};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    /// A copy in the card's memory of title memory at `title` (its card side
+    /// is never looked at here), all bytes 0 on the CPU's side.
+    fn copy_of(title: usize, len: usize) -> Option<Shadow> {
+        let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+        // SAFETY: the mapping, `len` bytes.
+        unsafe { std::ptr::write_bytes(data, 0, len) };
+        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
+        shadow.card = Some(Card {
+            staging: buffer,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+            size: len as u64,
+        });
+        Some(shadow)
+    }
+
+    /// Memory that stays (`crate::watch` knows its addresses): private, or a
+    /// view noted as the runtime notes the title's.
+    fn memory(len: usize, view: bool) -> usize {
+        use windows_sys::Win32::System::Memory as mem;
+        // SAFETY: plain allocations of our own.
+        unsafe {
+            if !view {
+                return mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            }
+            let section = mem::CreateFileMappingW(-1isize as _, std::ptr::null(), mem::PAGE_READWRITE, 0, len as u32, std::ptr::null());
+            let at = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, len).Value as usize;
+            crate::inplace::title_memory_section(section as usize, len as u64, true);
+            crate::title_memory_remapped(at, len);
+            crate::inplace::title_memory_view(at, len, section as usize, 0);
+            at
+        }
+    }
+
+    fn random(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 8) as usize
+    }
+
+    /// [`Shadow::land_card`] leaves title memory and the CPU's side as
+    /// [`Shadow::card_merge_relay`] does, with title bytes that went up
+    /// behind the fetch, or have not gone up, left out.
+    #[test]
+    fn pieces_land_as_the_merge_one_by_one_lands_them() {
+        assert!(crate::safecopy::on());
+        const LEN: usize = 3 * PIECE;
+        let mut seed = 0x1234_5678_9abcu64;
+        for view in [false, true] {
+            let (a, b) = (memory(LEN, view), memory(LEN, view));
+            let (Some(one), Some(many)) = (copy_of(a, LEN), copy_of(b, LEN)) else {
+                return; // no host GPU
+            };
+            // SAFETY: the two memories and the two mappings.
+            let bytes = |at: usize| unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+            for round in 0..40u32 {
+                let base: Vec<u8> = (0..LEN).map(|_| random(&mut seed) as u8).collect();
+                let (mut held, mut title, mut now) = (base.clone(), base.clone(), base);
+                let (mut dirty, mut sent) = (Vec::new(), Vec::new());
+                for k in 0..120 {
+                    let at = random(&mut seed) % LEN / 4 * 4;
+                    let n = (random(&mut seed) % 900 / 4 * 4).min(LEN - at);
+                    match k % 4 {
+                        0 | 1 => now[at..at + n].fill(random(&mut seed) as u8),
+                        2 => title[at..at + n].fill(random(&mut seed) as u8),
+                        // Title bytes put into the CPU's side meanwhile.
+                        _ => {
+                            let byte = random(&mut seed) as u8;
+                            held[at..at + n].fill(byte);
+                            title[at..at + n].fill(byte);
+                            if k % 8 == 3 {
+                                dirty.push((at, at + n));
+                            } else {
+                                sent.push((at, at + n, u64::from(round % 3) + (k as u64 / 16)));
+                            }
+                        }
+                    }
+                }
+                let after = 4u64;
+                for (shadow, at) in [(&one, a), (&many, b)] {
+                    crate::watch::writing(at, LEN);
+                    bytes(at).copy_from_slice(&title);
+                    bytes(shadow.data as usize).copy_from_slice(&held);
+                    let card = shadow.card.as_ref().expect("made with one");
+                    *card.dirty.lock().unwrap() = dirty.clone();
+                    *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
+                }
+                let pieces: Vec<(usize, usize)> = (0..3).map(|p| (p * PIECE + 16, (p + 1) * PIECE - 4)).collect();
+                let mut scratch = Vec::new();
+                for &(lo, hi) in &pieces {
+                    one.card_merge_relay(lo, &now[lo..hi], after, &mut scratch);
+                }
+                let addressed: Vec<(usize, usize, usize)> =
+                    pieces.iter().map(|&(lo, hi)| (lo, hi, now.as_ptr() as usize + lo)).collect();
+                let mut notes = crate::land::Notes::default();
+                // SAFETY: the fetched bytes are `now`'s.
+                unsafe { many.land_card(&addressed, after, &mut notes) };
+                notes.flush();
+                assert!(bytes(a) == bytes(b), "title memory, round {round}");
+                assert!(bytes(one.data as usize) == bytes(many.data as usize), "the CPU's side, round {round}");
+            }
+        }
+    }
+
+    /// Landings of one copy on several threads, the title writing dwords of
+    /// the same blocks, and the title's bytes put into the CPU's side under
+    /// the shaders' writes ([`Shadow::merge_under_writes`]), all at once. The
+    /// card has never received the title's bytes: what is fetched holds older
+    /// ones there, which must not be taken for shaders' writes.
+    #[test]
+    fn landings_and_title_bytes_going_in_keep_each_others_bytes() {
+        assert!(crate::safecopy::on());
+        const BLOCKS: usize = 16;
+        const LEN: usize = BLOCKS * PIECE;
+        let title = memory(LEN, true);
+        let Some(shadow) = copy_of(title, LEN) else {
+            return; // no host GPU
+        };
+        shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
+        // SAFETY: committed, aligned; touched as atomics or by the landing's
+        // stores of whole dwords.
+        let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut value = 1u32;
+                while !stop.load(Ordering::Relaxed) {
+                    for i in (1..LEN / 4).step_by(4 * 331) {
+                        assert_eq!(dword(i).swap(value, Ordering::Relaxed), value - 1, "dword {i}: undone");
+                    }
+                    value += 1;
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                value - 1
+            });
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut runs = usize::MAX;
+                    assert!(!shadow.merge_under_writes(title, LEN, &mut runs));
+                    // Sent up, as the preparing of a submission would: noted
+                    // with a number behind the fetches'.
+                    let card = shadow.card.as_ref().expect("made with one");
+                    let mut dirty = card.dirty.lock().unwrap();
+                    let mut sent = card.sent.lock().unwrap();
+                    sent.note(9, std::mem::take(&mut *dirty));
+                }
+            });
+            let mut now = vec![0u8; LEN];
+            for round in 1..200u32 {
+                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                    for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
+                        now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
+                    }
+                }
+                let at = now.as_ptr() as usize;
+                crate::land::each(BLOCKS, &|b| {
+                    let mut notes = crate::land::Notes::default();
+                    let (lo, hi) = (b * PIECE, (b + 1) * PIECE);
+                    // SAFETY: the fetched bytes are `now`'s; each block once.
+                    unsafe { shadow.land_card(&[(lo, hi, at + lo)], 8, &mut notes) };
+                    notes.flush();
+                });
+                for i in (3..LEN / 4).step_by(4 * 53) {
+                    let expect = u32::from_le_bytes(now[i * 4..i * 4 + 4].try_into().expect("four"));
+                    assert_eq!(dword(i).load(Ordering::Relaxed), expect, "round {round} dword {i}");
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            let last = writer.join().expect("nothing undone");
+            assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
+        });
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::{PIECE, Shadow};
+    use crate::lazy::PAGE;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory as mem;
+
+    const LEN: usize = 1 << 20;
+
+    /// Private memory registered as an `XMemAllocDefault` block, a copy in
+    /// the card's memory of its `LEN` bytes from 64 KiB on (CPU side as
+    /// title memory: `pattern`), and the block's start.
+    fn lazy_copy(pattern: u8) -> (std::sync::Arc<Shadow>, usize) {
+        let (block, data) = lazy_copy_memory();
+        let title = block + PIECE;
+        for i in 0..LEN {
+            // SAFETY: inside the two allocations.
+            unsafe {
+                ((title + i) as *mut u8).write((i as u8).wrapping_mul(pattern));
+                ((data + i) as *mut u8).write((i as u8).wrapping_mul(pattern));
+            }
+        }
+        (Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, true), block)
+    }
+
+    /// A write-watched private block of `LEN` bytes and 128 KiB, registered
+    /// as an `XMemAllocDefault` block, and `LEN` bytes of memory beside it.
+    fn lazy_copy_memory() -> (usize, usize) {
+        assert!(crate::lazy::on());
+        // SAFETY: plain allocations of our own.
+        let (block, data) = unsafe {
+            (
+                mem::VirtualAlloc(std::ptr::null(), LEN + 2 * PIECE, mem::MEM_RESERVE | mem::MEM_COMMIT | 0x20_0000, mem::PAGE_READWRITE) as usize,
+                mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize,
+            )
+        };
+        assert!(block != 0 && data != 0);
+        // (Other tests' copies are never dropped: those of memory that was
+        // where this is now.)
+        crate::lazy::forget_copies(block, block + LEN + 2 * PIECE);
+        crate::lazy::title_memory_private(block, LEN + 2 * PIECE);
+        (block, data)
+    }
+
+    fn protection(at: usize) -> u32 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        info.Protect
+    }
+
+    fn land(shadow: &Shadow, now: &[u8], blocks: std::ops::Range<usize>) {
+        let pieces: Vec<(usize, usize, usize)> =
+            blocks.map(|b| (b * PIECE, (b + 1) * PIECE, now.as_ptr() as usize + b * PIECE)).collect();
+        let mut notes = crate::land::Notes::default();
+        // SAFETY: the fetched bytes are `now`'s.
+        unsafe { shadow.land_card(&pieces, 0, &mut notes) };
+        notes.flush();
+    }
+
+    fn held(shadow: &Shadow) -> &[u8] {
+        // SAFETY: the copy's CPU side, `LEN` bytes.
+        unsafe { std::slice::from_raw_parts(shadow.data, LEN) }
+    }
+
+    fn ahead(shadow: &Shadow) -> usize {
+        let start = shadow.start as usize;
+        shadow.lazy_runs(start, start + LEN).map_or(0, |runs| LEN - runs.iter().map(|r| r.1 - r.0).sum::<usize>())
+    }
+
+    /// A landing leaves title memory as it was where the copy may hold the
+    /// card's bytes ahead of it; the title's read of such a page, and ours,
+    /// fault and see the card's bytes; a refresh does not read them; a page
+    /// the title wrote since the copy took it lands as before; a copy read
+    /// too often lands as before from then on, all of it put into title
+    /// memory first.
+    #[test]
+    fn a_lazy_landing_is_put_in_title_memory_when_the_cpu_reads_it() {
+        let (shadow, block) = lazy_copy(3);
+        let title = shadow.start as usize;
+        // The title wrote a byte of page 40 that the copy has not taken.
+        // SAFETY: inside the allocation.
+        unsafe { ((title + 40 * PAGE + 5) as *mut u8).write(0xEE) };
+        let mut now = held(&shadow).to_vec();
+        for (i, byte) in now.iter_mut().enumerate() {
+            if i % 512 == 7 {
+                *byte ^= 0x5A;
+            }
+        }
+        let before: Vec<u8> = held(&shadow).to_vec();
+        land(&shadow, &now, 0..LEN / PIECE);
+        assert!(shadow.lazy.load(Ordering::Relaxed) >= 2, "the copy is lazy");
+        assert_eq!(held(&shadow), &now[..], "the CPU's side holds the card's bytes");
+        // Page 40 landed as before: the title's byte and the card's.
+        let page40 = |i: usize| {
+            // SAFETY: inside the allocation, read-write.
+            unsafe { ((title + 40 * PAGE + i) as *const u8).read_volatile() }
+        };
+        assert_eq!(protection(title + 40 * PAGE), mem::PAGE_READWRITE);
+        assert_eq!(page40(5), 0xEE);
+        assert_eq!(page40(7), now[40 * PAGE + 7]);
+        assert_eq!(ahead(&shadow), LEN - PAGE, "every other page is ahead");
+        assert_eq!(protection(title), mem::PAGE_NOACCESS);
+
+        // A refresh of all of it reads no page ahead (and takes page 40,
+        // which then goes up).
+        shadow.copy(title, title + LEN);
+        assert_eq!(ahead(&shadow), LEN - PAGE);
+        assert_eq!(held(&shadow)[..40 * PAGE], now[..40 * PAGE]);
+        shadow.take_dirty();
+
+        // A second landing: into the copy alone, page 40 too now.
+        for byte in now.iter_mut().step_by(1000) {
+            *byte = byte.wrapping_add(1);
+        }
+        land(&shadow, &now, 0..LEN / PIECE);
+        assert_eq!(ahead(&shadow), LEN);
+        assert_eq!(held(&shadow), &now[..]);
+
+        // The title's read: the card's bytes, the page read-write again.
+        // SAFETY: inside the allocation; the fault is taken by the lazy copy.
+        let read = unsafe { ((title + 3 * PAGE + 1000) as *const u8).read_volatile() };
+        assert_eq!(read, now[3 * PAGE + 1000]);
+        assert_eq!(protection(title + 3 * PAGE), mem::PAGE_READWRITE);
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts((title + 3 * PAGE) as *const u8, PAGE) };
+        assert_eq!(page, &now[3 * PAGE..4 * PAGE]);
+        // A write lands the page first, then goes in.
+        // SAFETY: as above.
+        unsafe { ((title + 9 * PAGE + 4) as *mut u8).write_volatile(0x11) };
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts((title + 9 * PAGE) as *const u8, PAGE) };
+        assert_eq!(page[4], 0x11);
+        assert_eq!(page[..4], now[9 * PAGE..9 * PAGE + 4]);
+        assert_eq!(page[5..], now[9 * PAGE + 5..10 * PAGE]);
+        // Ours: a copy that faults, and a read asked through the kernel's way.
+        let mut got = vec![0u8; 2 * PAGE];
+        assert!(crate::host::read_into((title + 20 * PAGE + 100) as *const u8, &mut got));
+        assert_eq!(got, now[20 * PAGE + 100..22 * PAGE + 100]);
+        // Pages 3, 9, 20, 21 and 22 landed.
+        assert_eq!(ahead(&shadow), LEN - 5 * PAGE);
+        assert_ne!(before, now);
+
+        // Read too often: 64 more pages in this second turn it off.
+        // (More than enough: a second may have begun meanwhile, on a busy
+        // machine, and the count with it.)
+        for p in 50..250 {
+            // SAFETY: as above.
+            let read = unsafe { ((title + p * PAGE) as *const u8).read_volatile() };
+            assert_eq!(read, now[p * PAGE]);
+        }
+        land(&shadow, &now, 0..1);
+        assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1, "lands as before");
+        assert_eq!(ahead(&shadow), 0);
+        // SAFETY: inside the allocation, all of it read-write now.
+        let all = unsafe { std::slice::from_raw_parts(title as *const u8, LEN) };
+        for p in 0..LEN / PAGE {
+            assert_eq!(protection(title + p * PAGE), mem::PAGE_READWRITE, "page {p}");
+            if p != 9 && p != 40 {
+                assert_eq!(all[p * PAGE..(p + 1) * PAGE], now[p * PAGE..(p + 1) * PAGE], "page {p}");
+            }
+        }
+        crate::lazy::freed(block, 0);
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
+    }
+
+    /// Landings on the landing threads, blocks of one lazy copy at once,
+    /// while another thread reads pages of it (each fault waits for the
+    /// landing of its page, never for ever): what is read is never older
+    /// than the last landing done, and each landing done is all there. (No
+    /// refresh meanwhile: a refresh never takes ranges being landed.)
+    #[test]
+    fn lazy_landings_and_reads_on_several_threads() {
+        let (shadow, block) = lazy_copy(7);
+        let title = shadow.start as usize;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut seed = 0x9e37_79b9u64;
+                while !stop.load(Ordering::Relaxed) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let at = title + (seed as usize % (LEN / 8)) * 8;
+                    let landed = done.load(Ordering::Acquire);
+                    // SAFETY: inside the allocation; a fault is the lazy
+                    // copy's.
+                    let round = unsafe { (at as *const u32).read_volatile() };
+                    assert!(round >= landed, "{round} read after landing {landed} at {at:#x}");
+                    // (Few enough a second to stay lazy.)
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            // (Stops the reader on a panic too: the scope waits for it.)
+            struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            let mut now = vec![0u8; LEN];
+            for round in 1..120u32 {
+                for word in now.chunks_exact_mut(4) {
+                    word.copy_from_slice(&round.to_le_bytes());
+                }
+                let at = now.as_ptr() as usize;
+                crate::land::each(LEN / PIECE, &|b| {
+                    let mut notes = crate::land::Notes::default();
+                    let (lo, hi) = (b * PIECE, (b + 1) * PIECE);
+                    // SAFETY: the fetched bytes are `now`'s; each block once.
+                    unsafe { shadow.land_card(&[(lo, hi, at + lo)], 0, &mut notes) };
+                    notes.flush();
+                });
+                done.store(round, Ordering::Release);
+                if round < 60 {
+                    assert!(shadow.lazy.load(Ordering::Relaxed) >= 2, "lazy still at landing {round}");
+                }
+                // A page every other round in the first half (lazy all
+                // along), seven a round in the second (read too often then:
+                // as before).
+                let pages: Vec<usize> = match round {
+                    60.. => (round as usize % 37..LEN / PAGE).step_by(37).collect(),
+                    _ if round % 2 == 0 => vec![round as usize * 13 % (LEN / PAGE)],
+                    _ => Vec::new(),
+                };
+                for p in pages {
+                    // SAFETY: as above.
+                    let got = unsafe { ((title + p * PAGE + 4 * (round as usize % 1024)) as *const u32).read_volatile() };
+                    assert_eq!(got, round, "page {p} after landing {round}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(if round < 60 { 8 } else { 1 }));
+            }
+            assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1, "read too often in the end");
+            stop.store(true, Ordering::Relaxed);
+        });
+        crate::lazy::freed(block, 0);
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
+    }
+
+    /// What a lazy landing leaves behind is told as written to what else
+    /// reads the memory by the write journal (textures, descriptors: here a
+    /// tracker), though nothing wrote the memory; reading it then gets the
+    /// card's bytes.
+    #[test]
+    fn what_is_left_behind_is_told_as_written() {
+        let (shadow, block) = lazy_copy(9);
+        let title = shadow.start as usize;
+        let tracker = crate::watch::track(title, LEN, false).expect("write-watched memory");
+        // What the copy was made of, taken, by both.
+        tracker.take(title, title + LEN);
+        assert_eq!(tracker.take(title, title + LEN), vec![]);
+        assert_eq!(shadow.update(title, LEN), LEN);
+        // (Sent up, as before the next submission.)
+        shadow.take_dirty();
+        assert_eq!(shadow.update(title, LEN), 0);
+        let mut now = held(&shadow).to_vec();
+        for round in 0..3u8 {
+            now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x81 ^ round);
+            land(&shadow, &now, 0..3);
+            assert_eq!(ahead(&shadow), 3 * PIECE, "left behind");
+            let told = tracker.take(title, title + LEN);
+            assert!(told.iter().any(|&(a, b)| a <= title && title + 3 * PIECE <= b), "told {told:x?}, round {round}");
+            // The lazy copy is up to date with it: nothing to refresh.
+            assert_eq!(shadow.update(title, LEN), 0, "round {round}");
+            assert_eq!(held(&shadow)[..3 * PIECE], now[..3 * PIECE]);
+        }
+        // A block with pages ahead and one the title wrote, landed as before:
+        // the copy takes that page again (the kernel names it), and holds
+        // the title's byte beside the card's.
+        let page = PIECE + 2 * PAGE;
+        crate::lazy::land_range(title + page, PAGE);
+        // SAFETY: inside the allocation, read-write now.
+        unsafe { ((title + page + 5) as *mut u8).write_volatile(0xEE) };
+        now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x42);
+        land(&shadow, &now, 0..3);
+        assert_eq!(ahead(&shadow), 3 * PIECE - PAGE);
+        assert!(shadow.update(title, LEN) > 0, "the title's write is taken");
+        assert_eq!(held(&shadow)[page + 5], 0xEE);
+        assert_eq!(held(&shadow)[page + 64], now[page + 64]);
+        now[page + 5] = 0xEE;
+        let mut got = vec![0u8; 3 * PIECE];
+        crate::host::copy_mapped(got.as_mut_ptr(), title as *const u8, got.len(), false);
+        assert_eq!(got, now[..3 * PIECE]);
+        assert_eq!(ahead(&shadow), 0, "landed for the reader");
+        crate::lazy::freed(block, 0);
+    }
+
+    /// With `crate::lazy::fetch`: flagged pieces the card is left to hold
+    /// alone are not fetched; nothing of them goes up from the stale CPU
+    /// side; the title's read fetches them from the card (all of them), and
+    /// the copy lands as before from then on.
+    #[test]
+    fn what_the_card_alone_holds_is_fetched_when_read() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        assert!(crate::lazy::fetch::on());
+        let (block, _) = lazy_copy_memory();
+        let title = block + PIECE;
+        // The card's side and the CPU's, both mapped (the test writes the
+        // card's as shaders would).
+        let (Some((card, on_card)), Some((staging, data))) = (host.shared_buffer(LEN as u64), host.shared_buffer(LEN as u64)) else {
+            return;
+        };
+        for i in 0..LEN {
+            let byte = (i as u8).wrapping_mul(11);
+            // SAFETY: inside the allocation and the two mappings.
+            unsafe {
+                ((title + i) as *mut u8).write(byte);
+                data.add(i).write(byte);
+                on_card.add(i).write(byte);
+            }
+        }
+        let mut shadow = Shadow::new(card.clone(), data, 0, title as u64, LEN as u64);
+        shadow.card = Some(super::Card {
+            staging,
+            before: std::sync::Mutex::default(),
+            dirty: std::sync::Mutex::default(),
+            sent: std::sync::Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: LEN as u64,
+        });
+        let shadow = std::sync::Arc::new(shadow);
+        // Lazy from its first landing on.
+        land(&shadow, held(&shadow), 0..0);
+        assert!(shadow.lazy.load(Ordering::Relaxed) >= 2);
+        // Shaders wrote three blocks, the card alone has it.
+        let card_bytes = |i: usize| (i as u8).wrapping_mul(11) ^ 0x5A;
+        for i in 0..3 * PIECE {
+            // SAFETY: inside the card's mapping.
+            unsafe { on_card.add(i).write(card_bytes(i)) };
+        }
+        // Not to be left out: a block with title bytes still to go up.
+        shadow.card.as_ref().unwrap().dirty.lock().unwrap().push((3 * PIECE + 100, 3 * PIECE + 200));
+        // Nor one with bytes sent after what the card has run, even if
+        // queued ahead of every fetch still to merge; one with bytes the
+        // card has run is (the copy keeps the note of its first send, all
+        // of it, until it sends again).
+        crate::shadow::card_ran(1);
+        crate::shadow::relay_fetched(1 << 41);
+        *shadow.card.as_ref().unwrap().sent.lock().unwrap() = super::SentRuns::of(&[(0, LEN, 1), (3 * PIECE + PAGE + 8, 3 * PIECE + PAGE + 16, 1 << 40)]);
+        let mut claimed = Vec::new();
+        let mut fetched = Vec::new();
+        for b in 0..4 {
+            fetched.extend(shadow.claim_card_only(b * PIECE, (b + 1) * PIECE, &mut claimed));
+        }
+        assert_eq!(claimed.iter().map(|c| c.1).sum::<usize>(), 3 * PIECE + PIECE - 2 * PAGE, "{claimed:x?}");
+        assert_eq!(fetched, vec![(3 * PIECE, 3 * PIECE + 2 * PAGE)], "the pages with bytes the card may not have are fetched");
+        let mut notes = crate::land::Notes::default();
+        notes.ahead(&claimed, std::sync::Arc::as_ptr(&shadow));
+        notes.flush();
+        assert_eq!(protection(title), mem::PAGE_NOACCESS);
+        // Nothing of it is to go up: the CPU side is stale there (what
+        // would go up sees it, and has it come down first).
+        assert!(shadow.cards_in(&[(PIECE - 8, PIECE + 8)]) && shadow.cards_in(&[(0, LEN)]));
+        assert!(!shadow.cards_in(&[(3 * PIECE, 3 * PIECE + 2 * PAGE), (4 * PIECE, LEN)]));
+        assert_eq!(held(&shadow)[..3 * PIECE], (0..3 * PIECE).map(|i| (i as u8).wrapping_mul(11)).collect::<Vec<_>>()[..]);
+        // The title reads: everything the card alone held comes down.
+        // SAFETY: inside the allocation; the fault is the lazy copy's.
+        let read = unsafe { ((title + PIECE + 77) as *const u8).read_volatile() };
+        assert_eq!(read, card_bytes(PIECE + 77));
+        // SAFETY: inside the allocation, all of it read-write now.
+        let all = unsafe { std::slice::from_raw_parts(title as *const u8, 4 * PIECE) };
+        for i in (0..3 * PIECE).step_by(97) {
+            assert_eq!(all[i], card_bytes(i), "byte {i}");
+            assert_eq!(held(&shadow)[i], card_bytes(i), "the CPU side's byte {i}");
+        }
+        assert_eq!(protection(title + 2 * PIECE), mem::PAGE_READWRITE);
+        assert_eq!(ahead(&shadow), 0);
+        // As before from now on.
+        land(&shadow, held(&shadow), 0..0);
+        assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1);
+        crate::lazy::freed(block, 0);
+        // (Never counted with the copies: not dropped as one.)
+        std::mem::forget(shadow);
+    }
+
+    /// A copy in the card's memory with a card side of its own (mapped, for
+    /// the test to write as shaders would), title memory, CPU side and card
+    /// side all `byte(i)`, lazy; and the block and the card side's mapping.
+    fn card_copy(byte: impl Fn(usize) -> u8) -> Option<(std::sync::Arc<Shadow>, usize, usize)> {
+        let host = crate::host::host()?;
+        let (block, _) = lazy_copy_memory();
+        let title = block + PIECE;
+        let ((card, on_card), (staging, data)) = (host.shared_buffer(LEN as u64)?, host.shared_buffer(LEN as u64)?);
+        for i in 0..LEN {
+            // SAFETY: inside the allocation and the two mappings.
+            unsafe {
+                ((title + i) as *mut u8).write(byte(i));
+                data.add(i).write(byte(i));
+                on_card.add(i).write(byte(i));
+            }
+        }
+        let mut shadow = Shadow::new(card, data, 0, title as u64, LEN as u64);
+        shadow.card = Some(super::Card {
+            staging,
+            before: std::sync::Mutex::default(),
+            dirty: std::sync::Mutex::default(),
+            sent: std::sync::Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: LEN as u64,
+        });
+        let shadow = std::sync::Arc::new(shadow);
+        land(&shadow, held(&shadow), 0..0);
+        assert!(shadow.lazy.load(Ordering::Relaxed) >= 2);
+        Some((shadow, block, on_card as usize))
+    }
+
+    /// A page ahead made the card's alone by a claim just after a landing on
+    /// demand looked at it (`lazy::land_range`, between its look and its
+    /// lock): landed with the card's bytes, never the stale CPU side's.
+    #[test]
+    fn a_claim_beside_a_landing_on_demand_keeps_the_cards_bytes() {
+        assert!(crate::lazy::fetch::on());
+        let base = |i: usize| (i as u8).wrapping_mul(13);
+        let Some((shadow, block, on_card)) = card_copy(base) else {
+            return; // no host GPU
+        };
+        let title = shadow.start as usize;
+        // A lazy landing: the CPU side ahead of title memory.
+        let landed: Vec<u8> = (0..LEN).map(|i| base(i) ^ 0x11).collect();
+        land(&shadow, &landed, 0..1);
+        assert_eq!(ahead(&shadow), PIECE);
+        // Newer still on the card, which no fetch brought.
+        let card = |i: usize| base(i) ^ 0x22;
+        for i in 0..PIECE {
+            // SAFETY: inside the card side's mapping.
+            unsafe { ((on_card + i) as *mut u8).write(card(i)) };
+        }
+        let claiming = shadow.clone();
+        crate::lazy::GAP.with_borrow_mut(|gap| {
+            *gap = Some(Box::new(move || {
+                let mut claimed = Vec::new();
+                assert!(claiming.claim_card_only(0, PIECE, &mut claimed).is_empty());
+            }))
+        });
+        crate::lazy::land_range(title + 5 * PAGE, 8);
+        // SAFETY: inside the allocation, read-write now.
+        let all = unsafe { std::slice::from_raw_parts(title as *const u8, PIECE) };
+        assert_eq!(protection(title + 5 * PAGE), mem::PAGE_READWRITE);
+        for i in (0..PIECE).step_by(61) {
+            assert_eq!(all[i], card(i), "byte {i}");
+        }
+        crate::lazy::freed(block, 0);
+        std::mem::forget(shadow);
+    }
+
+    /// Bytes marked to go up over pages the card alone holds: those come
+    /// down first, and what goes up is the card's own.
+    #[test]
+    fn what_would_go_up_over_the_cards_pages_comes_down_first() {
+        let base = |i: usize| (i as u8).wrapping_mul(5);
+        let Some((shadow, block, on_card)) = card_copy(base) else {
+            return; // no host GPU
+        };
+        let card = |i: usize| base(i) ^ 0x33;
+        for i in 0..PIECE {
+            // SAFETY: inside the card side's mapping.
+            unsafe { ((on_card + i) as *mut u8).write(card(i)) };
+        }
+        let mut claimed = Vec::new();
+        assert!(shadow.claim_card_only(0, PIECE, &mut claimed).is_empty());
+        assert!(shadow.cards_in(&[(100, 200)]));
+        shadow.fetch_if_cards(&[(100, 200)]);
+        assert!(!shadow.cards_in(&[(0, LEN)]));
+        assert!((0..PIECE).step_by(31).all(|i| held(&shadow)[i] == card(i)), "the CPU side holds the card's bytes");
+        crate::lazy::freed(block, 0);
+        std::mem::forget(shadow);
+    }
+
+    /// Memory freed under a lazy copy keeps no page of ours inaccessible,
+    /// and the copy is lazy no more.
+    #[test]
+    fn freed_memory_keeps_no_page_ahead() {
+        let (shadow, block) = lazy_copy(5);
+        let title = shadow.start as usize;
+        let mut now = held(&shadow).to_vec();
+        now.iter_mut().step_by(300).for_each(|b| *b ^= 0xFF);
+        land(&shadow, &now, 0..4);
+        assert_eq!(ahead(&shadow), 4 * PIECE);
+        assert_eq!(protection(title + PAGE), mem::PAGE_NOACCESS);
+        crate::title_memory_freed(block, 0);
+        assert_eq!(ahead(&shadow), 0);
+        for p in 0..4 * PIECE / PAGE {
+            assert_eq!(protection(title + p * PAGE), mem::PAGE_READWRITE, "page {p}");
+        }
+        // Lands as before: into title memory.
+        now.iter_mut().step_by(301).for_each(|b| *b ^= 0x0F);
+        land(&shadow, &now, 0..1);
+        assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1);
+        // SAFETY: inside the allocation.
+        let page = unsafe { std::slice::from_raw_parts(title as *const u8, PIECE) };
+        assert!(page.iter().zip(&now).enumerate().all(|(i, (a, b))| i % 301 != 0 || a == b));
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
+    }
+}
+
+struct Entry {
+    end: u64,
+    shadow: Option<Arc<Shadow>>,
+}
+
+/// Title buffers by (start address, resource), with their copy once made.
+///
+/// Read by every view a draw names, on all recording threads at once, and
+/// written when a buffer comes, goes or gets its copy: readers share it.
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    // What threads remember of it ([`FOUND`]) is of before.
+    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// How often [`BUFFERS`] was taken to be changed.
+static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`BUFFERS_CHANGED`]: what [`find`] answers for an address in a title
+/// buffer holds while it stays.
+pub(crate) fn changes() -> u64 {
+    BUFFERS_CHANGED.load(Ordering::SeqCst)
+}
+
+/// Answers a thread remembers.
+const FOUND_MOST: usize = 1024;
+
+/// An ask (address, bytes), the count of changes it was answered at, and the
+/// answer.
+type Found = (u64, u64, u64, std::sync::Weak<Shadow>);
+
+thread_local! {
+    /// The last answers of [`lookup`] out of [`BUFFERS`], by a hash of the
+    /// ask: the same buffers are asked about draw after draw, from five
+    /// threads, each time through the map's lock and a dozen of its nodes
+    /// (7 % of the recording threads' time, profile waits-1).
+    static FOUND: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`FOUND`] is kept (`VICTORY_QUICK_FIND=0`: not).
+fn quick_find() -> bool {
+    crate::toggled!("VICTORY_QUICK_FIND")
+}
+
+fn found_at(address: u64, len: u64) -> usize {
+    let h = (address ^ len.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 54) as usize % FOUND_MOST
+}
+
+/// What this thread remembers of an ask, if nothing changed since.
+fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let shadow = FOUND.with(|f| {
+        let f = f.borrow();
+        let (a, n, at, shadow) = f.get(found_at(address, len))?;
+        ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+    })?;
+    // Whoever takes the map to let a copy go that nobody holds finds it held
+    // now, or had counted before: then it is not handed out.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+}
+
+/// Remembers an answer given while `changed` was the count.
+fn remember(address: u64, len: u64, changed: u64, shadow: &Arc<Shadow>) {
+    FOUND.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_empty() {
+            f.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        f[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A title buffer exists at `start` (`len` bytes).
+pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    buffers().insert(
+        (start, resource),
+        Entry {
+            end: start + len,
+            shadow: None,
+        },
+    );
+}
+
+/// The title released it; lists that still hold its copy keep it alive.
+pub(crate) fn unregister(resource: usize, start: u64) {
+    buffers().remove(&(start, resource));
+}
+
+/// The title buffer holding `address`, as (start, length), without making
+/// its copy (diagnostics: which buffer a dropped program's root view names).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end > address)
+        .map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// Title memory `[at, at + len)` is about to show something else or be
+/// given up: what is in place there (`crate::inplace`) is taken out of the
+/// tables, so that the next ask makes a copy or opens the memory anew, and
+/// goes when no list and no slot holds it any more. Returns how many.
+pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+    let end = at.saturating_add(len);
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, u64)> = map
+            .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
+            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+            .map(|(key, _)| *key)
+            .collect();
+        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+    }
+    {
+        // As `lookup` finds a buffer: among the 256 that start below.
+        let mut map = buffers();
+        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+                gone.extend(entry.shadow.take());
+            }
+        }
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    n
+}
+
+/// For the in-place census (`crate::inplace`): the title buffers (start,
+/// bytes, false) and the windows outside buffers that have a copy (start,
+/// bytes, true).
+pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
+    let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    spans
+}
+
+/// The copy of the innermost title buffer holding `[address, address +
+/// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
+/// (a root view: the caller reads on to the copy's end).
+pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    lookup(address, len, false)
+}
+
+/// As [`find`], for an ask that is done with the copy when its list has
+/// run (a draw's vertex and index buffers, indirect arguments): outside
+/// buffer objects it takes a window that is there already and holds the
+/// range ([`holder`]), and makes one of its own only if none does.
+///
+/// [`find`] names a window by the ask alone, which a descriptor slot needs
+/// (the slot shows the window its view found when it was made, and the
+/// pass that brings it up to date must find the same one). A draw needs no
+/// such thing: it binds the copy it found and brings that copy up to date.
+/// Named by the ask alone, every draw's range was a window of its own
+/// wherever the windows are cut finer than 4 MiB: draws that bind
+/// different ranges of the same memory then each copied their range, and
+/// windows nothing asked for again for ten seconds were let go and made
+/// (and copied) anew. Run 71, on a 256 KiB grid: 350 MB copied per frame
+/// against 120 MB, 7,087 write-watch askings against 2,600, and 5,263
+/// windows (4.5 GB) let go in two minutes against 393 in a whole run.
+pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // With whole windows (the default) there is one window to a cell and
+    // nothing to choose: exactly `find`.
+    if !fine() {
+        return find(address, len);
+    }
+    lookup(address, len, true)
+}
+
+/// Diagnostics (`crate::stalldump`): the copy that holds `[address, address +
+/// len)`, if one is made: a title buffer's ([`peek`]), else the widest window
+/// outside buffers that holds it. Nothing is made.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn peek_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if let Some(copy) = peek(address, len) {
+        return Some(copy);
+    }
+    let end = address.checked_add(len.max(1))?;
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    // Of the windows that begin at or below the ask, those that can reach
+    // its end ([`LOOSE_LONGEST`]): every window was looked at, for every
+    // view of every noted draw (7 % of the list threads' time in a run).
+    let key = holder_within(&loose, address, end, LOOSE_LONGEST.load(Ordering::Relaxed))?;
+    loose.get(&key).cloned()
+}
+
+/// [`holder`] of the windows of `map` (none longer than `longest`): only
+/// those that begin where a window of that length could reach `end`.
+#[cfg(any(test, feature = "diagnostics"))]
+fn holder_within<T>(map: &BTreeMap<(u64, u64), T>, address: u64, end: u64, longest: u64) -> Option<(u64, u64)> {
+    let lowest = end.saturating_sub(longest);
+    if lowest > address {
+        return None;
+    }
+    holder(map.range((lowest, 0)..=(address, u64::MAX)).map(|(k, _)| *k), address, end)
+}
+
+/// The copy [`find`] gives for a range inside a title buffer, if it was made.
+pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    // (An answer of `lookup` this thread remembers is this one's too.)
+    let quick = quick_find();
+    if quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
+    let end = address.checked_add(len.max(1))?;
+    let map = buffers_read();
+    let shadow = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.as_ref())?;
+    if quick {
+        // (Nobody changes the map while this lock is held.)
+        remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+    }
+    Some(shadow.clone())
+}
+
+fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let quick = quick_find();
+    if quick && let Some(shadow) = found(address, len) {
+        return Some(shadow);
+    }
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers_read();
+        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+            // The copy is made already (nearly always).
+            Some((_, Entry { shadow: Some(shadow), .. })) => {
+                if quick {
+                    // (Nobody changes the map while this lock is held.)
+                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                }
+                return Some(shadow.clone());
+            }
+            Some(_) => {}
+            None => {
+                drop(map);
+                return loose(address, end, len <= 1, any);
+            }
+        }
+    }
+    let mut map = buffers();
+    let key = map
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .find(|(_, e)| e.end >= end)
+        .map(|(k, _)| *k);
+    let Some(key) = key else {
+        drop(map);
+        return loose(address, end, len <= 1, any);
+    };
+    let entry = map.get_mut(&key)?;
+    if entry.shadow.is_none() {
+        let len = entry.end - key.0;
+        // Rounded up so that views ending in the buffer's last 256 bytes fit.
+        // Shaders write some buffers (unordered access), so not upload memory.
+        let size = len.next_multiple_of(1 << 16);
+        // In place, if asked for and the memory can be opened
+        // (`crate::inplace::place_for`): the buffer is the title's own
+        // memory. Not the big ones `cards` puts in the card's memory: those
+        // are read too often to stay in the PC's.
+        let big = cards() && (size >= card_limits().0 || card_all());
+        // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
+        // title's 32-bit graphics heap in place, big or not.
+        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
+        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
+        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
+        // memory that the CPU maps, no CPU's side, nothing sent, and what
+        // shaders write stays there ([`wc_bar`]).
+        if wc_bar(len)
+            && is_write_combined(key.0, len)
+            && let Some((buffer, data)) = wc_mapped_for(size)
+        {
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
+            });
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                card_va = format_args!("[{gpu:#x}, {:#x})", gpu + size),
+                "a write-combined buffer's host copy is in card memory the CPU maps"
+            );
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            *shadow.wc.get_mut() = 2;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
+        let (buffer, data) = host()?.shared_buffer(size)?;
+        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        // A big one, with `cards`: shaders get a buffer in the card's own
+        // memory, and the one just made is the CPU's side.
+        let (buffer, card) = match card_for(size) {
+            Some(on_card) => {
+                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                // The card-side and CPU-side buffers' GPU addresses and
+                // size: a fault address (vkd3d-proton's `VKD3D_CONFIG=fault`
+                // report and its NEAR-FAULT lines) is matched to them.
+                // SAFETY: live buffers.
+                let (card_va, cpu_va) = unsafe { (on_card.GetGPUVirtualAddress(), buffer.GetGPUVirtualAddress()) };
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    size = format_args!("{size:#x}"),
+                    card_va = format_args!("[{card_va:#x}, {:#x})", card_va + size),
+                    cpu_va = format_args!("[{cpu_va:#x}, {:#x})", cpu_va + size),
+                    "a buffer's host copy is in the card's memory"
+                );
+                let card = Card {
+                    staging: buffer,
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                    size,
+                };
+                (on_card, Some(card))
+            }
+            None => (buffer, None),
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        if len >= 16 << 20 {
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                va = format_args!("[{gpu:#x}, {:#x})", gpu + size),
+                "large buffer copied to the host"
+            );
+        } else {
+            tracing::debug!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "buffer copied to the host"
+            );
+        }
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.card = card;
+        let shadow = Arc::new(shadow);
+        if shadow.card.is_some() {
+            carded(&shadow);
+        }
+        entry.shadow = Some(shadow);
+    }
+    entry.shadow.clone()
+}
+
+/// Titles also use memory outside any buffer object as GPU memory (
+/// the title's interface vertices, from its own allocator). Such memory
+/// gets copies of the aligned windows it touches.
+/// A window nothing names any more is let go ([`let_go_idle`]).
+/// shortcut: a window is 4 MiB however little of it is read (the memory
+/// line says how much was ever asked for, and how much was ever copied);
+/// [`window`] cuts the windows of asks that give a length on a finer grid.
+const WINDOW: u64 = 4 << 20;
+
+/// The grid the windows of asks with a length are cut on, in bytes: 4 MiB
+/// unless `VICTORY_WINDOW_KB` names a smaller power of two (64 at least).
+/// A window is the PC's memory, all of it, however little of it is read:
+/// 803 windows held 3.3 GB in run 60's gameplay, and all that was ever
+/// asked for in them lay within 1.6 GB. On a grid of 1 MiB or 256 KiB a
+/// window ends nearer to what is read. An ask without a length keeps the
+/// 4 MiB grid whatever is set: a root view reads from its address to its
+/// window's end ([`reach`] past the cell), and mesh streams bound that way reach megabytes.
+/// shortcut: the default stays 4 MiB until a run with the memory line's
+/// window counts has shown what the finer grids give; the same memory
+/// asked for with different ranges then lies in more than one window.
+fn window() -> u64 {
+    static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRID.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        grid(kb)
+    })
+}
+
+/// The window grid in bytes for a setting in KiB: a power of two from
+/// 64 KiB to 4 MiB, 4 MiB for anything else.
+fn grid(kb: Option<u64>) -> u64 {
+    match kb {
+        Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
+        _ => WINDOW,
+    }
+}
+
+/// What an ask without a length can read past the end of its 4 MiB cell,
+/// in bytes: nothing (as before) unless `VICTORY_WINDOW_REACH_KB` names a
+/// multiple of 64, 4096 at the most (upstream's default is 2048).
+/// Off by default here: every window of such an ask grows by the reach,
+/// half again at 2 MiB, and the next cell's first bytes are then held (and
+/// copied) twice, in its own window and in the reach of the one below.
+/// A root view has no length: the console reads from its address as far as
+/// the program goes. The title binds each mesh's vertex block that way, and
+/// the block's streams lie megabytes apart (positions, then normals, texture
+/// coordinates, part numbers). A window that ended with the cell cut off
+/// every block that began near the cell's end: what lay past it read zeros,
+/// so a vehicle's body came out with triangles drawn to its origin and no
+/// normals or texture coordinates. (One captured frame: 3,613 such views, 4
+/// with a stream that began past its window; a van's block of 1.1 MB began
+/// 128 KiB below the line.)
+/// shortcut: a block longer than this that begins nearer than its length to
+/// the line is still cut off; the longest stream offset seen is 2.4 MB. The
+/// whole next cell would hold them all and makes every such window 8 MiB.
+fn reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WINDOW_REACH_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        reach_of(kb)
+    })
+}
+
+/// The reach in bytes for a setting in KiB: a multiple of 64 KiB up to
+/// 4 MiB, nothing for anything else.
+fn reach_of(kb: Option<u64>) -> u64 {
+    match kb {
+        Some(kb) if kb % 64 == 0 && kb <= 4096 => kb << 10,
+        _ => 0,
+    }
+}
+
+/// The window (start, bytes) of an ask without a length at `address`: its
+/// 4 MiB cell and `reach` bytes of the next ([`reach`]).
+fn unsized_window(address: u64, reach: u64) -> (u64, u64) {
+    (address & !(WINDOW - 1), WINDOW + reach)
+}
+
+/// The window an ask names. An ask without a length names its cell's long
+/// window ([`unsized_window`]); so does an ask with a length whose window on
+/// `grid` is that very cell, so that a cell's memory is held once whoever
+/// asks (two windows of one cell are two copies of its memory). Other asks
+/// with a length (cut finer than a cell, or over more than one) name the
+/// window they did.
+fn named_window(address: u64, end: u64, unsized_ask: bool, grid: u64, reach: u64) -> (u64, u64) {
+    let long = unsized_window(address, reach);
+    if unsized_ask {
+        return long;
+    }
+    let sized = window_of(address, end, grid);
+    if sized == (long.0, WINDOW) { long } else { sized }
+}
+
+/// The window (start, bytes) of title memory for an ask of `[address,
+/// end)` on a grid of `grid` bytes.
+fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
+    let start = address & !(grid - 1);
+    (start, end.next_multiple_of(grid) - start)
+}
+
+/// Whether the window of an ask without a length begins at the ask instead
+/// of at the 4 MiB line below it. Such an ask (a root view) reads from its
+/// address to the end of its 4 MiB cell and [`reach`] on; what lies below the lowest
+/// address ever asked for in the cell is memory the host zeroed and nothing
+/// reads (513 of run 65's 782 windows were asked for that way, 2,052 MB;
+/// of all windows' 3,236 MB, 1,988 MB were ever copied). With this on, the
+/// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
+/// lower in the cell later makes a longer tail, which every ask from then
+/// on takes, and the shorter one goes when nothing holds it any more.
+/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// host buffer than the shorter one: what was bound to the shorter stays
+/// right only because every list brings up to date the copy it bound
+/// (`draw.rs` keeps a root view's copy with its slot). It pays only
+/// together with `VICTORY_WINDOW_KB` below 4096: on the 4 MiB grid an ask
+/// with a length in the same cell makes the whole cell's window, and the
+/// tail is that.
+fn tails() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+}
+
+/// Tails begin on multiples of this. A longer tail is a new host buffer,
+/// filled from title memory from its first byte to its last: begun on the
+/// 64 KiB page of each ask, a cell whose asks came from the top down made
+/// up to 63 of them, one after the other (part of run 71's copies). On
+/// this step it is 15 at most, and a tail holds up to 192 KiB it did not
+/// need.
+const TAIL_STEP: u64 = 256 << 10;
+
+/// The window (start, bytes) a tail ask at `address` makes: from the ask's
+/// step ([`TAIL_STEP`]) to the end of its 4 MiB cell and `reach` bytes on
+/// ([`reach`]).
+fn tail_of(address: u64, end: u64, reach: u64) -> (u64, u64) {
+    let (cell, len) = window_of(address, end, WINDOW);
+    let start = address & !(TAIL_STEP - 1);
+    (start, cell + len + reach - start)
+}
+
+/// Of `windows` (start, bytes), the one an ask of `[address, end)` that
+/// may take any window takes ([`find_any`]): the longest that holds the
+/// whole range.
+fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> Option<(u64, u64)> {
+    windows
+        .filter(|&(start, bytes)| start <= address && start + bytes >= end)
+        .max_by_key(|&(start, bytes)| (bytes, std::cmp::Reverse(start)))
+}
+
+/// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
+/// tails): only then is there more than one window to choose from.
+fn fine() -> bool {
+    tails() || window() < WINDOW
+}
+
+/// For the memory line: the bytes of title memory the windows alive lie
+/// over (each byte once), beside the windows' own bytes in
+/// [`memory`]: the difference is memory that is in more than one window,
+/// which is copied once for each.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_cover() -> u64 {
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    cover(loose.keys().copied())
+}
+
+/// The bytes `windows` (start, bytes; in order of start) lie over, each
+/// byte once.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
+    let (mut covered, mut reached) = (0, 0);
+    for (start, bytes) in windows {
+        let end = start + bytes;
+        if end > reached {
+            covered += end - start.max(reached);
+            reached = end;
+        }
+    }
+    covered
+}
+
+/// Of `windows` (start, bytes; in order), the longest tail a tail ask at
+/// `address` can take: the first that begins in the ask's cell at or below
+/// the ask's page and ends where the cell ends.
+fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64, reach: u64) -> Option<(u64, u64)> {
+    let (cell, len) = window_of(address, end, WINDOW);
+    let step = address & !(TAIL_STEP - 1);
+    windows
+        .filter(|&(start, bytes)| start >= cell && start <= step && start + bytes == cell + len + reach)
+        .min()
+}
+
+/// Whether `[address, address + len)` lies in one title buffer.
+pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
+    let end = address.checked_add(len)?;
+    let map = buffers_read();
+    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
+    found.map(|(k, e)| (k.0, e.end - k.0))
+}
+
+/// Whether a title buffer of at most `most` bytes lies in `[address, address
+/// + len)`, all of it or in part.
+pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
+    let map = buffers_read();
+    map.range((address.saturating_sub(most), 0)..(address + len, 0))
+        .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
+}
+
+/// A copy of the memory `[start, start + len)` (an arena of
+/// [`crate::memory`]'s, its directory, title memory around a small buffer)
+/// for the programs that find memory by address, on the card: the structures
+/// rays are traced through, read with every step of every ray.
+///
+/// What shaders write there by address is not brought back, so the copy is
+/// the only place that has it. The CPU's side holds the bytes as they were
+/// last taken, and only dwords that changed since go up.
+pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let host = host()?;
+    if !cards() || !host.card_ready() {
+        return None;
+    }
+    // At most so much on the card's own memory (4 GiB unless
+    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
+    // that the side shaders see is in the PC's memory.
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let most = *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        mb.unwrap_or(4096) << 20
+    });
+    // (And with room left for the render targets still to come:
+    // `crate::resource::by_address_room`.)
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| crate::resource::by_address_room(budget, used, len));
+    let (staging, data) = host.shared_buffer(len)?;
+    let apart = arenas_apart();
+    let on_card = if apart {
+        // Alive bytes against their own most ([`arenas_apart`]).
+        if room && take_under(&ARENA_CARD_BYTES, len, arena_card_most()) {
+            let made = host.uav_buffer(len);
+            if made.is_none() {
+                ARENA_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+            }
+            made
+        } else {
+            None
+        }
+    } else if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+        host.uav_buffer(len)
+    } else {
+        None
+    };
+    let arena = match (apart, on_card.is_some()) {
+        (false, _) => Arena::No,
+        (true, true) => Arena::OnCard,
+        (true, false) => Arena::Spilled,
+    };
+    if arena == Arena::Spilled {
+        ARENA_SPILLED_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
+    // Counted by where it lies: `WINDOW_CARD_BYTES` below takes both.
+    let place = usize::from(on_card.is_none());
+    BY_ADDRESS[2 * place].fetch_add(1, Ordering::Relaxed);
+    BY_ADDRESS[2 * place + 1].fetch_add(len, Ordering::Relaxed);
+    let buffer = match on_card {
+        Some(buffer) => buffer,
+        None => host.shared_buffer(len)?.0,
+    };
+    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
+    // (Counted down with the windows' on the card when it goes, unless
+    // counted apart.)
+    if arena == Arena::No {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.arena = arena;
+    shadow.window = true;
+    shadow.changes_only.store(true, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging,
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
+    Some(shadow)
+}
+
+/// Title memory by address made since the start ([`by_address`]): with its
+/// shaders' side in the card's own memory, how many and their bytes; then
+/// in the PC's memory, where every access of a shader crosses the bus.
+static BY_ADDRESS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Copies of title memory outside buffers, by (start, length).
+static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// The longest window ever put into [`LOOSE`] (never lowered, so always at
+/// least the longest there): a window that holds an ask begins at most
+/// that far below the ask's end.
+static LOOSE_LONGEST: AtomicU64 = AtomicU64::new(0);
+
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let (cell, _) = window_of(address, end, WINDOW);
+    let named = named_window(address, end, unsized_ask, window(), reach());
+    // Under the lock, with the handing out: see `let_go_idle`.
+    let note = |shadow: &Shadow| {
+        // (Read first: the lines are shared by all recording threads.)
+        let now = crate::host::moment();
+        if shadow.used.load(Ordering::Relaxed) != now {
+            shadow.used.store(now, Ordering::Relaxed);
+        }
+        if shadow.asked[0].load(Ordering::Relaxed) > address {
+            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        }
+        if shadow.asked[1].load(Ordering::Relaxed) < end {
+            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+        }
+        if unsized_ask {
+            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    // The window is there already (nearly always): readers share the lock.
+    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&named) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    }
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let (start, len) = if unsized_ask && tails() {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+    } else if any && fine() && !unsized_ask {
+        // The windows that begin in the ask's cell at or below the ask (one
+        // that begins in a cell below and reaches this far is passed over:
+        // the ask then makes its own).
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        holder(there, address, end).unwrap_or(named)
+    } else {
+        named
+    };
+    if let Some(shadow) = map.get(&(start, len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    // In place, if asked for and the window's memory can be opened: the
+    // window is the title's own memory, with nothing to copy.
+    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        LOOSE_LONGEST.fetch_max(len, Ordering::Relaxed);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    // One buffer in the card's memory, filled by the CPU through the bus.
+    if let Some((buffer, data)) = window_mapped_for(len) {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+        shadow.window = true;
+        shadow.mapped = true;
+        let shadow = Arc::new(shadow);
+        note(&shadow);
+        LOOSE_LONGEST.fetch_max(len, Ordering::Relaxed);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    let (buffer, data) = host()?.shared_buffer(len)?;
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    // With room for windows on the card (`window_card_most`): shaders get a
+    // buffer there, and the one just made is the CPU's side.
+    let (buffer, card) = match window_card_for(len) {
+        Some(on_card) => {
+            window_made(0, len);
+            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: std::sync::OnceLock::new(),
+                size: len,
+            };
+            (on_card, Some(card))
+        }
+        None => {
+            window_made(1, len);
+            (buffer, None)
+        }
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    tracing::debug!(
+        start = format_args!("{start:#x}"),
+        len,
+        "loose memory copied to the host"
+    );
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        carded(&shadow);
+    }
+    note(&shadow);
+    LOOSE_LONGEST.fetch_max(len, Ordering::Relaxed);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+// The copies of single views' bytes: looked up under a read lock, made
+// outside every lock, the idle ones looked for now and then, and, with
+// `VICTORY_EXACT_POOL_MB`, their buffers kept for the next ones (VIctory-NVIDIA
+// PR #181). Before: one mutex for every lookup, the buffer made under it,
+// and every copy kept looked at on each miss once 256 were kept.
+
+/// Minimum bucket size for recycled [`exact`] buffers: D3D12 committed
+/// resources already align to 64 KiB in virtual and physical memory, so
+/// rounding small views up lets all views up to 64 KiB share one bucket at no
+/// extra RAM cost.
+const EXACT_MIN_ALLOC: u64 = 64 << 10;
+/// Largest view length [`exact`] accepts.
+const EXACT_MOST: u64 = 64 << 20;
+/// Cached exact views before throttled pruning begins.
+const EXACT_MANY: usize = 256;
+/// Frames an unreferenced exact view stays cached before moving to quarantine.
+const EXACT_IDLE_FRAMES: u64 = 2;
+/// Additional frames an evicted exact buffer stays in quarantine before reuse
+/// (on top of waiting for all GPU submissions started or queued at eviction).
+const EXACT_QUARANTINE_FRAMES: u64 = 2;
+
+/// Power-of-two host allocation size for a pooled [`exact`] view of `len` bytes.
+fn exact_bucket(len: u64) -> u64 {
+    len.max(EXACT_MIN_ALLOC).next_power_of_two().min(EXACT_MOST)
+}
+
+/// Host allocation size [`exact`] uses for `len` bytes under the current
+/// pooling policy (`exact_bucket(len)` when pooled, `len.next_multiple_of(256)`
+/// when `VICTORY_EXACT_POOL_MB=0`).
+#[cfg(test)]
+pub(crate) fn exact_alloc_size(len: u64) -> u64 {
+    if exact_pool_limit() > 0 {
+        exact_bucket(len)
+    } else {
+        len.next_multiple_of(256)
+    }
+}
+
+/// Byte budget for quarantined + ready recycled buffers in [`exact`]
+/// (`VICTORY_EXACT_POOL_MB=<MiB>`). Unset or `0`: no pooling and no bucket
+/// rounding, every copy gets a buffer of its own size, made when asked for
+/// and let go when idle, as before. (Upstream pools 256 or 320 MiB unless
+/// told otherwise. Here it is off until a run shows copies made by the
+/// hundred a frame, [`exact_line`]: a buffer used again rests on the
+/// quarantine being long enough, and a wrong one shows as wrong constants.)
+fn exact_pool_limit_from(override_mb: Option<u64>) -> u64 {
+    override_mb.map_or(0, |mb| mb.saturating_mul(1 << 20))
+}
+
+fn exact_pool_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let asked = std::env::var("VICTORY_EXACT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        exact_pool_limit_from(asked)
+    })
+}
+
+/// An evicted buffer waiting for both frame lag and GPU submission retirement
+/// before re-entering the ready pool.
+struct Quarantined<B> {
+    evicted_frame: u64,
+    retired_sub: u64,
+    bucket: u64,
+    item: B,
+}
+
+/// Quarantined and ready-to-reuse buffers for [`exact`], bounded by a byte
+/// budget across both stages.
+struct ExactPool<B> {
+    quarantine: std::collections::VecDeque<Quarantined<B>>,
+    ready: BTreeMap<u64, Vec<B>>,
+    bytes: u64,
+}
+
+impl<B> ExactPool<B> {
+    const fn new() -> Self {
+        Self {
+            quarantine: std::collections::VecDeque::new(),
+            ready: BTreeMap::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Moves quarantined buffers whose frame quarantine AND GPU submissions
+    /// have both completed into the ready pool.
+    fn graduate(&mut self, now_frame: u64, finished_sub: u64) {
+        while let Some(front) = self.quarantine.front() {
+            if now_frame < front.evicted_frame.saturating_add(EXACT_QUARANTINE_FRAMES)
+                || finished_sub < front.retired_sub
+            {
+                break;
+            }
+            if let Some(done) = self.quarantine.pop_front() {
+                self.ready.entry(done.bucket).or_default().push(done.item);
+            }
+        }
+    }
+
+    /// Places a newly evicted buffer into quarantine if `limit` allows; returns
+    /// `Err(item)` if the pool is at capacity (caller must retire it).
+    fn push_quarantine(
+        &mut self,
+        evicted_frame: u64,
+        retired_sub: u64,
+        bucket: u64,
+        item: B,
+        limit: u64,
+    ) -> Result<(), B> {
+        if self.bytes.saturating_add(bucket) > limit {
+            return Err(item);
+        }
+        self.bytes += bucket;
+        self.quarantine.push_back(Quarantined {
+            evicted_frame,
+            retired_sub,
+            bucket,
+            item,
+        });
+        Ok(())
+    }
+
+    /// Returns a buffer that was never exposed to any GPU command (e.g. lost an
+    /// insert race) directly to the ready pool if `limit` allows.
+    fn push_ready(&mut self, bucket: u64, item: B, limit: u64) -> Result<(), B> {
+        if self.bytes.saturating_add(bucket) > limit {
+            return Err(item);
+        }
+        self.bytes += bucket;
+        self.ready.entry(bucket).or_default().push(item);
+        Ok(())
+    }
+
+    /// Pops a ready buffer of exact `bucket` bytes after graduating eligible
+    /// quarantined entries.
+    fn pop_ready(&mut self, bucket: u64, now_frame: u64, finished_sub: u64) -> Option<B> {
+        self.graduate(now_frame, finished_sub);
+        let item = self.ready.get_mut(&bucket).and_then(Vec::pop)?;
+        self.bytes = self.bytes.saturating_sub(bucket);
+        Some(item)
+    }
+
+    /// Drains all already-retired ready buffers (used under host memory
+    /// pressure), leaving still-quarantined entries safely untouched.
+    fn drain_ready(&mut self) -> Vec<B> {
+        let mut drained = Vec::new();
+        for (bucket, items) in std::mem::take(&mut self.ready) {
+            self.bytes = self.bytes.saturating_sub(bucket.saturating_mul(items.len() as u64));
+            drained.extend(items);
+        }
+        drained
+    }
+
+    fn quarantined_count(&self) -> usize {
+        self.quarantine.len()
+    }
+}
+
+/// Persistently mapped host buffer held inside [`ExactPool`].
+struct RecycledBuffer {
+    buffer: ID3D12Resource,
+    /// Persistent CPU write-back mapping of `buffer`, valid while `buffer` lives.
+    data: usize,
+    /// Upper bound of bytes previously touched in this buffer (`<= bucket`),
+    /// zeroed before the buffer is handed out for a new view.
+    dirty_len: u64,
+}
+
+/// Resets `pruning` to `false` even if a sweep unwinds.
+struct PruneGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for PruneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Tuning knobs for an [`ExactStore`] lookup.
+#[derive(Clone, Copy)]
+struct ExactPolicy {
+    many: usize,
+    pool_limit: u64,
+    count_global: bool,
+}
+
+/// Lock-stratified cache and quarantined buffer pool for [`exact`]:
+/// - Read hits take only `map.read()` (no serialization across list threads).
+/// - `map` and `pool` are never held simultaneously (deadlock-free).
+/// - D3D12 buffer creation (`shared_buffer`) and overflow retirement run
+///   outside every lock.
+/// - GPU retirement watermarks are sampled after evicting entries from `map`,
+///   so submissions started before eviction cannot race past quarantine.
+struct ExactStore {
+    map: RwLock<BTreeMap<(u64, u64), (Arc<Shadow>, AtomicU64)>>,
+    pool: Mutex<ExactPool<RecycledBuffer>>,
+    count: std::sync::atomic::AtomicUsize,
+    tick: AtomicU64,
+    next_prune: AtomicU64,
+    pruning: std::sync::atomic::AtomicBool,
+    /// `[asked, newly_allocated, recycled_from_pool]` since the last frame line.
+    stats: [AtomicU64; 3],
+}
+
+impl ExactStore {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(BTreeMap::new()),
+            pool: Mutex::new(ExactPool::new()),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            tick: AtomicU64::new(0),
+            next_prune: AtomicU64::new(0),
+            pruning: std::sync::atomic::AtomicBool::new(false),
+            stats: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    /// Evicts idle, unreferenced entries from `map` (at most one thread at a
+    /// time, throttled by `next_prune`), sampling the GPU retirement watermark
+    /// after removal so submissions begun before eviction are covered, then
+    /// moving entries into quarantine up to `policy.pool_limit` and retiring
+    /// any overflow outside all locks.
+    fn maybe_prune(
+        &self,
+        now_tick: u64,
+        now_frame: u64,
+        policy: ExactPolicy,
+        sample_retired: impl FnOnce() -> u64,
+    ) {
+        if self.count.load(Ordering::Relaxed) < policy.many
+            || now_tick < self.next_prune.load(Ordering::Relaxed)
+            || self
+                .pruning
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let _guard = PruneGuard(&self.pruning);
+        let dead: Vec<Arc<Shadow>> = {
+            let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            if map.len() < policy.many {
+                self.count.store(map.len(), Ordering::Relaxed);
+                return;
+            }
+            let keys: Vec<(u64, u64)> = map
+                .iter()
+                .filter_map(|(&key, (shadow, last_frame))| {
+                    let idle = now_frame
+                        >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
+                    (idle
+                        && Arc::strong_count(shadow) == 1
+                        && crate::host::references(&shadow.buffer) == 1)
+                        .then_some(key)
+                })
+                .collect();
+            let mut removed = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some((shadow, _)) = map.remove(&key) {
+                    removed.push(shadow);
+                }
+            }
+            let remaining = map.len();
+            self.count.store(remaining, Ordering::Relaxed);
+            let step = (remaining as u64 / 2).max(policy.many as u64);
+            self.next_prune.store(now_tick.saturating_add(step), Ordering::Relaxed);
+            removed
+        };
+        if dead.is_empty() {
+            return;
+        }
+        // Sample after `map.remove` + write-lock release so no lookup can hand
+        // out any entry in `dead` again and any submission begun in between is
+        // included in `retired_sub`.
+        let retired_sub = sample_retired();
+        let mut to_retire: Vec<Arc<Shadow>> = Vec::new();
+        if policy.pool_limit > 0 {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for shadow in dead {
+                let bucket = exact_bucket(shadow.len);
+                let dirty_len = shadow.len.next_multiple_of(256).min(bucket);
+                if pool.bytes.saturating_add(bucket) <= policy.pool_limit {
+                    let recycled = RecycledBuffer {
+                        buffer: shadow.buffer.clone(),
+                        data: shadow.data as usize,
+                        dirty_len,
+                    };
+                    drop(shadow);
+                    let _ = pool.push_quarantine(
+                        now_frame,
+                        retired_sub,
+                        bucket,
+                        recycled,
+                        policy.pool_limit,
+                    );
+                } else {
+                    to_retire.push(shadow);
+                }
+            }
+        } else {
+            to_retire = dead;
+        }
+        for shadow in to_retire {
+            crate::host::retire(shadow);
+        }
+    }
+
+    fn get_or_create(
+        &self,
+        address: u64,
+        len: u64,
+        now_frame: u64,
+        policy: ExactPolicy,
+        sample_retired: impl FnOnce() -> u64,
+        finished_sub: impl FnOnce() -> u64,
+    ) -> Option<Arc<Shadow>> {
+        if len == 0 || len > EXACT_MOST || !address.is_multiple_of(4) {
+            return None;
+        }
+        self.stats[0].fetch_add(1, Ordering::Relaxed);
+
+        // Fast path: concurrent read hits take only the shared lock.
+        {
+            let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((shadow, last_frame)) = map.get(&(address, len)) {
+                last_frame.store(now_frame, Ordering::Relaxed);
+                shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+                return Some(shadow.clone());
+            }
+        }
+
+        let alloc_size = if policy.pool_limit > 0 {
+            exact_bucket(len)
+        } else {
+            len.next_multiple_of(256)
+        };
+        let now_tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+        self.maybe_prune(now_tick, now_frame, policy, sample_retired);
+
+        let pooled = if policy.pool_limit > 0 {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop_ready(alloc_size, now_frame, finished_sub())
+        } else {
+            None
+        };
+
+        let (shadow, from_pool) = if let Some(recycled) = pooled {
+            let data = recycled.data as *mut u8;
+            if recycled.dirty_len > 0 {
+                let clear = (recycled.dirty_len as usize).min(alloc_size as usize);
+                // SAFETY: `data` is persistently mapped for `alloc_size` bytes
+                // and this buffer graduated past frame quarantine and GPU
+                // submission completion with no remaining references.
+                unsafe { std::ptr::write_bytes(data, 0, clear) };
+            }
+            crate::host::name(&recycled.buffer, || format!("title view {address:#x}+{len:#x}"));
+            // SAFETY: a live buffer recycled after GPU retirement.
+            let gpu = unsafe { recycled.buffer.GetGPUVirtualAddress() };
+            (Arc::new(Shadow::new(recycled.buffer, data, gpu, address, len)), true)
+        } else {
+            // Allocate completely outside all locks so list threads never
+            // serialize on D3D12 resource creation.
+            let (buffer, data) = host()?.shared_buffer(alloc_size)?;
+            crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            (Arc::new(Shadow::new(buffer, data, gpu, address, len)), false)
+        };
+
+        let mut lost_race: Option<Arc<Shadow>> = None;
+        let out = {
+            let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            if let Some((existing, last_frame)) = map.get(&(address, len)) {
+                last_frame.store(now_frame, Ordering::Relaxed);
+                existing.used.store(crate::host::moment(), Ordering::Relaxed);
+                lost_race = Some(shadow);
+                existing.clone()
+            } else {
+                map.insert((address, len), (shadow.clone(), AtomicU64::new(now_frame)));
+                self.count.store(map.len(), Ordering::Relaxed);
+                if from_pool {
+                    self.stats[2].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.stats[1].fetch_add(1, Ordering::Relaxed);
+                    if policy.count_global {
+                        OWN_MADE.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                shadow
+            }
+        };
+
+        if let Some(unused) = lost_race {
+            // Never seen by any GPU command: return directly to the ready pool
+            // (already zeroed), or drop outside locks if the pool is full.
+            if policy.pool_limit > 0 {
+                let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
+                    let recycled = RecycledBuffer {
+                        buffer: unused.buffer.clone(),
+                        data: unused.data as usize,
+                        dirty_len: 0,
+                    };
+                    drop(unused);
+                    let _ = pool.push_ready(alloc_size, recycled, policy.pool_limit);
+                } else {
+                    drop(pool);
+                    drop(unused);
+                }
+            } else {
+                drop(unused);
+            }
+        }
+
+        Some(out)
+    }
+
+    /// Graduates retired entries and, under host memory pressure, drops ready
+    /// pooled buffers outside the lock to return RAM to the OS.
+    fn trim(&self, now_frame: u64, finished_sub: u64, pressured: bool) {
+        let drained = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.graduate(now_frame, finished_sub);
+            if pressured {
+                pool.drain_ready()
+            } else {
+                Vec::new()
+            }
+        };
+        drop(drained);
+    }
+
+    fn snapshot(&self) -> (usize, usize, u64) {
+        let kept = self.count.load(Ordering::Relaxed);
+        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        (kept, pool.quarantined_count(), pool.bytes)
+    }
+}
+
+/// Copies of single buffer views' own bytes ([`exact`]), with concurrent read
+/// lookup and a GPU-quarantined recycling pool.
+static EXACT: ExactStore = ExactStore::new();
+
+/// Called by [`let_go_idle`] during the once-per-second submission sweep.
+fn trim_exact_pool(pressured: bool) {
+    let (_, finished_sub) = crate::host::submissions();
+    EXACT.trim(crate::frame::current(), finished_sub, pressured);
+}
+
+/// A copy of the title memory `[address, address + len)` that starts at
+/// `address` itself: for a buffer view whose bytes do not start on an
+/// element of the copy its buffer has (`descriptor/host.rs` `view_home`).
+/// A host view counts its first element from its buffer's start; a console
+/// view starts at any address, and the title places views at ring
+/// positions inside its big GPU heap. Such a view was refused and its slot
+/// read zeros ("buffer view not on an element of its host copy", in every
+/// run; upstream VIctory 86a5ed6 found its meshlet culling constants and
+/// colour-bake parameter blocks among them and gives each a copy of its
+/// own bytes, as here).
+///
+/// The copy is brought up to date and written back like any other (a list
+/// refreshes the copy its view's slot shows, `buffer_copy`). Kept by
+/// (start, bytes) for as long as a list or a slot holds it; of the others,
+/// those not asked for in two frames go once there are many (ring positions
+/// change every frame), looked for now and then; with `VICTORY_EXACT_POOL_MB`
+/// their buffers, of sizes that are powers of two, are kept for the next
+/// copies after a quarantine ([`ExactStore`]).
+pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    EXACT.get_or_create(
+        address,
+        len,
+        crate::frame::current(),
+        ExactPolicy {
+            many: EXACT_MANY,
+            pool_limit: exact_pool_limit(),
+            count_global: true,
+        },
+        || {
+            let (started, _) = crate::host::submissions();
+            started.saturating_add(crate::queue::queued())
+        },
+        || crate::host::submissions().1,
+    )
+}
+
+/// Copies of single views' bytes made since the start.
+pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// With the frame line: the buffer views that got a copy of their own
+/// bytes ([`exact`]), per frame over `frames`, and the copies kept/pooled now.
+/// Nothing while there are none.
+pub(crate) fn exact_line(frames: f64) {
+    let [asked, made, reused] = [0, 1, 2].map(|i| EXACT.stats[i].swap(0, Ordering::Relaxed));
+    if asked == 0 {
+        return;
+    }
+    let (kept, quarantined, pooled_bytes) = EXACT.snapshot();
+    tracing::info!(
+        "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
+         {:.1} asked for per frame, {:.1} copies of their own bytes made per frame and {:.1} given a buffer used before, {kept} kept \
+         ({quarantined} buffers resting, {} MiB of buffers kept for the next: VICTORY_EXACT_POOL_MB)",
+        asked as f64 / frames,
+        made as f64 / frames,
+        reused as f64 / frames,
+        pooled_bytes >> 20,
+    );
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::core::Interface;
+
+    use super::{
+        EXACT_IDLE_FRAMES, EXACT_MIN_ALLOC, EXACT_MOST, EXACT_QUARANTINE_FRAMES, ExactPolicy,
+        ExactPool, ExactStore, exact_bucket, exact_pool_limit_from,
+    };
+
+    #[test]
+    fn exact_buckets_round_to_power_of_two_at_least_64k() {
+        assert_eq!(exact_bucket(1), EXACT_MIN_ALLOC);
+        assert_eq!(exact_bucket(456), EXACT_MIN_ALLOC);
+        assert_eq!(exact_bucket(EXACT_MIN_ALLOC), EXACT_MIN_ALLOC);
+        assert_eq!(exact_bucket(EXACT_MIN_ALLOC + 1), 128 << 10);
+        assert_eq!(exact_bucket(300 << 10), 512 << 10);
+        assert_eq!(exact_bucket(EXACT_MOST), EXACT_MOST);
+    }
+
+    #[test]
+    fn exact_pool_is_off_unless_given_a_size() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(exact_pool_limit_from(None), 0);
+        assert_eq!(exact_pool_limit_from(Some(0)), 0);
+        assert_eq!(exact_pool_limit_from(Some(128)), 128 * MIB);
+        assert_eq!(exact_pool_limit_from(Some(u64::MAX)), u64::MAX);
+    }
+
+    #[test]
+    fn quarantine_waits_for_both_frames_and_gpu_submissions() {
+        let mut pool: ExactPool<u32> = ExactPool::new();
+        let b = EXACT_MIN_ALLOC;
+        assert!(pool.push_quarantine(10, 50, b, 1, 2 * b).is_ok());
+        assert!(pool.push_quarantine(10, 55, b, 2, 2 * b).is_ok());
+        // Over capacity: rejected and returned to caller for retirement.
+        assert_eq!(pool.push_quarantine(10, 60, b, 3, 2 * b), Err(3));
+        assert_eq!(pool.bytes, 2 * b);
+        assert_eq!(pool.quarantined_count(), 2);
+
+        // Submission finished, but fewer than QUARANTINE_FRAMES elapsed: still held.
+        assert_eq!(pool.pop_ready(b, 10 + EXACT_QUARANTINE_FRAMES - 1, 100), None);
+        // Enough frames elapsed, but GPU submission 50 still in flight: still held.
+        assert_eq!(pool.pop_ready(b, 10 + EXACT_QUARANTINE_FRAMES, 49), None);
+        // Submission 50 finished, submission 55 still in flight: only #1 graduates.
+        assert_eq!(pool.pop_ready(b, 10 + EXACT_QUARANTINE_FRAMES, 50), Some(1));
+        assert_eq!(pool.quarantined_count(), 1);
+        assert_eq!(pool.bytes, b);
+        // Submission 55 finished: #2 graduates.
+        assert_eq!(pool.pop_ready(b, 10 + EXACT_QUARANTINE_FRAMES, 55), Some(2));
+        assert_eq!(pool.quarantined_count(), 0);
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn drain_ready_frees_retired_buffers_without_touching_quarantine() {
+        let mut pool: ExactPool<u32> = ExactPool::new();
+        let b = EXACT_MIN_ALLOC;
+        assert!(pool.push_ready(b, 10, 3 * b).is_ok());
+        assert!(pool.push_quarantine(5, 20, b, 20, 3 * b).is_ok());
+        assert_eq!(pool.bytes, 2 * b);
+
+        let drained = pool.drain_ready();
+        assert_eq!(drained, vec![10]);
+        assert_eq!(pool.quarantined_count(), 1);
+        assert_eq!(pool.bytes, b);
+    }
+
+    #[test]
+    fn exact_recycles_quarantined_gpu_buffer_and_zeroes_stale_bytes() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let store = ExactStore::new();
+        let policy = ExactPolicy {
+            many: 2,
+            pool_limit: 4 * EXACT_MIN_ALLOC,
+            count_global: false,
+        };
+
+        // Invalid asks are rejected without touching the host.
+        assert!(store.get_or_create(0x1000, 0, 1, policy, || 0, || 0).is_none());
+        assert!(store.get_or_create(0x1002, 16, 1, policy, || 0, || 0).is_none());
+        assert!(store.get_or_create(0x1000, EXACT_MOST + 4, 1, policy, || 0, || 0).is_none());
+
+        // Populate two entries on frame 1 so the map reaches `many = 2`.
+        let first = store.get_or_create(0x1_0000, 1024, 1, policy, || 10, || 10).unwrap();
+        let hit = store.get_or_create(0x1_0000, 1024, 1, policy, || 10, || 10).unwrap();
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(first.width(), EXACT_MIN_ALLOC);
+        drop(hit);
+
+        // Dirty every byte of the first buffer's view so reuse must zero it.
+        // SAFETY: `first.data` is mapped for `EXACT_MIN_ALLOC >= 1024` bytes.
+        unsafe { std::ptr::write_bytes(first.data, 0xAB, 1024) };
+        let first_raw = first.buffer.as_raw() as usize;
+        drop(first);
+
+        let second = store.get_or_create(0x2_0000, 512, 1, policy, || 10, || 10).unwrap();
+        // Keep `second` held by the caller so pruning skips it and evicts only `first`.
+        // Verify `sample_retired` runs only AFTER eviction removes `first` from the map.
+        let evict_frame = 1 + EXACT_IDLE_FRAMES;
+        let sampled_after_evict = AtomicBool::new(false);
+        let third = store
+            .get_or_create(
+                0x3_0000,
+                512,
+                evict_frame,
+                policy,
+                || {
+                    sampled_after_evict.store(store.snapshot().0 == 1, Ordering::Relaxed);
+                    20
+                },
+                || 10,
+            )
+            .unwrap();
+        assert!(sampled_after_evict.load(Ordering::Relaxed), "watermark must be sampled after map eviction");
+        assert_eq!(store.snapshot().1, 1, "idle unreferenced entry enters quarantine");
+        assert_eq!(store.stats[1].load(Ordering::Relaxed), 3);
+        assert_eq!(store.stats[2].load(Ordering::Relaxed), 0);
+
+        // Before GPU submission 20 finishes, quarantine does not hand out `first`.
+        let ready_frame = evict_frame + EXACT_QUARANTINE_FRAMES;
+        let fourth = store.get_or_create(0x4_0000, 256, ready_frame, policy, || 20, || 19).unwrap();
+        assert_ne!(fourth.buffer.as_raw() as usize, first_raw);
+        assert_eq!(store.stats[2].load(Ordering::Relaxed), 0);
+
+        // Once both frame lag and GPU submission 20 finish, `first` is recycled
+        // into the next 64 KiB ask and all previously dirty bytes are zeroed.
+        let recycled = store.get_or_create(0x5_0000, 256, ready_frame, policy, || 20, || 20).unwrap();
+        assert_eq!(recycled.buffer.as_raw() as usize, first_raw, "expected recycled D3D12 resource");
+        assert_eq!(store.stats[2].load(Ordering::Relaxed), 1);
+        // SAFETY: `recycled.data` is mapped for `EXACT_MIN_ALLOC >= 1024` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(recycled.data, 1024) };
+        assert!(bytes.iter().all(|&b| b == 0), "recycled buffer must not leak stale bytes");
+
+        // Under memory pressure, ready buffers are drained cleanly.
+        drop(second);
+        drop(third);
+        drop(fourth);
+        drop(recycled);
+        store.trim(ready_frame + 10, 100, true);
+        assert_eq!(store.snapshot().2, 0);
+    }
+
+    #[test]
+    fn exact_pool_disabled_keeps_256_byte_allocation_size() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let store = ExactStore::new();
+        let disabled = ExactPolicy {
+            many: 64,
+            pool_limit: 0,
+            count_global: false,
+        };
+        let s = store.get_or_create(0x20_0000, 128, 1, disabled, || 0, || 0).unwrap();
+        assert_eq!(s.width(), 256, "pool_limit=0 must not round small views up to 64 KiB");
+    }
+
+    #[test]
+    fn exact_concurrent_misses_return_the_same_shadow_and_pool_losers() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let store = Arc::new(ExactStore::new());
+        let policy = ExactPolicy {
+            many: 64,
+            pool_limit: 16 * EXACT_MIN_ALLOC,
+            count_global: false,
+        };
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut out = Vec::new();
+                for k in 0..8u64 {
+                    let s = store
+                        .get_or_create(0x10_0000 + k * 0x1000, 456, 1, policy, || 0, || 0)
+                        .unwrap();
+                    out.push(s);
+                }
+                out
+            }));
+        }
+        let results: Vec<Vec<Arc<super::Shadow>>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for k in 0..8 {
+            let winner = &results[0][k];
+            for thread in &results[1..] {
+                assert!(Arc::ptr_eq(winner, &thread[k]), "every thread sees one canonical Shadow");
+            }
+        }
+        assert_eq!(store.snapshot().0, 8);
+        assert_eq!(store.stats[1].load(Ordering::Relaxed) + store.stats[2].load(Ordering::Relaxed), 8);
+    }
+}
+
+
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
+
+    #[test]
+    fn bar_obeys_write_back_policy_unless_legacy_mode_is_selected() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min));
+        assert!(!wc_bar_allowed(Some("0"), Some(min), min));
+        assert!(!wc_bar_allowed(Some("1"), None, min));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4));
+        assert!(wc_bar_allowed(Some("2"), None, 4));
+        assert!(wc_bar_allowed(Some("2"), Some(min), 4));
+    }
+
+    /// A copy counts as write-combined only inside one such region, and not
+    /// after the region is let go (part of it or the whole allocation).
+    #[test]
+    fn write_combined_regions() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f00_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        assert!(
+            !is_write_combined(base as u64 + 0xff_f000, 0x2000),
+            "past its end"
+        );
+        assert!(
+            !is_write_combined(base as u64 - 0x1000, 0x2000),
+            "before its start"
+        );
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(
+            !is_write_combined(base as u64, 0x1000),
+            "part of it decommitted"
+        );
+        let other = base + 0x1000_0000;
+        title_memory_write_combined(other, 0x10_0000);
+        write_combined_freed(other, 0);
+        assert!(
+            !is_write_combined(other as u64, 0x1000),
+            "the allocation released"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gpu_readonly_tests {
+    use super::{
+        gpu_readonly_freed, inside_gpu_readonly, overlaps_gpu_readonly, title_memory_gpu_readonly,
+        title_memory_gpu_writable, writable_subranges,
+    };
+
+    /// Simulates a single placed buffer spanning a GPU-read-only CPU constant
+    /// ring followed by GPU-read-write pools: subtracting GPU-read-only pages
+    /// keeps only the writable suffix.
+    #[test]
+    fn clips_gpu_readonly_prefix_and_keeps_writable_suffix() {
+        let base = 0x7e10_0000_0000usize;
+        let ro_len = 0x0100_0000usize; // 16 MiB GPU-read-only constant ring
+        let rw_len = 0x09e0_0000usize; // ~158 MiB GPU-writable pools
+        let total = (ro_len + rw_len) as u64;
+
+        title_memory_gpu_readonly(base, ro_len);
+        title_memory_gpu_writable(base + ro_len, rw_len);
+
+        assert_eq!(
+            writable_subranges(base as u64, total),
+            Some(vec![((base + ro_len) as u64, base as u64 + total)])
+        );
+        assert!(overlaps_gpu_readonly(base as u64, 0x1000));
+        assert!(overlaps_gpu_readonly((base + ro_len - 0x1000) as u64, 0x2000));
+        assert!(!inside_gpu_readonly((base + ro_len - 0x1000) as u64, 0x2000));
+        assert!(inside_gpu_readonly(base as u64, ro_len as u64));
+        assert!(!overlaps_gpu_readonly((base + ro_len) as u64, 0x1000));
+        assert_eq!(writable_subranges((base + ro_len) as u64, rw_len as u64), None);
+
+        gpu_readonly_freed(base, ro_len + rw_len);
+        assert_eq!(writable_subranges(base as u64, total), None);
+    }
+
+    /// Middle holes split into two writable ranges, wholly read-only ranges
+    /// return an empty list, and disjoint ranges take the fast `None` path.
+    #[test]
+    fn splits_middle_hole_suffix_and_whole_ro() {
+        let base = 0x7e20_0000_0000usize;
+        title_memory_gpu_readonly(base + 0x2_0000, 0x3_0000);
+
+        // Wholly inside RO.
+        assert_eq!(writable_subranges((base + 0x2_0000) as u64, 0x3_0000), Some(vec![]));
+        assert_eq!(writable_subranges((base + 0x3_0000) as u64, 0x1_0000), Some(vec![]));
+
+        // Middle RO hole splits into two writable halves.
+        assert_eq!(
+            writable_subranges(base as u64, 0x8_0000),
+            Some(vec![
+                (base as u64, (base + 0x2_0000) as u64),
+                ((base + 0x5_0000) as u64, (base + 0x8_0000) as u64),
+            ])
+        );
+
+        // Suffix RO leaves prefix only.
+        assert_eq!(
+            writable_subranges(base as u64, 0x4_0000),
+            Some(vec![(base as u64, (base + 0x2_0000) as u64)])
+        );
+
+        // Disjoint ranges before and after take the fast None path.
+        assert_eq!(writable_subranges(base as u64, 0x2_0000), None);
+        assert_eq!(writable_subranges((base + 0x5_0000) as u64, 0x3_0000), None);
+
+        gpu_readonly_freed(base + 0x2_0000, 0);
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x3_0000));
+    }
+
+    /// Adjacent/overlapping read-only intervals merge, and marking a sub-range
+    /// writable splits or clears them cleanly.
+    #[test]
+    fn merges_and_splits_gpu_readonly_intervals() {
+        let base = 0x7e30_0000_0000usize;
+        title_memory_gpu_readonly(base, 0x2_0000);
+        title_memory_gpu_readonly(base + 0x2_0000, 0x2_0000); // adjacent
+        title_memory_gpu_readonly(base + 0x3_0000, 0x3_0000); // overlapping -> [0..0x6_0000)
+
+        assert_eq!(writable_subranges(base as u64, 0x6_0000), Some(vec![]));
+
+        // Carve out [0x2_0000..0x4_0000) as writable.
+        title_memory_gpu_writable(base + 0x2_0000, 0x2_0000);
+        assert_eq!(
+            writable_subranges(base as u64, 0x6_0000),
+            Some(vec![((base + 0x2_0000) as u64, (base + 0x4_0000) as u64)])
+        );
+        assert!(overlaps_gpu_readonly(base as u64, 0x1_0000));
+        assert!(!overlaps_gpu_readonly((base + 0x2_0000) as u64, 0x2_0000));
+        assert!(overlaps_gpu_readonly((base + 0x5_0000) as u64, 0x1_0000));
+
+        // Clean up both halves.
+        gpu_readonly_freed(base, 0x6_0000);
+        assert!(!overlaps_gpu_readonly(base as u64, 0x6_0000));
+    }
+
+    /// A zero-length `MEM_RELEASE` at a reservation's base (`title_memory_freed(base, 0)`)
+    /// resolves the live allocation extent via `VirtualQuery` and clears GPU-read-only
+    /// sub-ranges inside the reservation (both interior sub-ranges and split tails),
+    /// without disturbing a separate reservation.
+    #[test]
+    fn zero_length_release_clears_readonly_range_inside_reservation() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let total = 0x4_0000usize;
+        // SAFETY: reserving and committing private test pages, freed before return.
+        let base_ptr = unsafe { VirtualAlloc(std::ptr::null(), total, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base_ptr.is_null());
+        let base = base_ptr as usize;
+        // Commit an interior region so the reservation spans multiple sub-regions.
+        let inner = base + 0x1_0000;
+        // SAFETY: inside the reservation just made.
+        let committed = unsafe { VirtualAlloc(inner as *const _, 0x1_0000, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+
+        // SAFETY: as above.
+        let other_ptr = unsafe { VirtualAlloc(std::ptr::null(), 0x2_0000, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!other_ptr.is_null());
+        let other = other_ptr as usize;
+
+        // Interior RO sub-range + split tail inside `base`, plus an unrelated reservation `other`.
+        title_memory_gpu_readonly(inner, 0x3_0000);
+        title_memory_gpu_writable(base + 0x2_0000, 0x1_0000); // leaves [inner..+64K) and [base+0x3_0000..+64K)
+        title_memory_gpu_readonly(other, 0x1_0000);
+
+        assert_eq!(writable_subranges(inner as u64, 0x1_0000), Some(vec![]));
+        assert_eq!(writable_subranges((base + 0x3_0000) as u64, 0x1_0000), Some(vec![]));
+        assert_eq!(writable_subranges(other as u64, 0x1_0000), Some(vec![]));
+
+        // Release `base` with len == 0 (before VirtualFree, as the title's free hook does).
+        crate::watch::title_memory_freed(base, 0);
+        // SAFETY: releasing our test reservation.
+        assert_ne!(unsafe { VirtualFree(base_ptr, 0, MEM_RELEASE) }, 0);
+
+        assert_eq!(writable_subranges(inner as u64, 0x1_0000), None, "interior RO range cleared on a zero-length release");
+        assert_eq!(
+            writable_subranges((base + 0x3_0000) as u64, 0x1_0000),
+            None,
+            "split RO tail inside the reservation cleared on a zero-length release"
+        );
+        assert_eq!(writable_subranges(other as u64, 0x1_0000), Some(vec![]), "unrelated reservation still tracked");
+
+        crate::watch::title_memory_freed(other, 0);
+        // SAFETY: releasing our second test reservation.
+        assert_ne!(unsafe { VirtualFree(other_ptr, 0, MEM_RELEASE) }, 0);
+        assert_eq!(writable_subranges(other as u64, 0x1_0000), None);
+    }
+
+    /// What a list records for a shader write over a copy of real memory
+    /// whose first half is GPU-read-only: with the skip, only the writable
+    /// half is declared (and so only it is compared, fetched and landed);
+    /// without it, the whole range, as before. The writable half is declared
+    /// either way (the control: a write the copy-back must still see).
+    #[test]
+    fn a_shader_write_declares_only_the_writable_part_with_the_skip() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        const LEN: usize = 1 << 20;
+        // SAFETY: memory of our own, never freed (the copy stays registered).
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        crate::shadow::register(0x6014, base as u64, LEN as u64);
+        let shadow = crate::shadow::find(base as u64, 64).expect("a copy");
+        title_memory_gpu_readonly(base, LEN / 2);
+
+        let skipped = host.new_list().unwrap();
+        shadow.shader_writes_as(&skipped, base as u64, LEN as u64, 0, true);
+        assert_eq!(skipped.gpu_writes_declared(), [(base + LEN / 2, LEN / 2)], "the read-only half is left out");
+        let whole = host.new_list().unwrap();
+        shadow.shader_writes_as(&whole, base as u64, LEN as u64, 0, false);
+        assert_eq!(whole.gpu_writes_declared(), [(base, LEN)], "without the skip all of it, as before");
+        // All of it read-only: nothing to declare; writable again: all of it.
+        let none = host.new_list().unwrap();
+        shadow.shader_writes_as(&none, base as u64, (LEN / 4) as u64, 0, true);
+        assert!(none.gpu_writes_declared().is_empty());
+        title_memory_gpu_writable(base, LEN / 2);
+        let again = host.new_list().unwrap();
+        shadow.shader_writes_as(&again, base as u64, LEN as u64, 0, true);
+        assert_eq!(again.gpu_writes_declared(), [(base, LEN)], "a protection made writable again is not left out");
+        for list in [skipped, whole, none, again] {
+            list.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{
+        BTreeMap, WINDOW, cover, default_card_limits_mb, grid, holder, holder_within, longest_tail, resolve_card_limits,
+        named_window, reach_of, tail_of, unsized_window, window_of,
+    };
+
+    #[test]
+    fn card_limits_scale_with_local_vram_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
+        // the budget, 512 to 2048 MiB.
+        assert_eq!(default_card_limits_mb(None), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
+        assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
+
+        // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15.2 GiB.
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 3072));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 3072));
+
+        // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
+        assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
+        assert_eq!(default_card_limits_mb(Some(24 * GIB)), (1, 6144));
+        assert_eq!(default_card_limits_mb(Some(32 * GIB)), (1, 8192));
+        assert_eq!(default_card_limits_mb(Some(48 * GIB)), (1, 8192));
+
+        // Explicit env overrides always win, clamp min to >= 1 MiB, and saturate on overflow.
+        assert_eq!(resolve_card_limits(Some(32 * GIB), Some(8), Some(4096)), (8 * MIB, 4096 * MIB));
+        assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
+        assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
+        assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    #[test]
+    fn window_room_follows_the_budget() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::default_window_card_mb(None), 0);
+        assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
+        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
+        assert_eq!(super::default_window_card_mb(Some(11229 * MIB)), 1010);
+        assert_eq!(super::default_window_card_mb(Some(15293 * MIB)), 3072);
+        assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 4096);
+    }
+
+    #[test]
+    fn windows_late_defaults_above_12gb_and_respects_overrides() {
+        const GIB: u64 = 1 << 30;
+        assert!(!super::windows_late_for(None, None));
+        assert!(!super::windows_late_for(None, Some(12 * GIB)));
+        assert!(super::windows_late_for(None, Some(15 * GIB)));
+        assert!(!super::windows_late_for(Some("0"), Some(16 * GIB)));
+        assert!(super::windows_late_for(Some("1"), Some(8 * GIB)));
+    }
+
+    /// An ask that may take any window takes the longest that holds all of
+    /// it, and none that holds only a part.
+    #[test]
+    fn an_ask_takes_the_longest_window_that_holds_it() {
+        let cell = 0xd_1200_0000u64;
+        let (ask, end) = (cell + 0x9_0000, cell + 0xb_0000);
+        assert_eq!(holder([].into_iter(), ask, end), None);
+        // Looked for only where a window can reach the ask, the same one.
+        let mut map = BTreeMap::new();
+        let mut longest = 0;
+        for k in 0..400u64 {
+            let (start, len) = (cell + (k * 7919 % 97) * 0x1_0000, 0x1_0000 << (k % 7));
+            map.insert((start, len), ());
+            longest = longest.max(len);
+        }
+        for k in 0..300u64 {
+            let at = cell + k * 0x3_3333;
+            for len in [1, 0x100, 0x1_0000, 0x40_0000] {
+                assert_eq!(holder_within(&map, at, at + len, longest), holder(map.keys().copied(), at, at + len));
+            }
+        }
+        let there = [
+            (cell, 0x4_0000),            // ends below the ask
+            (cell + 0x8_0000, 0x2_0000), // holds its first half only
+            (cell + 0x8_0000, 0x4_0000), // holds it
+            (cell + 0x4_0000, 0x10_0000), // holds it, longer
+            (cell + 0xa_0000, 0x40_0000), // begins above it
+        ];
+        assert_eq!(holder(there.into_iter(), ask, end), Some((cell + 0x4_0000, 0x10_0000)));
+        // Of two as long, the one that begins lower.
+        let two = [(cell + 0x8_0000, 0x8_0000), (cell + 0x4_0000, 0x8_0000)];
+        assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
+    }
+
+    /// What windows lie over counts each byte once.
+    #[test]
+    fn overlapping_windows_cover_their_memory_once() {
+        assert_eq!(cover([].into_iter()), 0);
+        let apart = [(0x10_0000u64, 0x4_0000u64), (0x20_0000, 0x4_0000)];
+        assert_eq!(cover(apart.into_iter()), 0x8_0000);
+        // One inside another, one overlapping its end, one touching.
+        let over = [
+            (0x10_0000u64, 0x10_0000u64),
+            (0x14_0000, 0x4_0000),
+            (0x1c_0000, 0x8_0000),
+            (0x24_0000, 0x4_0000),
+        ];
+        assert_eq!(cover(over.into_iter()), 0x18_0000);
+    }
+
+    /// A tail runs from the ask's page to the end of its 4 MiB cell, and an
+    /// ask takes the longest tail there is that holds it.
+    #[test]
+    fn tails_run_to_the_cells_end_and_the_longest_is_taken() {
+        let cell = 0xd_1200_0000u64;
+        let ask = cell + 0x12_3456;
+        assert_eq!(tail_of(ask, ask + 1, 0), (cell + 0x10_0000, WINDOW - 0x10_0000));
+        // The cell's first page: the whole cell, the window there always was.
+        assert_eq!(tail_of(cell + 0xffff, cell + 0x1_0000, 0), (cell, WINDOW));
+        let end = cell + WINDOW;
+        let tail = |from: u64| (cell + from, WINDOW - from);
+        // Nothing there, or only tails that begin above the ask.
+        assert_eq!(longest_tail([].into_iter(), ask, ask + 1, 0), None);
+        assert_eq!(longest_tail([tail(0x20_0000)].into_iter(), ask, ask + 1, 0), None);
+        // The longest of those that hold the ask; windows that do not reach
+        // the cell's end (cut on a finer grid for asks with a length) and
+        // windows of other cells are not tails.
+        let there = [
+            (cell - WINDOW, WINDOW),
+            (cell, 0x4_0000),
+            tail(0x8_0000),
+            tail(0x10_0000),
+            (cell + 0x10_0000, 0x4_0000),
+            tail(0x20_0000),
+        ];
+        assert_eq!(longest_tail(there.into_iter(), ask, ask + 1, 0), Some(tail(0x8_0000)));
+        let (start, bytes) = tail(0x8_0000);
+        assert!(start <= ask && start + bytes == end);
+        // The whole cell's window is the longest tail of all.
+        let with_whole = [(cell, WINDOW), tail(0x8_0000)];
+        assert_eq!(longest_tail(with_whole.into_iter(), ask, ask + 1, 0), Some((cell, WINDOW)));
+    }
+
+    /// An ask without a length reads past the end of its 4 MiB cell: a mesh's
+    /// vertex block that begins 128 KiB below the line and is 1.1 MB long
+    /// (a van's, in a captured frame) lies whole in its window.
+    #[test]
+    fn an_unsized_ask_reads_past_its_cells_end() {
+        let cell = 0xc_9a80_0000u64;
+        let (ask, block) = (cell + 0x3e_0040, 1_155_028u64);
+        // As it was: the window ends with the cell, 131,008 bytes on.
+        let (start, bytes) = unsized_window(ask, 0);
+        assert_eq!((start, bytes), (cell, WINDOW));
+        assert_eq!(start + bytes - ask, 131_008);
+        assert!(start + bytes < ask + block);
+        // With upstream's default reach the block is whole, and so is one
+        // of the reach's length that begins on the cell's last byte.
+        assert_eq!(reach_of(None), 0);
+        let reach = reach_of(Some(2048));
+        assert_eq!(reach, 2 << 20);
+        let (start, bytes) = unsized_window(ask, reach);
+        assert_eq!((start, bytes), (cell, WINDOW + reach));
+        assert!(start + bytes >= ask + block);
+        let last = cell + WINDOW - 1;
+        let (start, bytes) = unsized_window(last, reach);
+        assert!(start == cell && start + bytes >= last + reach);
+        // Every ask of a cell names the same window.
+        assert_eq!(unsized_window(cell, reach), unsized_window(last, reach));
+        // An ask with a length inside the cell names the same window, on
+        // the 4 MiB grid: the cell's memory is held once. One cut finer, or
+        // over two cells, names the window it did.
+        let long = unsized_window(ask, reach);
+        assert_eq!(named_window(ask, ask + 1, true, WINDOW, reach), long);
+        assert_eq!(named_window(cell + 0x1000, cell + 0x9000, false, WINDOW, reach), long);
+        assert_eq!(named_window(cell + 0x1000, cell + 0x9000, false, 64 << 10, reach), (cell, 0x1_0000));
+        assert_eq!(named_window(last, last + 0x1000, false, WINDOW, reach), (cell, 2 * WINDOW));
+        assert_eq!(named_window(cell + 0x1000, cell + 0x9000, false, WINDOW, 0), (cell, WINDOW));
+        // A tail reaches as far.
+        assert_eq!(tail_of(ask, ask + 1, reach), (cell + 0x3c_0000, 0x4_0000 + reach));
+        let tail = tail_of(ask, ask + 1, reach);
+        assert_eq!(longest_tail([(cell, WINDOW), tail].into_iter(), ask, ask + 1, reach), Some(tail));
+        // The setting: multiples of 64 KiB up to 4 MiB, 0 for none.
+        assert_eq!(reach_of(Some(0)), 0);
+        assert_eq!(reach_of(Some(1024)), 1 << 20);
+        assert_eq!(reach_of(Some(4096)), 4 << 20);
+        for bad in [1, 100, 8192] {
+            assert_eq!(reach_of(Some(bad)), 0, "{bad}");
+        }
+    }
+
+    /// The setting takes powers of two from 64 KiB to 4 MiB; anything else
+    /// leaves the grid as it was.
+    #[test]
+    fn the_grid_is_a_power_of_two_or_the_default() {
+        assert_eq!(grid(None), WINDOW);
+        assert_eq!(grid(Some(4096)), WINDOW);
+        assert_eq!(grid(Some(1024)), 1 << 20);
+        assert_eq!(grid(Some(256)), 256 << 10);
+        assert_eq!(grid(Some(64)), 64 << 10);
+        for bad in [0, 32, 100, 1000, 8192] {
+            assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
+        }
+    }
+
+    /// A window holds its ask and is cut on the grid; on the default grid
+    /// it is the window there always was.
+    #[test]
+    fn windows_hold_their_ask_on_the_grid() {
+        let (address, end) = (0xd_1234_5678u64, 0xd_1234_5678u64 + 0x9000);
+        assert_eq!(window_of(address, end, WINDOW), (0xd_1200_0000, 4 << 20));
+        assert_eq!(window_of(address, end, 1 << 20), (0xd_1230_0000, 1 << 20));
+        assert_eq!(window_of(address, end, 256 << 10), (0xd_1234_0000, 256 << 10));
+        // An ask across a grid line takes both cells.
+        let end = address + 0x4_0000;
+        assert_eq!(window_of(address, end, 256 << 10), (0xd_1234_0000, 512 << 10));
+        for g in [64u64 << 10, 256 << 10, 1 << 20, WINDOW] {
+            let (start, len) = window_of(address, end, g);
+            assert!(start <= address && start + len >= end);
+            assert!(start % g == 0 && len % g == 0);
+        }
+    }
+
+    #[test]
+    fn ranged_in_matches_latest_covering_span() {
+        let ranged = [(100, 200, 7), (50, 300, 12)];
+        assert_eq!(super::Shadow::ranged_in(&ranged, 100, 200), 12);
+        assert_eq!(super::Shadow::ranged_in(&ranged, 50, 150), 12);
+        assert_eq!(super::Shadow::ranged_in(&ranged, 40, 200), 0);
+        let narrower = [(100, 200, 19), (50, 300, 12)];
+        assert_eq!(super::Shadow::ranged_in(&narrower, 120, 180), 19);
+    }
+
+    #[test]
+    fn spare_window_card_pool_trims_cleanly() {
+        super::trim_window_spare();
+        assert_eq!(super::SPARE_WINDOW_CARDS.lock().unwrap().len(), 0);
+    }
+}
+
+/// For device-removed reports: the copy of title memory whose host range
+/// starts closest below host GPU address `va`, and where `va` is in it.
+pub(crate) fn near(va: u64) -> String {
+    let mut all: Vec<(u64, u64, u64)> = buffers()
+        .values()
+        .filter_map(|e| e.shadow.as_deref().map(|s| (s.gpu, s.start, s.len)))
+        .collect();
+    all.extend(
+        LOOSE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|s| (s.gpu, s.start, s.len)),
+    );
+    let below = all.iter().filter(|c| c.0 <= va).max();
+    let above = all.iter().filter(|c| c.0 > va).min();
+    let mut text = match below {
+        Some(&(gpu, start, len)) => format!(
+            "; the nearest title memory copy below it: {start:#x}+{len:#x} at host {gpu:#x}, offset {:#x}",
+            va - gpu
+        ),
+        None => "; no title memory copy below it".into(),
+    };
+    if let Some(&(gpu, start, len)) = above {
+        text.push_str(&format!(
+            "; the nearest above: {start:#x}+{len:#x} at host {gpu:#x} ({} copies in all)",
+            all.len()
+        ));
+    }
+    text
+}
+
+#[cfg(test)]
+mod arena_card_tests {
+    use super::take_under;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Arenas are counted in a counter of their own: they take none of the windows' room, and
+    /// what is over their most leaves their count as it was. (Upstream PR #971.)
+    #[test]
+    fn arenas_do_not_use_the_windows_room() {
+        let windows = AtomicU64::new(0);
+        let arenas = AtomicU64::new(0);
+        assert!(take_under(&arenas, 3 << 30, 4 << 30));
+        assert_eq!(windows.load(Ordering::Relaxed), 0);
+        assert!(take_under(&windows, 1 << 30, 1 << 30), "the windows' 1024 MB is whole");
+        assert!(!take_under(&arenas, 2 << 30, 4 << 30));
+        assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
+        assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
+        assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}

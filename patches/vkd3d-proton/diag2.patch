@@ -1,0 +1,368 @@
+diff --git a/libs/vkd3d/address_binding_tracker.c b/libs/vkd3d/address_binding_tracker.c
+index 757352f..12d99d4 100644
+--- a/libs/vkd3d/address_binding_tracker.c
++++ b/libs/vkd3d/address_binding_tracker.c
+@@ -259,6 +259,32 @@ void vkd3d_address_binding_tracker_check_va(struct vkd3d_address_binding_tracker
+     {
+         ERR("Found no candidate VA entries. Page fault was likely caused by accessing never used memory or out of bounds access."
+             " Scanning for nearby allocations ...\n");
++        /* Diagnostic build (nativ64): every range within 64 MiB of the fault, below and above. */
++        for (i = 0; i < tracker->reports_count; i++)
++        {
++            report = &tracker->reports[i];
++            if (report->addr + report->size + (64ull << 20) > address && report->addr < address + (64ull << 20))
++            {
++                char what[256];
++                /* Diagnostic build 2 (nativ64): what the object is, so a NEAR-FAULT line can be matched
++                 * to a named image (NAMED-VA lines) or a buffer (its tag). */
++                if (report->binding_type == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT && report->type == VK_OBJECT_TYPE_IMAGE)
++                    snprintf(what, sizeof(what), "VkImage %#"PRIx64" [%u x %u x %u] [levels = %u] [layers = %u] [fmt = %d] [usage = #%x]",
++                            report->handle, report->info.image.extent.width, report->info.image.extent.height,
++                            report->info.image.extent.depth, report->info.image.levels, report->info.image.layers,
++                            report->info.image.format, report->info.image.usage);
++                else if (report->binding_type == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT && report->type == VK_OBJECT_TYPE_BUFFER)
++                    snprintf(what, sizeof(what), "VkBuffer %#"PRIx64" [%s]", report->handle,
++                            report->info.buffer.tag ? report->info.buffer.tag : "N/A");
++                else
++                    snprintf(what, sizeof(what), "handle %#"PRIx64, report->handle);
++                ERR("NEAR-FAULT %s%s [%016"PRIx64", %016"PRIx64") size %#"PRIx64" object type %u flags %#x @ %.6f s; the fault is %"PRId64" bytes past its end; cookie %"PRIu64"; %s\n",
++                        report->binding_type == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT ? "BIND" : "UNBIND",
++                        report->sparse ? " SPARSE" : "", report->addr, report->addr + report->size, report->size,
++                        report->type, report->flags, (double)report->timestamp_ns * 1e-9,
++                        (int64_t)(address - (report->addr + report->size)), report->cookie, what);
++            }
++        }
+ 
+         for (i = 0; i < tracker->reports_count; i++)
+         {
+@@ -276,6 +302,41 @@ void vkd3d_address_binding_tracker_check_va(struct vkd3d_address_binding_tracker
+     pthread_mutex_unlock(&tracker->lock);
+ }
+ 
++/* Diagnostic build 2 (nativ64): a D3D12 texture was named (SetName); print the memory its image was last
++ * bound to. D3D12 gives no address for a texture (GetGPUVirtualAddress is 0), so this is the only way to tie
++ * a NEAR-FAULT line to a named texture. ERR so that VKD3D_DEBUG=err keeps it. */
++void vkd3d_address_binding_tracker_report_named(struct vkd3d_address_binding_tracker *tracker,
++        VkObjectType type, uint64_t handle, const void *object, const char *name)
++{
++    const struct vkd3d_address_binding_report *report, *found = NULL;
++    size_t i;
++
++    if (!tracker->messenger)
++        return;
++
++    pthread_mutex_lock(&tracker->lock);
++    for (i = tracker->reports_count; i; i--)
++    {
++        report = &tracker->reports[i - 1];
++        if (report->type == type && report->handle == handle &&
++                report->binding_type == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT)
++        {
++            found = report;
++            break;
++        }
++    }
++
++    if (found)
++        ERR("NAMED-VA \"%s\" d3d12 %p handle %#"PRIx64" [%016"PRIx64", %016"PRIx64") size %#"PRIx64"%s cookie %"PRIu64" bound @ %.6f s, named @ %.6f s\n",
++                name ? name : "", object, handle, found->addr, found->addr + found->size, found->size,
++                found->sparse ? " SPARSE" : "", found->cookie, (double)found->timestamp_ns * 1e-9,
++                (double)vkd3d_get_current_time_ns() * 1e-9);
++    else
++        ERR("NAMED-VA \"%s\" d3d12 %p handle %#"PRIx64": no binding seen (reserved, or not bound yet) @ %.6f s\n",
++                name ? name : "", object, handle, (double)vkd3d_get_current_time_ns() * 1e-9);
++    pthread_mutex_unlock(&tracker->lock);
++}
++
+ void vkd3d_address_binding_tracker_assign_info(struct vkd3d_address_binding_tracker *tracker,
+         VkObjectType type, uint64_t handle, const union vkd3d_address_binding_report_resource_info *info)
+ {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 08b9e26..9af9d16 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -106,6 +106,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS_2, KHR_shader_float_controls2),
+     VK_EXTENSION_COND(KHR_DYNAMIC_RENDERING_LOCAL_READ, KHR_dynamic_rendering_local_read, VKD3D_CONFIG_FLAG_STATIC(REQUIRE_INPUT_ATTACHMENTS)),
+     VK_EXTENSION_COND(KHR_DEVICE_FAULT, KHR_device_fault, VKD3D_CONFIG_FLAG_STATIC(FAULT)),
++    VK_EXTENSION(KHR_PIPELINE_EXECUTABLE_PROPERTIES, KHR_pipeline_executable_properties),
+     VK_EXTENSION_COND(KHR_SHADER_ABORT, KHR_shader_abort, VKD3D_CONFIG_FLAG_STATIC(FAULT)),
+     VK_EXTENSION_COND(KHR_SHADER_CONSTANT_DATA, KHR_shader_constant_data, VKD3D_CONFIG_FLAG_STATIC(FAULT)),
+     /* EXT extensions */
+@@ -1659,6 +1660,12 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
+         vk_prepend_struct(&info->features2, &info->fault_features);
+     }
+ 
++    if (vulkan_info->KHR_pipeline_executable_properties)
++    {
++        info->pipeline_executable_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR;
++        vk_prepend_struct(&info->features2, &info->pipeline_executable_features);
++    }
++
+     if (vulkan_info->KHR_shader_abort)
+     {
+         info->shader_abort_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ABORT_FEATURES_KHR;
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 39e4b0b..1724721 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -2228,8 +2228,13 @@ static void d3d12_resource_set_name(struct d3d12_resource *resource, const char
+         vkd3d_set_vk_object_name(resource->device, (uint64_t)resource->res.vk_buffer,
+                 VK_OBJECT_TYPE_BUFFER, name);
+     else if (d3d12_resource_is_texture(resource))
++    {
+         vkd3d_set_vk_object_name(resource->device, (uint64_t)resource->res.vk_image,
+                 VK_OBJECT_TYPE_IMAGE, name);
++        /* Diagnostic build 2 (nativ64): the named texture's memory (VKD3D_CONFIG=fault). */
++        vkd3d_address_binding_tracker_report_named(&resource->device->address_binding_tracker,
++                VK_OBJECT_TYPE_IMAGE, (uint64_t)resource->res.vk_image, resource, name);
++    }
+ }
+ 
+ /* ID3D12Resource */
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index 8a552e2..22eee8f 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -3483,6 +3483,130 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
+     }
+ }
+ 
++/* Diagnostic build (nativ64): VKD3D_PIPELINE_STATS=1 logs the driver's
++ * statistics of every graphics pipeline made (VK_KHR_pipeline_executable_properties). */
++static bool vkd3d_pipeline_stats_wanted(struct d3d12_device *device)
++{
++    char env[16];
++    if (!device->vk_info.KHR_pipeline_executable_properties ||
++            !device->device_info.pipeline_executable_features.pipelineExecutableInfo)
++        return false;
++    return vkd3d_get_env_var("VKD3D_PIPELINE_STATS", env, sizeof(env)) && env[0] == '1';
++}
++
++static void vkd3d_log_pipeline_stats(struct d3d12_device *device, struct d3d12_pipeline_state *state, VkPipeline vk_pipeline)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkPipelineExecutablePropertiesKHR props[8];
++    VkPipelineExecutableStatisticKHR stats[32];
++    VkPipelineExecutableInfoKHR exec_info;
++    VkPipelineInfoKHR pipeline_info;
++    uint32_t count, stat_count, i, j;
++
++    memset(&pipeline_info, 0, sizeof(pipeline_info));
++    pipeline_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
++    pipeline_info.pipeline = vk_pipeline;
++    count = ARRAY_SIZE(props);
++    for (i = 0; i < count; i++)
++    {
++        memset(&props[i], 0, sizeof(props[i]));
++        props[i].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
++    }
++    if (VK_CALL(vkGetPipelineExecutablePropertiesKHR(device->vk_device, &pipeline_info, &count, props)) < 0)
++        return;
++    {
++        /* VKD3D_PIPELINE_IR=<dir>: the driver's internal representations, one file each. */
++        char dir[256];
++        if (vkd3d_get_env_var("VKD3D_PIPELINE_IR", dir, sizeof(dir)) && dir[0])
++        {
++            VkPipelineExecutableInternalRepresentationKHR reps[8];
++            uint32_t rep_count, k;
++            for (i = 0; i < count; i++)
++            {
++                memset(&exec_info, 0, sizeof(exec_info));
++                exec_info.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
++                exec_info.pipeline = vk_pipeline;
++                exec_info.executableIndex = i;
++                rep_count = ARRAY_SIZE(reps);
++                memset(reps, 0, sizeof(reps));
++                for (k = 0; k < rep_count; k++)
++                    reps[k].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
++                if (VK_CALL(vkGetPipelineExecutableInternalRepresentationsKHR(device->vk_device, &exec_info, &rep_count, reps)) < 0)
++                    continue;
++                for (k = 0; k < rep_count; k++)
++                {
++                    char path[512];
++                    FILE *f;
++                    reps[k].pData = vkd3d_malloc(reps[k].dataSize + 1);
++                }
++                if (VK_CALL(vkGetPipelineExecutableInternalRepresentationsKHR(device->vk_device, &exec_info, &rep_count, reps)) >= 0)
++                {
++                    for (k = 0; k < rep_count; k++)
++                    {
++                        char path[512];
++                        FILE *f;
++                        snprintf(path, sizeof(path), "%s/%016"PRIx64"-%u-%s-%u.txt", dir, (uint64_t)vk_pipeline, i, props[i].name, k);
++                        if ((f = fopen(path, "wb")))
++                        {
++                            fprintf(f, "# %s: %s\n", reps[k].name, reps[k].description);
++                            fwrite(reps[k].pData, 1, reps[k].dataSize, f);
++                            fclose(f);
++                        }
++                        ERR("PIPELINE-IR %s (%s, %zu bytes, text %u)\n", path, reps[k].name, reps[k].dataSize, reps[k].isText);
++                    }
++                }
++                for (k = 0; k < rep_count; k++)
++                    vkd3d_free(reps[k].pData);
++            }
++        }
++    }
++    if (state->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
++        ERR("PIPELINE-STATS pipeline %016"PRIx64" compute dxil %016"PRIx64".\n", (uint64_t)vk_pipeline, state->compute.code.meta.hash);
++    else
++        for (i = 0; i < state->graphics.stage_count; i++)
++            ERR("PIPELINE-STATS pipeline %016"PRIx64" stage %#x dxil %016"PRIx64".\n",
++                    (uint64_t)vk_pipeline, state->graphics.stages[i].stage, state->graphics.code[i].meta.hash);
++    for (i = 0; i < count; i++)
++    {
++        memset(&exec_info, 0, sizeof(exec_info));
++        exec_info.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
++        exec_info.pipeline = vk_pipeline;
++        exec_info.executableIndex = i;
++        stat_count = ARRAY_SIZE(stats);
++        for (j = 0; j < stat_count; j++)
++        {
++            memset(&stats[j], 0, sizeof(stats[j]));
++            stats[j].sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
++        }
++        if (VK_CALL(vkGetPipelineExecutableStatisticsKHR(device->vk_device, &exec_info, &stat_count, stats)) < 0)
++            continue;
++        for (j = 0; j < stat_count; j++)
++        {
++            switch (stats[j].format)
++            {
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
++                    ERR("PIPELINE-STATS pipeline %016"PRIx64" exec %u (%s, stages %#x) %s = %u\n", (uint64_t)vk_pipeline, i,
++                            props[i].name, props[i].stages, stats[j].name, stats[j].value.b32);
++                    break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
++                    ERR("PIPELINE-STATS pipeline %016"PRIx64" exec %u (%s, stages %#x) %s = %"PRId64"\n", (uint64_t)vk_pipeline, i,
++                            props[i].name, props[i].stages, stats[j].name, stats[j].value.i64);
++                    break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
++                    ERR("PIPELINE-STATS pipeline %016"PRIx64" exec %u (%s, stages %#x) %s = %"PRIu64"\n", (uint64_t)vk_pipeline, i,
++                            props[i].name, props[i].stages, stats[j].name, stats[j].value.u64);
++                    break;
++                case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
++                    ERR("PIPELINE-STATS pipeline %016"PRIx64" exec %u (%s, stages %#x) %s = %f\n", (uint64_t)vk_pipeline, i,
++                            props[i].name, props[i].stages, stats[j].name, stats[j].value.f64);
++                    break;
++                default:
++                    break;
++            }
++        }
++    }
++}
++
+ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+         struct d3d12_device *device,
+         const D3D12_SHADER_BYTECODE *code)
+@@ -3575,6 +3699,10 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (vkd3d_pipeline_stats_wanted(device))
++        flags2.flags |= VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR |
++                VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
++
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_info, &flags2);
+ 
+@@ -3657,6 +3785,9 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+         return hresult_from_vk_result(vr);
+     }
+ 
++    if (vkd3d_pipeline_stats_wanted(device))
++        vkd3d_log_pipeline_stats(device, state, state->compute.vk_pipeline);
++
+     if (feedback_info.pipelineStageCreationFeedbackCount)
+         vkd3d_report_pipeline_creation_feedback_results(&feedback_info);
+ 
+@@ -6961,6 +7092,10 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++    if (vkd3d_pipeline_stats_wanted(device))
++        flags2.flags |= VK_PIPELINE_CREATE_2_CAPTURE_STATISTICS_BIT_KHR |
++                VK_PIPELINE_CREATE_2_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
++
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_desc, &flags2);
+ 
+@@ -7035,6 +7170,9 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+         goto err;
+     }
+ 
++    if (vkd3d_pipeline_stats_wanted(device))
++        vkd3d_log_pipeline_stats(device, state, vk_pipeline);
++
+     if (feedback_info.pipelineStageCreationFeedbackCount)
+         vkd3d_report_pipeline_creation_feedback_results(&feedback_info);
+ 
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 26b09c1..14e80fc 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -163,6 +163,7 @@ struct vkd3d_vulkan_info
+     bool KHR_dynamic_rendering_local_read;
+     bool KHR_shader_untyped_pointers;
+     bool KHR_device_fault;
++    bool KHR_pipeline_executable_properties;
+     bool KHR_shader_abort;
+     bool KHR_shader_constant_data;
+     /* EXT device extensions */
+@@ -518,7 +519,9 @@ static inline bool vkd3d_private_data_object_name_ptr(REFGUID guid,
+      * but this avoids an additional, needless allocation
+      * and some games may spam SetName.
+      */
+-    if (!VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
++    /* Diagnostic build 2 (nativ64): with VKD3D_CONFIG=fault too, so that a named texture's memory is
++     * printed (NAMED-VA, address_binding_tracker.c). */
++    if (!VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && !VKD3D_CONFIG_FLAG_IS_SET(FAULT))
+         return false;
+ 
+     if (IsEqualGUID(guid, &WKPDID_D3DDebugObjectName))
+@@ -5435,6 +5438,7 @@ struct vkd3d_physical_device_info
+     VkPhysicalDeviceLineRasterizationFeaturesEXT line_rasterization_features;
+     VkPhysicalDeviceImageCompressionControlFeaturesEXT image_compression_control_features;
+     VkPhysicalDeviceFaultFeaturesKHR fault_features;
++    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeline_executable_features;
+     VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR swapchain_maintenance1_features;
+     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR shader_maximal_reconvergence_features;
+     VkPhysicalDeviceShaderQuadControlFeaturesKHR shader_quad_control_features;
+@@ -5830,6 +5834,8 @@ void vkd3d_address_binding_tracker_mark_user_thread();
+ void vkd3d_address_binding_tracker_cleanup(struct vkd3d_address_binding_tracker *tracker, struct d3d12_device *device);
+ void vkd3d_address_binding_tracker_assign_info(struct vkd3d_address_binding_tracker *tracker,
+         VkObjectType type, uint64_t handle, const union vkd3d_address_binding_report_resource_info *info);
++void vkd3d_address_binding_tracker_report_named(struct vkd3d_address_binding_tracker *tracker,
++        VkObjectType type, uint64_t handle, const void *object, const char *name);
+ void vkd3d_address_binding_tracker_assign_cookie(struct vkd3d_address_binding_tracker *tracker,
+         VkObjectType type, uint64_t handle, uint64_t cookie);
+ void vkd3d_address_binding_tracker_check_va(struct vkd3d_address_binding_tracker *tracker,
+diff --git a/libs/vkd3d/vulkan_procs.h b/libs/vkd3d/vulkan_procs.h
+index 6b82391..dac53e4 100644
+--- a/libs/vkd3d/vulkan_procs.h
++++ b/libs/vkd3d/vulkan_procs.h
+@@ -399,6 +399,11 @@ VK_DEVICE_EXT_PFN(vkSetDeviceMemoryPriorityEXT)
+ VK_DEVICE_EXT_PFN(vkCmdDecompressMemoryNV)
+ VK_DEVICE_EXT_PFN(vkCmdDecompressMemoryIndirectCountNV)
+ 
++/* VK_KHR_pipeline_executable_properties */
++VK_DEVICE_EXT_PFN(vkGetPipelineExecutablePropertiesKHR)
++VK_DEVICE_EXT_PFN(vkGetPipelineExecutableStatisticsKHR)
++VK_DEVICE_EXT_PFN(vkGetPipelineExecutableInternalRepresentationsKHR)
++
+ /* VK_KHR_device_fault */
+ VK_DEVICE_EXT_PFN(vkGetDeviceFaultReportsKHR)
+ VK_DEVICE_EXT_PFN(vkGetDeviceFaultDebugInfoKHR)
+diff --git a/meson.build b/meson.build
+index 89c5d23..7335e8b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -176,7 +176,7 @@ if vkd3d_platform == 'windows'
+ endif
+ 
+ vkd3d_build = vcs_tag(
+-  command : ['git', 'describe', '--always', '--exclude=*', '--abbrev=15', '--dirty=0'],
++  command : ['git', 'describe', '--always', '--exclude=*', '--abbrev=15'],
+   input   : 'vkd3d_build.h.in',
+   output  : 'vkd3d_build.h', fallback : '12345678')
+ 

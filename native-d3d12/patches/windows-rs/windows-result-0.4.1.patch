@@ -1,0 +1,39 @@
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-result-0.4.1/src/hresult.rs b/windows-result-0.4.1/src/hresult.rs
+--- a/windows-result-0.4.1/src/hresult.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-result-0.4.1/src/hresult.rs	2026-12-06 14:28:22.794912301 +0000
+@@ -121,7 +121,11 @@
+         }
+         #[cfg(not(windows))]
+         {
+-            unimplemented!()
++            // No thread error code to read here, so a failed Win32 call is `E_FAIL`.
++            // This used to be `unimplemented!()`, and the bindings come here for every
++            // BOOL function that answers FALSE (`GetClientRect(..).ok()`), so one
++            // function the Linux layer does not have aborted the process.
++            Self(0x8000_4005_u32 as i32)
+         }
+     }
+ 
+diff --color -ruN -x target -x Cargo.lock -x .cargo-ok -x Cargo.toml.orig -x .cargo_vcs_info.json a/windows-result-0.4.1/src/lib.rs b/windows-result-0.4.1/src/lib.rs
+--- a/windows-result-0.4.1/src/lib.rs	2006-07-24 02:21:28.000000000 +0100
++++ b/windows-result-0.4.1/src/lib.rs	2026-11-27 12:24:04.707399962 +0000
+@@ -17,15 +17,15 @@
+ mod bindings;
+ use bindings::*;
+ 
+-#[cfg(all(windows, not(windows_slim_errors)))]
++#[cfg(any())]
+ mod com;
+ 
+-#[cfg(windows)]
++
+ mod strings;
+-#[cfg(windows)]
++
+ use strings::*;
+ 
+-#[cfg(all(windows, not(windows_slim_errors)))]
++#[cfg(any())]
+ mod bstr;
+ 
+ mod error;
