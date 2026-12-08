@@ -317,8 +317,6 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 
 ## Known issues
 
-- 1.1.0 passed its unit and GPU tests but hasn't been played yet. If it misbehaves, 1.0.0 is
-  still on the Releases page.
 - Driving can hitch for up to about a second. In the logged runs the longest hitches were the
   game waiting for a pipeline that another thread was still building. Some hitches remain
   when the title meets a pipeline for the first time. `LARP_PIPELINE_WAIT_MULTI_DROP` (see

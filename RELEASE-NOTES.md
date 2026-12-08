@@ -2,8 +2,7 @@
 
 ## 1.1.0
 
-This release takes fixes and pipeline changes from upstream larp. It passed the unit and GPU
-tests but hasn't been played yet. If it misbehaves, go back to 1.0.0.
+This release takes fixes and pipeline changes from upstream larp.
 
 ### Changes from upstream larp
 
