@@ -10,19 +10,14 @@ It is a beta, tested on one machine with two graphics cards (see [Tested on](#te
 
 ```mermaid
 flowchart TD
-    disk["Title files on disk"] --> loader["nativ64-run: map the executable"]
-    loader -->|"Link imports to Linux code"| title["Title x86-64 code in a Linux process"]
-    title -->|"Xbox Direct3D 12"| larp["larp renderer (larp-native/)"]
-    larp -->|"Direct3D 12"| vkd3d["vkd3d-proton, native Linux build"]
-    vkd3d --> vk["Vulkan driver"]
-    vk --> gpu["GPU"]
-    title -.->|"experimental"| direct["Direct Vulkan engine (vulkan-engine/)"]
-    direct -.-> vk
-    title --> host["System services (nativ64/)"]
-    host --> sound["Sound: PipeWire or PulseAudio"]
-    host --> input["Input: gamepad, Wayland keyboard and mouse"]
-    host --> files["Files, memory and threads"]
-    larp --> window["Wayland window (native-d3d12/)"]
+    files["Title files"] --> loader["nativ64-run<br/>loads the executable"]
+    loader --> title["Title code<br/>as a Linux process"]
+    title --> host["System services<br/>sound, input, files, threads"]
+    title --> larp["larp<br/>Xbox D3D12 to D3D12"]
+    title -.->|experimental| direct["Direct Vulkan engine"]
+    larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
+    vkd3d --> gpu["Vulkan driver and GPU"]
+    direct -.-> gpu
 ```
 
 An Xbox Series title is an x86-64 executable in the Windows PE format. A PC processor runs
