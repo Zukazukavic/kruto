@@ -44,7 +44,7 @@ The same actions work without the window:
 | `--check` | Runs `run-native.sh --check`, the import check, with the larp binary. It opens no window |
 | `--card nvidia\|amd` | Saves the card for runs and prepares |
 | `--presets` | Lists the presets, yours and the built-in profiles. Each built-in is marked, with whether it has been played |
-| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. It comes before `--card`, so `--load-preset "larp NVIDIA" --card amd` works |
+| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. It comes before `--card`, so `--load-preset diagnostics --card amd` works |
 
 ## Settings page
 
@@ -109,7 +109,7 @@ prepare, the next run translates its shaders again.
 
 The launcher unsets `VICTORY_XG_CONSOLE_DEFAULTS` for larp so XG and the renderer use the same texture layout.
 
-In the Engine group, Upscaler defaults to Off in every built-in profile. Off leaves
+In the Engine group, Upscaler defaults to Off. Off leaves
 `LARP_UPSCALER` alone. Without an override the game uses its own upscaler. DLSS sets
 `LARP_UPSCALER=dlss` for NVIDIA Super Resolution. FSR 3.1 sets `LARP_UPSCALER=fsr` for
 FidelityFX Super Resolution on either card. Both are experimental. Neither enables frame
@@ -121,8 +121,14 @@ generation. When the run selects DLSS or FSR, the launcher adds `no_descriptor_h
 default leaves `LARP_RESOLUTION` alone. Without an override the game picks 3840x2160.
 Window size is separate: it sizes the Wayland window, not the scene.
 
-The Engine settings below Resolution apply only to DLSS and FSR. Default leaves the
-variable alone in every built-in profile. Render scale sets the input size as a fraction
+**Frame-rate cap** limits the game's own frames to 30, 40, 60, 120 or 240 per second.
+Game default leaves `LARP_FRAME_RATE` alone. Without an override the game uses 30.
+All play profiles use 60. The 120 and 240 fps caps shorten the game clock's smallest
+step and have not been tried. If an older preset still has `LARP_FRAME_RATE=60` in
+Extra variables, remove that word to use the cap you choose here.
+
+The Engine settings below Frame-rate cap apply only to DLSS and FSR. Default leaves the
+variable alone. Render scale sets the input size as a fraction
 of the output. At 3840x2160, Performance renders at half size on each side before rounding
 to the 16-pixel grid. Native keeps the output size on that grid. You can also type a scale
 from 0.33 to 1. Sharpening takes a strength from 0 to 1. Without a saved larp setting or
@@ -153,8 +159,9 @@ Use the extra line for other larp switches such as `LARP_LOG`. The engine keeps 
 settings in `~/.local/state/nativ64-launcher/larp-settings.ini` and writes that file with
 its defaults at its first run. The launcher does not change that file.
 
-In the game window, F9 shows or hides the performance overlay. F10 opens larp's settings
-menu. The arrows, Enter, Escape and Tab drive it. The gamepad does not.
+The built-in profiles leave the performance overlay off. Press F9 in the game window to show
+or hide it. F10 opens larp's settings menu. The arrows, Enter, Escape and Tab drive it.
+The gamepad does not.
 
 The Cheats setting (Gameplay group, off by default) adds a Cheats page at the end of that
 menu. It restores health, moves the wanted level up or down, changes the weather, moves the
@@ -221,17 +228,28 @@ launcher checks it too.
 
 Under "vkd3d-proton fault report", "Fault, no descriptor heap" keeps vkd3d-proton on its
 older descriptor path. On radv, the newer path deforms the characters' mouths (run kHqDK7),
-and on NVIDIA it drew red lines where floor and wing textures meet (runs oD0HWn, IbIdJt). Both
-larp profiles set it. On the older path the stock builds take at most 1,000,000 views in a
+and on NVIDIA it drew red lines where floor and wing textures meet (runs oD0HWn, IbIdJt). All
+six play profiles set it. On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
 `prefix-v32-bigheap` take 2^22 views.
 
 ## Built-in profiles
 
-The two play profiles use the same window, audio and renderer settings, including a
-60 fps cap. "larp AMD" selects Mesa and the AMD shader cache. "larp NVIDIA" selects
-the NVIDIA driver cache and enables Smooth Motion. Both disable the vkd3d-proton
-descriptor heap. The "diagnostics" profile starts from the defaults and enables larp
+For play, load the profile for your card and output resolution:
+
+| NVIDIA | AMD | Render scale | Window |
+| --- | --- | --- | --- |
+| NVIDIA 1080p DLSS | AMD 1080p FSR | Native, 1920x1072 to 1920x1080 on the 16-pixel grid | Fullscreen |
+| NVIDIA 1440p DLSS | AMD 1440p FSR | Quality, 1712x960 to 2560x1440 | Fullscreen |
+| NVIDIA 4K DLSS | AMD 4K FSR | Quality, 2560x1440 to 3840x2160 | Fullscreen |
+
+All six profiles set a 60 fps cap and use the same audio settings. AMD selects Mesa
+and its shader cache. NVIDIA selects the NVIDIA driver cache and enables Smooth Motion.
+Sharpening, the DLSS model and frame generation keep their defaults. None of the six
+has been played. The scale choices come from a CPU-bound 1080p run on the RTX 5090.
+At about 50 fps, the GPU needed only 2 ms per frame.
+
+The "diagnostics" profile starts from the defaults and enables larp
 debug logs and vkd3d-proton fault breadcrumbs. Select the card after loading it. The
 profile changes settings, not binaries. To use diagnostics compiled into larp, build
 with `--features larp-diagnostics --target-dir target/larp-diag` and set `NATIV64_RUN`
@@ -241,9 +259,9 @@ A built-in profile cannot be deleted or changed from the launcher. If you save a
 under a built-in's name, your preset takes its place in the list. Delete yours and the
 built-in comes back.
 
-The profiles are in `launcher/nativ64_launcher/profiles.toml`. Each lists only the values
-that differ from the defaults, plus an extra line, and can start from another profile or
-from a preset of yours. A comment above each value or group of values says where it comes
+The profiles are in `launcher/nativ64_launcher/profiles.toml`. A profile can start from another
+profile or from a preset of yours. It overrides individual settings and can append extra
+variables. A comment above each value or group of values says where it comes
 from and how sure it is. A test checks every name and value against the settings table.
 
 ## Play, Stop and Check

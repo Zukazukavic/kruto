@@ -6,7 +6,7 @@
 #   ./run.sh --check --game-dir DIR the windowless import check: loads the game's executable,
 #                                   runs none of it, opens no window
 #   ./run.sh [launcher options]     anything else goes to the launcher, for example
-#                                   --game-dir DIR, --load-preset "larp NVIDIA", --play,
+#                                   --game-dir DIR, --load-preset "NVIDIA 1080p DLSS", --play,
 #                                   --prepare, --print-env (./run.sh --help lists them)
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)

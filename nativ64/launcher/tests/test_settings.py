@@ -15,7 +15,7 @@ from nativ64_launcher.settings import TABLE, load_table, read_victory_file
 class Table(unittest.TestCase):
     def test_every_entry_is_complete(self):
         t = load_table()
-        self.assertGreaterEqual(len(t.switches), 25)
+        self.assertGreaterEqual(len(t.switches), 49)
         for s in t.switches:
             self.assertTrue(s.label and s.description and s.choices, s.id)
             self.assertIsNotNone(s.choice_for(s.default), s.id)

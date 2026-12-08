@@ -66,6 +66,19 @@ impl Opt {
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
     }
 
+    fn start(&mut self, set_present_size: impl FnOnce(u32, u32)) {
+        self.running = self.wanted;
+        let value = self.written();
+        if matches!(self.def.target, Target::OutputSize { .. }) {
+            // A 4K UI plane must not enlarge an explicitly requested output.
+            if let Some((w, h)) = value.map(size_of) {
+                set_present_size(w, h);
+            }
+        } else if self.def.target != Target::Language || value.is_some() {
+            ours(self.def.target, value);
+        }
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
@@ -368,29 +381,15 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
-/// Reads the settings file at `path`, writing it with its defaults first
-/// if there is none, and says in the log what it changes. Call before the
-/// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
-            }
-        }
-    }
-    None
+    output_size()
 }
 
+/// Reads the settings file at `path`, writing it with its defaults first
+/// if there is none, and says in the log what it changes. Call before the
+/// title runs.
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -457,10 +456,7 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
-        }
+        o.start(larp_gpu::set_present_size);
     }
     let set: Vec<String> = opts
         .iter()
@@ -895,8 +891,31 @@ pub fn output_size() -> Option<(u32, u32)> {
 }
 
 #[cfg(test)]
-mod provider_switches {
+mod tests {
     use super::*;
+
+    #[test]
+    fn presenter_gets_the_titles_explicit_startup_resolution_only() {
+        let def = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+        for (env, file, expected) in [
+            (Some("1920x1080"), "2560x1440", Some((1920, 1080))),
+            (None, "2560x1440", Some((2560, 1440))),
+            (None, "default", None),
+        ] {
+            let mut opt = Opt {
+                def,
+                wanted: parse(def, file).unwrap(),
+                env: env.map(|text| (text.to_owned(), env_value(def, text).unwrap())),
+                running: None,
+                queued: None,
+                title: None,
+            };
+            let mut presented = None;
+            opt.start(|w, h| presented = Some((w, h)));
+            assert_eq!(presented, expected);
+            assert_eq!(presented, opt.written().map(size_of));
+        }
+    }
 
     #[test]
     fn named_and_numbered_providers_and_generated_counts_match_larp() {

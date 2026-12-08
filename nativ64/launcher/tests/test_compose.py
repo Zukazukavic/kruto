@@ -51,7 +51,8 @@ class UpscalerOptions(TempHome):
         core = Core(self.paths)
         for profile in core.presets.profiles():
             core.store.apply_snapshot(core.presets.get(profile))
-            self.assertTrue(choices.keys().isdisjoint(core.compose(RUN).environ({})), profile)
+            defaults = choices.keys() if profile == "diagnostics" else choices.keys() - {"LARP_UPSCALER_SCALE"}
+            self.assertTrue(defaults.isdisjoint(core.compose(RUN).environ({})), profile)
         for key, offered in choices.items():
             with self.subTest(key=key):
                 switch = core.table.by_id(key)
@@ -114,9 +115,8 @@ class Composition(TempHome):
     def test_fsr_disables_descriptor_heap_without_replacing_other_flags(self):
         core = Core(self.paths)
         self.assertIsNotNone(core.table.by_id("LARP_UPSCALER").choice_for("fsr"))
-        for profile in core.presets.profiles():
-            core.store.apply_snapshot(core.presets.get(profile))
-            self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}), profile)
+        core.store.apply_snapshot(core.presets.get("diagnostics"))
+        self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}))
         for setting, extra, expected in (
             ("fsr", "-u VKD3D_CONFIG", "no_descriptor_heap"),
             ("fsr", "VKD3D_CONFIG=fault", "fault,no_descriptor_heap"),
@@ -151,15 +151,41 @@ class Composition(TempHome):
         key = "LARP_RESOLUTION"
         switch = core.table.by_id(key)
         self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160"])
-        for profile in core.presets.profiles():
-            core.store.apply_snapshot(core.presets.get(profile))
-            self.assertNotIn(key, core.compose(RUN).environ({}), profile)
+        core.store.apply_snapshot(core.presets.get("diagnostics"))
+        self.assertNotIn(key, core.compose(RUN).environ({}))
         core.store.set(key, "2560x1440")
         self.assertEqual(core.compose(RUN).set[key], "2560x1440")
         core.store.set_many({key: ""}, extra="")
         self.assertEqual(core.compose(RUN).environ({key: "1920x1080"})[key], "1920x1080")
         core.store.set_many({}, extra="LARP_RESOLUTION=3840x2160")
         self.assertEqual(core.compose(RUN).environ({key: "1920x1080"})[key], "3840x2160")
+
+    def test_frame_rate_cap_in_play_profiles(self):
+        core = Core(self.paths)
+        key = "LARP_FRAME_RATE"
+        switch = core.table.by_id(key)
+        self.assertEqual((switch.group, switch.default, switch.free), ("engine", "", False))
+        self.assertEqual([c.value for c in switch.choices], ["", "30", "40", "60", "120", "240"])
+        for profile in core.presets.profiles().keys() - {"diagnostics"}:
+            with self.subTest(profile=profile):
+                core.store.apply_snapshot(core.presets.get(profile))
+                self.assertEqual(core.compose(RUN).environ({})[key], "60")
+                core.store.set(key, "120")
+                self.assertEqual(core.compose(RUN).environ({key: "40"})[key], "120")
+                core.store.set(key, "")
+                c = core.compose(RUN)
+                self.assertNotIn(key, c.environ({}))
+                self.assertEqual(c.environ({key: "40"})[key], "40")
+
+    def test_saved_frame_rate_extra_still_wins(self):
+        core = Core(self.paths)
+        key = "LARP_FRAME_RATE"
+        core.store.apply_snapshot({"values": {}, "extra": "LARP_FRAME_RATE=60"})
+        core.store.set(key, "120")
+        c = core.compose(RUN)
+        self.assertEqual(c.errors + c.warnings, [])
+        self.assertEqual([line for line in c.lines() if key in line], ["LARP_FRAME_RATE=60"])
+        self.assertEqual(c.environ({key: "40"})[key], "60")
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)

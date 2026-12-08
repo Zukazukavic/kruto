@@ -2,6 +2,7 @@ kind	name	reader
 switch	card	launcher/nativ64_launcher/compose.py:223
 switch	LARP_UPSCALER	../larp-native/crates/larp-gpu/src/dlss.rs:73,961; ../larp-native/crates/larp-gpu/src/dlss.rs:952
 switch	LARP_RESOLUTION	../larp-native/crates/larp-game/src/settings.rs:280; crates/nativ64-larp/src/hle/settings.rs:179; crates/nativ64-larp/src/hooks/mod.rs:52; crates/nativ64-larp/src/hle/settings.rs:692
+switch	LARP_FRAME_RATE	../larp-native/crates/larp-game/src/settings.rs:293; crates/nativ64-larp/src/hle/settings.rs:179; ../larp-native/crates/larp-gpu/src/frame.rs:87
 switch	LARP_UPSCALER_SCALE	../larp-native/crates/larp-game/src/settings.rs:320; crates/nativ64-larp/src/hle/settings.rs:179; ../larp-native/crates/larp-gpu/src/dlss.rs:198,327
 switch	LARP_SHARPENING	../larp-native/crates/larp-game/src/settings.rs:342; crates/nativ64-larp/src/hle/settings.rs:179; ../larp-native/crates/larp-gpu/src/dlss.rs:1977; ../larp-native/crates/larp-gpu/src/fsr.rs:553
 switch	LARP_DLSS_PRESET	../larp-native/crates/larp-gpu/src/dlss.rs:914; ../larp-native/crates/larp-gpu/src/dlss/vulkan.rs:221,300
@@ -62,7 +63,6 @@ runtime env	LARP_DXGI_LIBRARY	../larp-native/crates/win32-linux/src/dxgi.rs:47
 runtime env	LARP_EMIT_DUMP	crates/nativ64-larp/src/prepare/translate.rs:531
 runtime env	LARP_EXPOSURE	../larp-native/crates/larp-game/src/settings.rs:386; crates/nativ64-larp/src/hle/settings.rs:179
 runtime env	LARP_FIRST_PERSON	../larp-native/crates/larp-game/src/settings.rs:466; crates/nativ64-larp/src/hle/settings.rs:179
-runtime env	LARP_FRAME_RATE	../larp-native/crates/larp-gpu/src/frame.rs:87
 runtime env	LARP_GAME_DIR	crates/nativ64-larp/src/prepare.rs:948
 runtime env	LARP_HOLD_HEAPS_S	../larp-native/crates/larp-gpu/src/heaphold.rs:88
 runtime env	LARP_HOLD_RELEASED_S	../larp-native/crates/larp-gpu/src/hold.rs:85

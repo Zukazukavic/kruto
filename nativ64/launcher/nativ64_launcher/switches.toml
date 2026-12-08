@@ -81,6 +81,21 @@ choices = [
 ]
 
 [[switch]]
+var = "LARP_FRAME_RATE"
+group = "engine"
+label = "Frame-rate cap"
+description = "Limits how many frames the game draws per second. The game defaults to 30. The play profiles use 60. The 120 and 240 fps caps also shorten the game clock's smallest step. Neither has been tried."
+default = ""
+choices = [
+  { value = "", label = "Game default (30)" },
+  { value = "30", label = "30" },
+  { value = "40", label = "40" },
+  { value = "60", label = "60" },
+  { value = "120", label = "120" },
+  { value = "240", label = "240" },
+]
+
+[[switch]]
 var = "LARP_UPSCALER_SCALE"
 group = "engine"
 label = "Upscaler render scale"

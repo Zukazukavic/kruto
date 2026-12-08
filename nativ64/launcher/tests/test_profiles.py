@@ -21,9 +21,18 @@ from nativ64_launcher.settings import PROFILES, Presets, check_profiles, load_pr
 
 RUN = "/RUN-DIR"
 CARD = compose.CARD_ID
-PROFILES_IN_ORDER = ["larp NVIDIA", "larp AMD", "diagnostics"]
+UPSCALED = {
+    f"{card} {label} {provider}": (card, resolution, provider.lower(), scale)
+    for card, provider in (("NVIDIA", "DLSS"), ("AMD", "FSR"))
+    for label, resolution, scale in (("1080p", "1920x1080", "1"),
+                                     ("1440p", "2560x1440", "0.6666667"),
+                                     ("4K", "3840x2160", "0.6666667"))
+}
+PROFILES_IN_ORDER = ["diagnostics", *UPSCALED]
+PROFILE_CARDS = {"diagnostics": "NVIDIA",
+                 **{name: card for name, (card, *_) in UPSCALED.items()}}
 CARDS = {"NVIDIA": ("nvidia", "RTX 5090"), "AMD": ("amd", "RX 9070")}
-LARP_EXTRAS = ["LARP_FRAME_RATE=60", "LARP_KEEP_ALL=1", "LARP_PERF_OVERLAY=1",
+LARP_EXTRAS = ["LARP_KEEP_ALL=1",
                "LARP_NULL_RETURNED_SLOTS=1", "LARP_HOLD_RELEASED_S=60", "LARP_HOLD_HEAPS_S=600",
                "LARP_QUAD_VARIANT_STRICT=1"]
 
@@ -35,27 +44,27 @@ class TheFile(unittest.TestCase):
     def test_every_id_and_value_is_the_tables(self):
         self.assertEqual(check_profiles(load_table(), load_profiles()), [])
 
-    def test_only_values_that_differ_from_the_defaults_besides_the_card(self):
+    def test_only_overrides_besides_card_and_fullscreen_size(self):
         table = load_table()
         for p in load_profiles().values():
             for sid, value in p.values.items():
-                if sid != CARD:
-                    self.assertFalse(table.by_id(sid).is_default(value), f"{p.name}: {sid}={value!r} is the default")
+                if sid == "NATIV64_WINDOW_SIZE" and p.values.get("NATIV64_WINDOW") == "fullscreen":
+                    self.assertEqual(value, "", p.name)
+                elif sid != CARD:
+                    self.assertNotEqual(value, table.by_id(sid).default, f"{p.name}: {sid}")
 
     def test_each_names_its_card(self):
         for p in load_profiles().values():
-            card = "NVIDIA" if p.name == "diagnostics" else p.name.split()[1]
+            card = PROFILE_CARDS[p.name]
             self.assertEqual(p.values[CARD], CARDS[card][0], p.name)
 
     def test_what_has_been_played(self):
-        self.assertEqual([p.name for p in load_profiles().values() if p.played],
-                         ["larp NVIDIA", "larp AMD"])
+        self.assertFalse(any(p.played for p in load_profiles().values()))
 
-    def test_each_says_what_has_run(self):
-        about = {name: p.about for name, p in load_profiles().items()}
-        self.assertIn("2026-12-08", about["larp NVIDIA"])
-        self.assertIn("2026-12-06", about["larp AMD"])
-        self.assertIn("untested", about["larp AMD"])
+    def test_each_play_profile_says_it_has_not_run(self):
+        profiles = load_profiles()
+        for name in UPSCALED:
+            self.assertIn("Not yet played", profiles[name].about, name)
 
     def test_each_value_or_group_has_a_comment_line_above_it(self):
         """Its evidence. A value line follows a comment line or another value line of the group."""
@@ -78,28 +87,31 @@ class TheFile(unittest.TestCase):
         body = PROFILES.read_text().split("\n[[profile]]\n", 1)[1]
         self.assertNotIn("guess", body)
 
-    def test_the_profiles_follow_from_one_another_as_decided(self):
-        presets = Presets(PROFILES.with_suffix(".unused"))
-        p = {name: presets.profile(name)["values"] for name in PROFILES_IN_ORDER}
-        smooth = "NVPRESENT_ENABLE_SMOOTH_MOTION"
-        self.assertEqual(p["larp NVIDIA"], {CARD: "nvidia", "NATIV64_CONSOLE_MODE": "series-x",
-                                            "NATIV64_WINDOW_SIZE": "1920x1080", "NATIV64_APU_MAP_ONE_ARG": "1",
-                                            "NATIV64_XAPU_WORKER": "1", "NATIV64_THREAD_PRIORITY": "1", smooth: "1",
-                                            "captures": "off", "VICTORY_REFRESH_CHECK": "0",
-                                            "VKD3D_CONFIG": "fault,no_descriptor_heap"})
-        self.assertEqual(p["larp AMD"], {k: v for k, v in p["larp NVIDIA"].items() if k != smooth} | {CARD: "amd"})
-        extra = {name: presets.profile(name)["extra"] for name in PROFILES_IN_ORDER}
-        self.assertEqual(p["diagnostics"]["VKD3D_CONFIG"], "fault,breadcrumbs")
-        self.assertEqual(extra["diagnostics"], "LARP_LOG=debug")
-        for name in ("larp NVIDIA", "larp AMD"):
-            self.assertCountEqual(extra[name].split(), LARP_EXTRAS, name)
+    def test_play_settings_and_diagnostics(self):
+        profiles = load_profiles()
+        common = {"NATIV64_CONSOLE_MODE": "series-x", "NATIV64_APU_MAP_ONE_ARG": "1",
+                  "NATIV64_XAPU_WORKER": "1", "NATIV64_THREAD_PRIORITY": "1", "captures": "off",
+                  "VICTORY_REFRESH_CHECK": "0", "LARP_FRAME_RATE": "60", "VKD3D_CONFIG": "fault,no_descriptor_heap",
+                  "NATIV64_WINDOW": "fullscreen", "NATIV64_WINDOW_SIZE": ""}
+        for name, (card, resolution, provider, scale) in UPSCALED.items():
+            with self.subTest(name=name):
+                expected = common | {CARD: card.lower(), "LARP_RESOLUTION": resolution,
+                                     "LARP_UPSCALER": provider, "LARP_UPSCALER_SCALE": scale}
+                if card == "NVIDIA":
+                    expected["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
+                self.assertEqual(profiles[name].values, expected)
+                self.assertEqual(profiles[name].extra.split(), LARP_EXTRAS)
+        self.assertEqual(profiles["diagnostics"].values, {CARD: "nvidia", "VKD3D_CONFIG": "fault,breadcrumbs"})
+        self.assertEqual(profiles["diagnostics"].extra, "LARP_LOG=debug")
 
     def test_no_wave_rdna_card_memory_or_radv_variable_on_amd(self):
         for name, x in load_profiles().items():
             if x.values[CARD] != "amd":
                 continue
-            # The shared larp extras do not select a card or driver.
-            text = " ".join([*(w for w in x.extra.split() if w not in LARP_EXTRAS), *x.values])
+            # These larp settings do not select a card or driver.
+            extra = [w for w in x.extra.split() if w not in LARP_EXTRAS]
+            text = " ".join([*extra, *(x.values.keys() - {"LARP_FRAME_RATE", "LARP_RESOLUTION",
+                                                           "LARP_UPSCALER", "LARP_UPSCALER_SCALE"})])
             for word in ("WAVE", "RDNA", "RADV", "ACO_", "CARD_WINDOWS", "CARD_HARD", "VRAM", "LARP_", "NVPRESENT"):
                 self.assertNotIn(word, text, name)
 
@@ -191,7 +203,7 @@ class InTheList(TempHome):
 
     def test_loading_one_is_loading_a_preset(self):
         core = Core(self.paths)
-        core.store.apply_snapshot(core.presets.get("larp AMD"))
+        core.store.apply_snapshot(core.presets.get("AMD 1080p FSR"))
         v = core.store.values()
         self.assertEqual(v[CARD], "amd")
         diffs = sorted(core.differences())  # (sorted: the settings file keeps its lines' order)
@@ -210,30 +222,45 @@ class InTheList(TempHome):
             core.store.defaults()
             core.store.apply_snapshot(core.presets.get(name))
             c = core.compose(RUN)
-            card = "NVIDIA" if name == "diagnostics" else name.split()[1]
+            card = PROFILE_CARDS[name]
             self.assertEqual(c.errors, [], name)
             self.assertEqual((c.card, c.set["NATIV64_GPU"]), CARDS[card], name)
             self.assertEqual("MESA_SHADER_CACHE_DIR" in c.set, card == "AMD", name)
             if card == "AMD":
                 self.assertFalse([k for k in c.set if k.startswith(("NVPRESENT_", "__GL_"))], name)
 
+    def test_upscaled_profiles_compose(self):
+        core = Core(self.paths)
+        for name, (card, resolution, provider, scale) in UPSCALED.items():
+            with self.subTest(name=name):
+                core.store.apply_snapshot(core.presets.get(name))
+                env = core.compose(RUN).environ({})
+                self.assertEqual(env["LARP_RESOLUTION"], resolution)
+                self.assertEqual(env["LARP_UPSCALER"], provider)
+                self.assertEqual(env["LARP_UPSCALER_SCALE"], scale)
+                self.assertEqual(env["LARP_FRAME_RATE"], "60")
+                self.assertIn("no_descriptor_heap", env["VKD3D_CONFIG"].split(","))
+                self.assertEqual(env.get("NVPRESENT_ENABLE_SMOOTH_MOTION"), "1" if card == "NVIDIA" else None)
+                self.assertEqual(env.get("NATIV64_WINDOW"), "fullscreen")
+                self.assertNotIn("NATIV64_WINDOW_SIZE", env)
+
     def test_a_users_preset_of_the_same_name_wins(self):
         core = Core(self.paths)
         mine = {"values": {"VICTORY_DSP_GAIN": "1"}, "extra": "X=1"}
-        core.presets.save("larp AMD", mine)
-        self.assertFalse(core.presets.is_builtin("larp AMD"))
-        self.assertEqual(core.presets.get("larp AMD"), mine)
-        self.assertEqual(core.presets.all()["larp AMD"], mine)
-        self.assertEqual(core.presets.names().count("larp AMD"), 1)
-        core.presets.delete("larp AMD")
-        self.assertTrue(core.presets.is_builtin("larp AMD"), "the built-in comes back")
-        self.assertEqual(core.presets.get("larp AMD")["values"][CARD], "amd")
+        core.presets.save("AMD 1080p FSR", mine)
+        self.assertFalse(core.presets.is_builtin("AMD 1080p FSR"))
+        self.assertEqual(core.presets.get("AMD 1080p FSR"), mine)
+        self.assertEqual(core.presets.all()["AMD 1080p FSR"], mine)
+        self.assertEqual(core.presets.names().count("AMD 1080p FSR"), 1)
+        core.presets.delete("AMD 1080p FSR")
+        self.assertTrue(core.presets.is_builtin("AMD 1080p FSR"), "the built-in comes back")
+        self.assertEqual(core.presets.get("AMD 1080p FSR")["values"][CARD], "amd")
 
     def test_a_built_in_cannot_be_deleted(self):
         core = Core(self.paths)
         with self.assertRaisesRegex(ValueError, "built-in profile"):
-            core.presets.delete("larp AMD")
-        self.assertIn("larp AMD", core.presets.names())
+            core.presets.delete("AMD 1080p FSR")
+        self.assertIn("AMD 1080p FSR", core.presets.names())
         self.assertFalse(self.paths.presets.exists())
         with self.assertRaises(KeyError):
             core.presets.get("no such preset")
@@ -248,22 +275,33 @@ class Cli(TempHome):
     def test_the_listing_marks_the_built_ins(self):
         core = Core(self.paths)
         core.presets.save("Mine", {"values": {}, "extra": ""})
-        core.presets.save("larp AMD", {"values": {}, "extra": ""})
+        core.presets.save("AMD 1080p FSR", {"values": {}, "extra": ""})
         out = io.StringIO()
         self.assertEqual(cli.main(["--presets"], core=core, out=out, err=io.StringIO()), 0)
-        self.assertEqual(out.getvalue().splitlines(), [
-            "diagnostics  built-in, never run",
-            "larp AMD     yours, in place of the built-in",
-            "larp NVIDIA  built-in, played",
-            "Mine         yours",
-        ])
+        labels = {name: "built-in, never run" for name in PROFILES_IN_ORDER}
+        labels.update({"AMD 1080p FSR": "yours, in place of the built-in", "Mine": "yours"})
+        width = max(map(len, labels))
+        self.assertEqual(out.getvalue().splitlines(),
+                         [f"{name:<{width}}  {labels[name]}" for name in sorted(labels, key=str.casefold)])
+
+    def test_print_env_matches_play_for_each_profile(self):
+        self.fake_larp_binary()
+        core = Core(self.paths)
+        for name in PROFILES_IN_ORDER:
+            with self.subTest(name=name):
+                core.store.apply_snapshot(core.presets.get(name))
+                out = io.StringIO()
+                self.assertEqual(cli.main(["--print-env"], core=core, out=out, err=io.StringIO()), 0)
+                printed = [line for line in out.getvalue().splitlines() if not line.startswith("#")]
+                play = core.run_compose()(compose.RUN_DIR).for_base(os.environ)
+                self.assertEqual(printed, play.lines())
 
     def test_load_preset_then_the_card(self):
         core = Core(self.paths)
         err = io.StringIO()
-        self.assertEqual(cli.main(["--load-preset", "larp NVIDIA", "--card", "amd"], core=core,
+        self.assertEqual(cli.main(["--load-preset", "NVIDIA 1080p DLSS", "--card", "amd"], core=core,
                                   out=io.StringIO(), err=err), 0)
-        self.assertEqual(err.getvalue().splitlines(), ["preset loaded: larp NVIDIA", "card: AMD (RX 9070)"])
+        self.assertEqual(err.getvalue().splitlines(), ["preset loaded: NVIDIA 1080p DLSS", "card: AMD (RX 9070)"])
         v = Core(self.paths).store.values()
         self.assertEqual((v["NATIV64_CONSOLE_MODE"], v[CARD]), ("series-x", "amd"))
         err = io.StringIO()
@@ -297,39 +335,39 @@ class Window(TempHome):
         self.s.preset.setCurrentIndex(self.s.preset.findData(name))
 
     def test_built_ins_are_marked_and_cannot_be_deleted(self):
-        self.assertEqual(self.items(), ["diagnostics (built-in)", "larp AMD (built-in)", "larp NVIDIA (built-in)", "Mine"])
-        self.pick("larp NVIDIA")
+        self.assertEqual(self.items(), sorted(["Mine", *(f"{n} (built-in)" for n in PROFILES_IN_ORDER)], key=str.casefold))
+        self.pick("NVIDIA 1080p DLSS")
         self.assertTrue(self.s.load_btn.isEnabled())
         self.assertFalse(self.s.del_btn.isEnabled())
-        self.assertIn("Played.", self.s.preset.itemData(self.s.preset.currentIndex(), self.tip))
+        self.assertIn("It has never run.", self.s.preset.itemData(self.s.preset.currentIndex(), self.tip))
         self.pick("Mine")
         self.assertTrue(self.s.del_btn.isEnabled())
 
     def test_loading_a_built_in_shows_in_the_differences(self):
-        self.pick("larp AMD")
+        self.pick("AMD 1080p FSR")
         self.s.load_btn.click()
         self.assertEqual(self.s.combos[CARD].currentData(), "amd")
         diff = self.s.diff.toPlainText()
         self.assertIn("NATIV64_GPU=RX 9070    [card]", diff)
-        self.assertEqual(self.s.preset.currentData(), "larp AMD", "the choice stays")
+        self.assertEqual(self.s.preset.currentData(), "AMD 1080p FSR", "the choice stays")
 
     def test_saving_under_a_built_ins_name_makes_a_preset_of_the_users(self):
         Q = self.QtWidgets
         self.c.store.set("VICTORY_DSP_GAIN", "3")
-        self.pick("larp NVIDIA")
-        with patch.object(Q.QInputDialog, "getText", return_value=("larp NVIDIA", True)) as ask, \
+        self.pick("NVIDIA 1080p DLSS")
+        with patch.object(Q.QInputDialog, "getText", return_value=("NVIDIA 1080p DLSS", True)) as ask, \
                 patch.object(Q.QMessageBox, "question", return_value=Q.QMessageBox.StandardButton.Yes) as sure:
             self.s.save_btn.click()
-        self.assertEqual(ask.call_args.kwargs["text"], "larp NVIDIA")
+        self.assertEqual(ask.call_args.kwargs["text"], "NVIDIA 1080p DLSS")
         self.assertIn("is a built-in profile", sure.call_args.args[2])
-        self.assertIn("larp NVIDIA", self.items())
-        self.assertNotIn("larp NVIDIA (built-in)", self.items())
-        self.assertEqual(self.c.presets.user()["larp NVIDIA"]["values"]["VICTORY_DSP_GAIN"], "3")
+        self.assertIn("NVIDIA 1080p DLSS", self.items())
+        self.assertNotIn("NVIDIA 1080p DLSS (built-in)", self.items())
+        self.assertEqual(self.c.presets.user()["NVIDIA 1080p DLSS"]["values"]["VICTORY_DSP_GAIN"], "3")
         self.assertTrue(self.s.del_btn.isEnabled())
         with patch.object(Q.QMessageBox, "question", return_value=Q.QMessageBox.StandardButton.Yes) as sure:
             self.s.del_btn.click()
         self.assertIn("The built-in profile of this name comes back.", sure.call_args.args[2])
-        self.assertIn("larp NVIDIA (built-in)", self.items())
+        self.assertIn("NVIDIA 1080p DLSS (built-in)", self.items())
 
 
 if __name__ == "__main__":

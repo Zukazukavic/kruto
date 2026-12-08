@@ -8,21 +8,24 @@ distributions, build from source. You need your own copy of the game files.
 
 ### Launcher and rendering
 
-The launcher has a Help tab and three profiles: larp NVIDIA, larp AMD and diagnostics.
-Resolution controls the scene size. Upscaler offers Off (the game default), DLSS through NGX
-on NVIDIA cards, or FidelityFX FSR 3.1.6 on any vendor's card. Both upscalers are experimental.
+The launcher has a Help tab, a `diagnostics` profile and six fullscreen presets for
+1080p, 1440p and 4K. The NVIDIA presets use DLSS and the AMD presets use FSR. None of the
+six has been played yet. Frame-rate cap offers 30, 40, 60, 120 and 240 fps. The presets use 60.
+
+Resolution now sets the swap chain size as well as the scene output. Upscaler offers Off
+(the game's own upscaler), DLSS through NGX on NVIDIA RTX cards, or FidelityFX FSR 3.1.6
+on any vendor's card. Both native upscalers are experimental.
 With either one, select MVFG and a multiplier to generate frames from the game's motion vectors.
 
 ### What works
 
 - The RTX 5090 ran at 36 to 39 fps (median) in the world at 1920x1080 with a 60 fps cap.
-  The RX 9070 XT ran an earlier build. The current AMD profile has not had a play test.
+  The RX 9070 XT ran an earlier build.
 - larp's performance panel shows frame rate, frame times, lows, GPU load and memory. The
-  profiles turn it on, and F9 hides it.
+  built-in profiles leave it off. Press F9 to show it.
 - F10 opens larp's settings menu. The launcher's "Cheats" setting adds a page of
   single-player cheats there. It is off by default.
-- On NVIDIA, the driver's Smooth Motion frame generation works and the NVIDIA profile turns
-  it on.
+- On NVIDIA, the driver's Smooth Motion frame generation works and the NVIDIA presets enable it.
 
 ### Known issues
 

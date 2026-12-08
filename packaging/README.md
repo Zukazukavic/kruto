@@ -30,14 +30,14 @@ game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
 ## Play
 
 ```
-./run.sh --load-preset "larp NVIDIA"   # or "larp AMD"
+./run.sh --load-preset "NVIDIA 1080p DLSS"   # or "AMD 1080p FSR"
 ./run.sh --check                       # loads the executable, runs none of it, opens no window
 ./run.sh --prepare                     # translates the shaders ahead of time (optional)
 ./run.sh                               # the launcher's window; press Play
 ```
 
 A cold start can take about 12 minutes: every shader is translated and every pipeline
-built, and the title takes no input until that is done. In game, F9 hides the performance panel and
+built, and the title takes no input until that is done. In game, F9 shows the performance panel and
 F10 opens larp's settings menu.
 
 The launcher keeps settings in `~/.config/nativ64-launcher/`, run logs and caches in
