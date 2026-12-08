@@ -53,7 +53,7 @@ Frame rates from the most recent play runs:
 | RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
 | RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
 | RTX 5090 | 3840x2160 | DLSS Quality | 31 |
-| RX 9070 XT | 2560x1440 | the game's | 57 |
+| RX 9070 XT | 2560x1440 | the game's | 51 |
 | RX 9070 XT | 2560x1440 | FSR Quality | 50 |
 | RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see [Known issues](#known-issues)) |
 
@@ -264,7 +264,7 @@ to a target just under the driver's budget, so the amount it uses grows with the
 | Card memory | What the runs used | Advice |
 | --- | --- | --- |
 | 32 GB (RTX 5090) | 13 to 17.5 GB at 1080p, 1440p and 4K | Any preset |
-| 16 GB (RX 9070 XT) | 14.5 GB at 1440p without FSR and 14.8 GB with FSR, no fault | 1080p or 1440p, or 4K with FSR or DLSS |
+| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with or without FSR, no fault | 1080p or 1440p, or 4K with FSR or DLSS |
 | 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, then a GPU fault | Avoid `AMD 4K` on a 16 GB card |
 | Less than 16 GB | Not tested | Start with a 1080p preset |
 

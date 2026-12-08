@@ -50,7 +50,7 @@ With either one, select MVFG and a multiplier to generate frames from the game's
   | RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
   | RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
   | RTX 5090 | 3840x2160 | DLSS Quality | 31 |
-  | RX 9070 XT | 2560x1440 | the game's | 57 |
+  | RX 9070 XT | 2560x1440 | the game's | 51 |
   | RX 9070 XT | 2560x1440 | FSR Quality | 50 |
   | RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see Known issues) |
 
