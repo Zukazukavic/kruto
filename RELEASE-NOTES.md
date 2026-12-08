@@ -44,7 +44,8 @@ With either one, select MVFG and a multiplier to generate frames from the game's
 ### What works
 
 - The RTX 5090 ran at 36 to 39 fps (median) in the world at 1920x1080 with a 60 fps cap.
-  The RX 9070 XT ran an earlier build.
+  The RX 9070 XT ran this build at 1440p with FSR without a fault; 4K without FSR crashed
+  (see Known issues).
 - larp's performance panel shows frame rate, frame times, lows, GPU load and memory. The
   built-in profiles leave it off. Press F9 to show it.
 - F10 opens larp's settings menu. The launcher's "Cheats" setting adds a page of

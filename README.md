@@ -47,7 +47,8 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 ## Current state
 
 - A recorded NVIDIA run had a median of 36 to 39 fps in the world at 1920x1080
-  with a 60 fps cap. The RX 9070 XT ran an earlier build.
+  with a 60 fps cap. The RX 9070 XT ran this build at 1440p with FSR without a fault;
+  4K without FSR crashed (see [Known issues](#known-issues)).
 - larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
   memory in the top left corner. The built-in profiles leave it off. Press F9 to show it.
 - F10 opens larp's settings menu. With the launcher's "Cheats" setting on
