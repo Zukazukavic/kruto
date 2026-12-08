@@ -2,8 +2,7 @@
 
 This repository builds a native Linux port of an Xbox Series title from source. The title's
 own x86-64 code runs as a Linux process. Wine, Proton and virtual machines are not involved.
-You bring your own legally obtained copy of the game files. This repository holds none of
-them, and it does not explain how to get or decrypt them.
+This repository does not hold game files and it does not explain how to get or decrypt them.
 
 It is a beta, tested on one machine with two graphics cards (see [Tested on](#tested-on)).
 
