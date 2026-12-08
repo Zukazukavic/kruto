@@ -203,8 +203,7 @@ loader, and it refuses to package a file that holds a path of the build machine.
 ## Choosing settings for your hardware
 
 Pick the row for your screen. Each preset selects the named graphics card, opens fullscreen,
-reports a Series X console to the game and sets a 60 fps cap. None of the twelve presets has
-been played yet. For another card, follow the [card selection instructions](#point-it-at-your-game-files).
+reports a Series X console to the game and sets a 60 fps cap. For another card, follow the [card selection instructions](#point-it-at-your-game-files).
 
 | Output | NVIDIA, game upscaler | NVIDIA, DLSS | AMD, game upscaler | AMD, FSR |
 | --- | --- | --- | --- | --- |

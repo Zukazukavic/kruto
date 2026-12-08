@@ -18,7 +18,7 @@ dimension and upscales the picture itself.
 | `NVIDIA 1440p` | `NVIDIA 1440p DLSS` | `AMD 1440p` | `AMD 1440p FSR` |
 | `NVIDIA 4K` | `NVIDIA 4K DLSS` | `AMD 4K` | `AMD 4K FSR` |
 
-None of the twelve presets has been played yet. Frame-rate cap offers 30, 40, 60, 120 and
+Frame-rate cap offers 30, 40, 60, 120 and
 240 fps. All play presets use 60.
 
 Resolution now sets the swap chain size as well as the scene output. Upscaler offers Off
