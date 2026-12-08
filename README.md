@@ -46,9 +46,19 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 
 ## Current state
 
-- A recorded NVIDIA run had a median of 36 to 39 fps in the world at 1920x1080
-  with a 60 fps cap. The RX 9070 XT ran this build at 1440p with FSR without a fault;
-  4K without FSR crashed (see [Known issues](#known-issues)).
+Frame rates from the most recent play runs:
+
+| Card | Output | Upscaler | Median fps in the world |
+| --- | --- | --- | --- |
+| RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
+| RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
+| RTX 5090 | 3840x2160 | DLSS Quality | 31 |
+| RX 9070 XT | 2560x1440 | FSR Quality | 50 |
+| RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see [Known issues](#known-issues)) |
+
+Each figure is the median of larp's 5-second frame-rate samples once the world was drawing,
+with a 60 fps cap. The RTX 5090 runs used the build from just before this release.
+
 - larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
   memory in the top left corner. The built-in profiles leave it off. Press F9 to show it.
 - F10 opens larp's settings menu. With the launcher's "Cheats" setting on
@@ -253,8 +263,8 @@ to a target just under the driver's budget, so the amount it uses grows with the
 | Card memory | What the runs used | Advice |
 | --- | --- | --- |
 | 32 GB (RTX 5090) | 13 to 17.5 GB at 1080p, 1440p and 4K | Any preset |
-| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with FSR, no fault in 14 minutes | 1080p or 1440p, or 4K with FSR or DLSS |
-| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, GPU fault after 10 minutes | Avoid `AMD 4K` on a 16 GB card |
+| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with FSR, no fault | 1080p or 1440p, or 4K with FSR or DLSS |
+| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, then a GPU fault | Avoid `AMD 4K` on a 16 GB card |
 | Less than 16 GB | Not tested | Start with a 1080p preset |
 
 When the card runs short, larp drops the holds that protect textures the game has released
@@ -283,7 +293,7 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 ## Known issues
 
 - Some hitches remain when the title meets a pipeline for the first time.
-- `AMD 4K` (4K without FSR) crashed with a GPU fault after 10 minutes on the 16 GB RX 9070 XT,
+- `AMD 4K` (4K without FSR) crashed with a GPU fault on the 16 GB RX 9070 XT,
   when graphics memory ran short. Use `AMD 4K FSR` or 1440p on 16 GB cards.
 - Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
   smaller amounts of RAM and other distributions may have problems.
