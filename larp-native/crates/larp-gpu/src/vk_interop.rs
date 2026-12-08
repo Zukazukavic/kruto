@@ -58,6 +58,19 @@ fn interface<T: Interface>(device: &T) -> Result<Dxvk, String> {
         .cast()
         .map_err(|e| format!("ID3D12DXVKInteropDevice1 unavailable: {e}"))
 }
+/// Ask the physical device selected by vkd3d, not the first adapter enumerated.
+pub(crate) fn driver_version(device: &ID3D12Device) -> Option<u32> {
+    let dxvk = interface(device).ok()?;
+    let (mut i, mut p, mut d) = Default::default();
+    // SAFETY: live interop device and its borrowed instance and physical device.
+    unsafe {
+        (dxvk.vtable().handles)(dxvk.as_raw(), &mut i, &mut p, &mut d).ok().ok()?;
+        if i.is_null() || p.is_null() { return None; }
+        let entry = Entry::load().ok()?;
+        Some(ash::Instance::load(entry.static_fn(), i).get_physical_device_properties(p).driver_version)
+    }
+}
+
 pub(crate) fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_DLSS_VK_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")))

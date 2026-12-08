@@ -51,14 +51,17 @@ Frame rates from the most recent play runs:
 | Card | Output | Upscaler | Median fps in the world |
 | --- | --- | --- | --- |
 | RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
+| RTX 5090 | 2560x1440 | the game's | 40 |
 | RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
-| RTX 5090 | 3840x2160 | DLSS Quality | 32 |
+| RTX 5090 | 3840x2160 | the game's | 43 |
+| RTX 5090 | 3840x2160 | DLSS Quality | 31 |
 | RX 9070 XT | 2560x1440 | the game's | 51 |
 | RX 9070 XT | 2560x1440 | FSR Quality | 50 |
-| RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see [Known issues](#known-issues)) |
+| RX 9070 XT | 3840x2160 | the game's | 40 |
 
 Each figure is the median of larp's 5-second frame-rate samples once the world was drawing,
-with a 60 fps cap. The RTX 5090 runs at 1080p and 1440p used the build from just before this release.
+with a 60 fps cap. The runs used 1.0.0 or the build just before it. 1.1.0 has not been
+measured yet.
 
 - larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
   memory in the top left corner. The built-in profiles leave it off. Press F9 to show it.
@@ -105,13 +108,13 @@ A tarball built on the tested system needs glibc 2.44 or newer, so it runs only 
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
 older, build from source instead.
 
-Download `nativ64-linux-1.0.0-x86_64.tar.zst` and its `.sha256` file from
+Download `nativ64-linux-1.1.0-x86_64.tar.zst` and its `.sha256` file from
 this repository's Releases page into one folder, then:
 
 ```
-sha256sum -c nativ64-linux-1.0.0-x86_64.tar.zst.sha256
-tar -xf nativ64-linux-1.0.0-x86_64.tar.zst
-cd nativ64-linux-1.0.0-x86_64
+sha256sum -c nativ64-linux-1.1.0-x86_64.tar.zst.sha256
+tar -xf nativ64-linux-1.1.0-x86_64.tar.zst
+cd nativ64-linux-1.1.0-x86_64
 ./run.sh --self-check
 ```
 
@@ -273,12 +276,12 @@ to a target just under the driver's budget, so the amount it uses grows with the
 | Card memory | What the runs used | Advice |
 | --- | --- | --- |
 | 32 GB (RTX 5090) | 13 to 17.5 GB at 1080p, 1440p and 4K | Any preset |
-| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with or without FSR, no fault | 1080p or 1440p, or 4K with FSR or DLSS |
-| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, then a GPU fault | Avoid `AMD 4K` on a 16 GB card |
+| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with or without FSR | 1080p or 1440p, or 4K with FSR or DLSS |
+| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, at the card's limit | Avoid `AMD 4K` on a 16 GB card |
 | Less than 16 GB | Not tested | Start with a 1080p preset |
 
 When the card runs short, larp drops the holds that protect textures the game has released
-but may still read. That's the likely cause of the 4K fault. On a 16 GB AMD card, use
+but may still read. On a 16 GB AMD card, use
 `AMD 4K FSR` or a 1440p preset instead of `AMD 4K`.
 
 With the presets' `LARP_KEEP_ALL=1`, the game process used 13 to 22 GB of RAM in most runs
@@ -288,6 +291,18 @@ and up to 31 GB in long ones. `NATIV64_MEMORY_MAX` caps a run at 48 GB by defaul
 - 32 GB: remove `LARP_KEEP_ALL=1` from Extra variables. That saves about 11 GB. Expect more
   hitches the first time the game uses a pipeline. Not tested.
 - Less than 32 GB: not tested.
+
+### Optional pipeline settings
+
+1.1.0 adds three switches from upstream larp. All are off unless you add them to Extra variables.
+
+| Variable | What it does |
+| --- | --- |
+| `LARP_PIPELINE_WAIT_MS=8 LARP_PIPELINE_WAIT_MULTI_DROP=1` | When a mesh draw's pipeline isn't ready, skip the draw instead of waiting, again on later frames until the pipeline is ready. This cuts the long driving hitches but some geometry can be missing for a few frames. |
+| `LARP_WARM_MANIFEST=on` | Remembers which pipelines the driver already has cached, so later starts skip building them again. `verify` builds them anyway and checks the record. The record is tied to the exact vkd3d-proton build and driver version. |
+| `LARP_PIPELINE_WORKER_BOOST=1` | Raises a pipeline worker's priority while the game waits on it. It doesn't lower it again when the job ends. |
+
+None of these has been tried in play yet.
 
 Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
 extra line, remove it before changing the cap.
@@ -302,9 +317,15 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 
 ## Known issues
 
-- Some hitches remain when the title meets a pipeline for the first time.
-- `AMD 4K` (4K without FSR) crashed with a GPU fault on the 16 GB RX 9070 XT,
-  when graphics memory ran short. Use `AMD 4K FSR`, `AMD 1440p` or `AMD 1440p FSR` on 16 GB cards.
+- 1.1.0 passed its unit and GPU tests but hasn't been played yet. If it misbehaves, 1.0.0 is
+  still on the Releases page.
+- Driving can hitch for up to about a second. In the logged runs the longest hitches were the
+  game waiting for a pipeline that another thread was still building. Some hitches remain
+  when the title meets a pipeline for the first time. `LARP_PIPELINE_WAIT_MULTI_DROP` (see
+  [Optional pipeline settings](#optional-pipeline-settings)) trades those waits for missing
+  geometry.
+- `AMD 4K` (4K without FSR) runs the 16 GB RX 9070 XT out of graphics memory. Use
+  `AMD 4K FSR`, `AMD 1440p` or `AMD 1440p FSR` on 16 GB cards.
 - Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
   smaller amounts of RAM and other distributions may have problems.
 

@@ -320,6 +320,8 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "libc",
+ "object",
  "once_cell",
  "tracing",
  "win32-linux",

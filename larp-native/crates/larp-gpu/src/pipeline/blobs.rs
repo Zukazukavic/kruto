@@ -50,6 +50,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+#[cfg(larp_linux_d3d12)]
+#[path = "blobs/runtime.rs"]
+mod runtime;
+#[cfg(larp_linux_d3d12)]
+#[path = "blobs/retention.rs"]
+mod retention;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -98,6 +105,8 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    #[cfg(larp_linux_d3d12)]
+    strict_lease: Option<std::fs::File>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -116,7 +125,11 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        Self {
+            entries, pending: Arc::default(),
+            #[cfg(larp_linux_d3d12)]
+            strict_lease: None,
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -140,6 +153,19 @@ fn store() -> Option<&'static Store> {
     let dir = DIR.get()?;
     if !blobs_on() {
         return None;
+    }
+    #[cfg(larp_linux_d3d12)]
+    if super::manifest::requested_mode() != super::manifest::Mode::Off {
+        static STRICT: OnceLock<Option<Store>> = OnceLock::new();
+        if crate::pix::capturing() { return None; }
+        let host = vkd3d_host()?;
+        return STRICT.get_or_init(|| match retention::acquire(dir, host) {
+            Ok((entries, lease)) => Some(Store { entries: Some(entries), strict_lease: Some(lease), pending: Arc::default() }),
+            Err(error) => {
+                tracing::warn!(%error, "pipeline blobs: cannot lease strict store; native reuse disabled");
+                None
+            }
+        }).as_ref();
     }
     let native = if crate::host::on_vkd3d() { None } else { Some(WINDOWS_IDENTITY.get()?) };
     Some(STORE.get_or_init(|| {
@@ -184,7 +210,21 @@ fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
-/// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
+fn legacy_id(header: &[u8]) -> String {
+    let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+#[cfg(larp_linux_d3d12)]
+fn native_id(header: &[u8], mode: super::manifest::Mode, strict: impl FnOnce(&[u8]) -> Option<String>) -> Option<String> {
+    match mode {
+        super::manifest::Mode::Off => Some(legacy_id(header)),
+        _ => strict(header),
+    }
+}
+
+/// With a native warm manifest this identifies the loaded graphics stack as well.
+/// Otherwise, what vkd3d-proton takes a cached blob by, as 16 hex digits:
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
 /// (`struct vkd3d_pipeline_blob`, `d3d12_cached_pipeline_state_validate`:
@@ -208,7 +248,7 @@ fn vkd3d_host() -> Option<&'static str> {
             return None;
         }
         let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no pipeline of ours to identify the vkd3d host");
             return None;
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
@@ -221,15 +261,22 @@ fn vkd3d_host() -> Option<&'static str> {
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
         });
         let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to identify the vkd3d host");
             return None;
         };
-        // FNV-1a, 64 bits.
-        let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or_default());
-        let host = format!("{hash:016x}");
+        #[cfg(not(larp_linux_d3d12))]
+        let host = legacy_id(&header);
+        #[cfg(larp_linux_d3d12)]
+        let Some(host) = native_id(&header, super::manifest::requested_mode(), runtime::identify) else {
+            tracing::warn!("pipeline blobs: loaded runtime or driver identity unavailable; native reuse disabled");
+            return None;
+        };
+        let folder = format!("blobs-{host}");
+        #[cfg(larp_linux_d3d12)]
+        let folder = if super::manifest::requested_mode() == super::manifest::Mode::Off { folder } else { retention::folder(&host) };
         tracing::info!(
-            folder = %format!("blobs-{host}"),
+            %folder,
             build = %format!("{:x}", word(12)),
             interface_key = %format!("{:x}", word(20)),
             cache_uuid = %header[28..44].iter().map(|b| format!("{b:02x}")).collect::<String>(),
@@ -249,6 +296,9 @@ pub(crate) fn save_created() {
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
+    }
+    if let Some(Err(error)) = super::manifest::flush() {
+        tracing::warn!(%error, "pipeline warm manifest: not saved");
     }
 }
 
@@ -403,9 +453,32 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last described blob name, only when recording a warm manifest.
+    static LAST_NAME: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    /// The last pipeline this thread created ([`pipeline_in`]): from its
+    /// blob or compiled without one, and the time in the driver's creation
+    /// call. Read by [`in_play`].
+    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Only a native store scoped to an identified vkd3d build and device may
+/// skip descriptions. No manifest for unscoped, memory-only or PIX blobs.
+pub(super) fn manifest_store() -> Option<(&'static Path, &'static str)> {
+    #[cfg(larp_linux_d3d12)]
+    if !crate::pix::capturing() {
+        let store = store()?;
+        store.strict_lease.as_ref()?;
+        return Some((store.entries.as_deref()?, vkd3d_host()?));
+    }
+    None
+}
+
+pub(super) fn on_disk(name: &str) -> bool {
+    store().is_some_and(|s| s.on_disk(name))
+}
+
+pub(super) fn take_last_name() -> Option<String> {
+    LAST_NAME.take()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -430,33 +503,29 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
+/// Count a creation requested on the title thread's wait path, even if a
+/// worker was already making it when the request arrived. This counts PSOs,
+/// not blocked threads or time blocked; `LARP_PSO_WAIT_DIAG` records waits.
+pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+    LAST_CREATED.set(None);
+    let made = f();
+    if let Some((from_blob, driver)) = LAST_CREATED.take()
+        && waited()
+    {
+        let counts = if from_blob {
+            &COUNTS.in_play_from_blob
+        } else {
+            &COUNTS.in_play_compiled
+        };
+        counts.add(driver);
     }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+    made
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
+/// Notes a creation for [`in_play`]: with its blob or compiled without one,
+/// and the time in the driver's creation call.
+fn note_created(from_blob: bool, driver: Duration) {
+    LAST_CREATED.set(Some((from_blob, driver)));
 }
 
 /// What [`read`] found for a pipeline.
@@ -551,8 +620,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
-    /// blob, and compiled without one.
+    /// Creation requested on a title thread's wait path, by that thread or
+    /// a worker ([`in_play`]): with its blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
@@ -623,9 +692,11 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    if super::manifest::mode() != super::manifest::Mode::Off {
+        LAST_NAME.set(Some(name.to_owned()));
+    }
     if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -648,7 +719,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    note_created(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -695,7 +766,7 @@ fn pipeline_in<T>(
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    note_created(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -862,7 +933,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::dirty() {
         return;
     }
     LAST.store(now, Relaxed);

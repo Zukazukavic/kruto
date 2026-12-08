@@ -379,9 +379,9 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -390,8 +390,76 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(compiled.total_ms >= before_compiled.total_ms);
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
-    // Outside `in_play` a creation is not counted.
+    // Nobody waited for it: not counted, inside `in_play` or outside.
+    in_play(|| false, || driver.request(&store, BLOB_A, false));
     driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+
+    // A title thread started waiting while the creation was under way (a
+    // worker in the driver's call): asked after it, so counted.
+    let waited = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let (started, making) = std::sync::mpsc::sync_channel(0);
+        let (resume, waiting) = std::sync::mpsc::sync_channel(0);
+        let (flag, store) = (&waited, &store);
+        s.spawn(move || {
+            in_play(|| flag.load(Relaxed), || {
+                pipeline_in(Some(store), PSO, "graphics", |blob| {
+                    assert_eq!(blob, Some(BLOB_A));
+                    started.send(()).unwrap();
+                    waiting.recv().unwrap();
+                    Ok(())
+                }, |_| unreachable!()).unwrap();
+            });
+        });
+        making.recv().unwrap();
+        waited.store(true, Relaxed);
+        resume.send(()).unwrap();
+    });
+    let (after_from_blob, after_compiled) = in_play_counts();
+    assert_eq!(after_from_blob.n, from_blob.n + 1);
+    assert_eq!(after_compiled.n, compiled.n);
+
+    // A cached warmup skipped by unless_on_disk created no PSO. Do not
+    // attribute the previous call on this thread to this attempt.
+    assert!(in_play(|| true, || driver.request(&store, BLOB_A, true)));
+    assert_eq!(in_play_counts(), (after_from_blob, after_compiled));
+}
+
+#[cfg(larp_linux_d3d12)]
+#[test]
+fn native_probe_uses_legacy_fnv_only_without_a_manifest() {
+    use super::super::manifest::Mode;
+    let legacy = native_id(b"hello", Mode::Off, |_| panic!("probed strict identity")).unwrap();
+    assert_eq!(legacy, "a430d84680aabd0b");
+    for mode in [Mode::On, Mode::Verify] {
+        assert!(native_id(b"hello", mode, |_| None).is_none());
+        assert_eq!(native_id(b"hello", mode, |_| Some("strict".into())).as_deref(), Some("strict"));
+    }
+}
+
+#[cfg(larp_linux_d3d12)]
+#[test]
+fn strict_retention_keeps_recent_and_in_use_scopes_and_leaves_legacy_alone() {
+    let scratch = Scratch::new();
+    let root = &scratch.0;
+    let legacy = root.join("blobs-a430d84680aabd0b");
+    fs::create_dir(&legacy).unwrap();
+    let acquire = |n: u64| retention::acquire(root, &format!("{n:064x}")).unwrap();
+    let (active, lease) = acquire(0);
+    let mut paths = Vec::new();
+    for n in 1..5 {
+        let (path, file) = acquire(n);
+        // Force deterministic ordering even on a coarse filesystem clock.
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(n)).unwrap();
+        paths.push(path);
+        lease.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+    assert!(active.is_dir() && !paths[0].exists());
+    assert!(paths[1..].iter().all(|p| p.is_dir()));
+    drop(lease);
+    let _next = acquire(5);
+    assert!(!active.exists() && !paths[1].exists());
+    assert!(legacy.is_dir());
 }

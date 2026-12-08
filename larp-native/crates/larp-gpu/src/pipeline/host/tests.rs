@@ -40,6 +40,18 @@ fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
 }
 
 #[test]
+fn a_driver_dependent_retry_invalidates_its_warm_name_even_on_a_blob_hit() {
+    use super::super::manifest::non_persistable;
+    for result in [Outcome::Made, Outcome::PassedOver, Outcome::Refused] {
+        run(true, &[Outcome::Refused, result]);
+        assert!(non_persistable());
+        assert!(!non_persistable(), "the next description starts fresh");
+    }
+    run(false, &[Outcome::Made]);
+    assert!(!non_persistable(), "a pipeline that never wanted a GS is reusable");
+}
+
+#[test]
 fn the_fallback_without_the_geometry_stage_passed_over_is_not_refused() {
     // The geometry stage refused, the pipeline without it on disk: a warm
     // start, nothing for the host to refuse.

@@ -308,8 +308,10 @@ dxil_spirv() {  # build/stage/lib/dxil-spirv/libdxil-spirv-c-shared.so, from vkd
 
 larp_shaders() {  # build/larp-shaders/shaders, checked against LARP_SHADERS_TREE
     local dir="$BUILD/larp-shaders" repo="$BUILD/larp-shaders/repo" tree
+    local patch="$ROOT/patches/larp-shaders/0001-bloom-guards.patch" stamp
+    stamp="$LARP_SHADERS_TREE $(sha256sum <"$patch")"
     LARP_SHADERS_DIR="$dir/shaders"
-    if [[ -f $dir/.complete && $(<"$dir/.complete") == "$LARP_SHADERS_TREE" && -d $LARP_SHADERS_DIR/replace ]]; then
+    if [[ -f $dir/.complete && $(<"$dir/.complete") == "$stamp" && -d $LARP_SHADERS_DIR/replace ]]; then
         say "larp's replacement shaders: up to date"
         return
     fi
@@ -326,8 +328,9 @@ larp_shaders() {  # build/larp-shaders/shaders, checked against LARP_SHADERS_TRE
     tree=$(git -C "$repo" rev-parse "$LARP_COMMIT:shaders")
     [[ $tree == "$LARP_SHADERS_TREE" ]] || die "larp's shaders/ at ${LARP_COMMIT:0:8} is tree $tree, not the pinned $LARP_SHADERS_TREE"
     git -C "$repo" archive "$LARP_COMMIT" shaders | tar -x -C "$dir"
+    patch --batch --forward --fuzz=0 --no-backup-if-mismatch -s -d "$dir" -p1 <"$patch" || die "shader patch does not apply"
     rm -rf "$dir/repo"
-    printf '%s\n' "$LARP_SHADERS_TREE" >"$dir/.complete"
+    printf '%s\n' "$stamp" >"$dir/.complete"
 }
 
 # 6. The DirectX Shader Compiler (larp's replacement shaders are compiled with it at build
@@ -488,6 +491,7 @@ stage_rest() {
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
+    cp "$ROOT/README.md" "$STAGE/GUIDE.md"
     cp "$ROOT/LICENSE" "$STAGE/LICENSE"
     cp "$ROOT/LICENSES.md" "$STAGE/LICENSES.md"
     cp "$ROOT/VERSION" "$STAGE/VERSION"

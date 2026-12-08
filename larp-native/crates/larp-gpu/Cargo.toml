@@ -61,6 +61,8 @@ workspace = true
 # checkout's `linux-native.toml`): the Win32 functions the host path calls.
 [target.'cfg(larp_linux_d3d12)'.dependencies]
 ash = "0.38"
+libc = "0.2"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
 win32-linux = { path = "../win32-linux", default-features = false }
 
 # The windowless device tests (`src/gputest.rs`): the DXGI that nativ64-larp links, in a test

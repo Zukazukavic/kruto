@@ -5,8 +5,9 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -623,6 +624,7 @@ fn with_rect_fallback<T>(
     }
     let (made, gs) = match made {
         Err(_) if gs => {
+            super::manifest::driver_fallback();
             retrying();
             (make(false), false)
         }
@@ -1437,11 +1439,41 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         diag::root(device, bytes);
-        let timer = diag::scope(Bucket::CreateRoot);
-        let root = device.CreateRootSignature(0, bytes)?;
-        drop(timer);
+        use windows::core::Interface;
+        // A kept root is a device child: the device stays alive and its
+        // address cannot be recycled while it is a key in this cache.
+        static ROOTS: LazyLock<RootCache<ID3D12RootSignature>> = LazyLock::new(Default::default);
+        let root = cached_root(&ROOTS, device.as_raw() as usize, bytes, || {
+            let _create = diag::scope(Bucket::CreateRoot);
+            device.CreateRootSignature::<ID3D12RootSignature>(0, bytes)
+        })?;
         Ok((root, bytes.to_vec()))
     }
+}
+
+type RootCache<T> = RwLock<HashMap<usize, HashMap<Vec<u8>, T>>>;
+
+fn cached_root<T: Clone, E>(
+    cache: &RootCache<T>, device: usize, bytes: &[u8], create: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    if let Some(root) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&device).and_then(|roots| roots.get(bytes)) {
+        return Ok(root.clone());
+    }
+    // Never call the driver with the lock held. If two workers race, both
+    // return the first root published; a driver failure installs nothing.
+    let made = create()?;
+    let mut roots = cache.write().unwrap_or_else(|e| e.into_inner());
+    Ok(roots.entry(device).or_default().entry(bytes.to_vec()).or_insert(made).clone())
+}
+
+#[test]
+fn root_cache_scopes_successful_creations_by_device_and_serialized_bytes() {
+    let cache = RootCache::default();
+    assert_eq!(cached_root(&cache, 1, b"a", || Err("failed")), Err("failed"));
+    assert_eq!(cached_root(&cache, 1, b"a", || Ok::<_, &str>(7)), Ok(7));
+    assert_eq!(cached_root(&cache, 1, b"a", || -> Result<_, &str> { panic!("cache hit") }), Ok(7));
+    assert_eq!(cached_root(&cache, 2, b"a", || Ok::<_, &str>(8)), Ok(8));
+    assert_eq!(cached_root(&cache, 1, b"b", || Ok::<_, &str>(9)), Ok(9));
 }
 
 #[test]
