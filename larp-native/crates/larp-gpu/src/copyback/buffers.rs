@@ -153,20 +153,41 @@ impl Block {
             return None;
         }
         let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer; mapped for its life, so the whole
         // range may be read at any time.
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-                return None;
-            }
-            std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
-        }
-        add(MADE, 1);
-        add(MADE_BYTES, size);
-        Some(Block { buffer, data: data as usize, size })
+        let mapped = unsafe { buffer.Map(0, None, Some(&mut data)) };
+        after_readback_map(mapped, data, |data| {
+            // SAFETY: Map succeeded for this entire buffer, and it stays mapped.
+            unsafe { std::ptr::write_bytes(data.cast::<u8>().as_ptr(), 0, size as usize) };
+            crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
+            add(MADE, 1);
+            add(MADE_BYTES, size);
+            Block { buffer, data: data.as_ptr() as usize, size }
+        })
     }
+}
+
+/// Publish and account a block only if Map returned a usable pointer.
+fn after_readback_map<T>(
+    mapped: windows::core::Result<()>,
+    data: *mut std::ffi::c_void,
+    publish: impl FnOnce(std::ptr::NonNull<std::ffi::c_void>) -> T,
+) -> Option<T> {
+    mapped.ok()?;
+    std::ptr::NonNull::new(data).map(publish)
+}
+
+#[test]
+fn readback_registration_requires_a_successful_non_null_map() {
+    let ptr = std::ptr::dangling_mut();
+    let mut registered = 0;
+    let mut register = |_| registered += 1;
+    let failure = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+    assert!(after_readback_map(Err(failure), ptr, &mut register).is_none());
+    assert!(after_readback_map(Ok(()), std::ptr::null_mut(), &mut register).is_none());
+    assert!(after_readback_map(Ok(()), ptr, &mut register).is_some());
+    assert_eq!(registered, 1);
 }
 
 /// The one place a buffer goes: released once no submission in flight

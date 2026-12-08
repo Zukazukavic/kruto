@@ -217,6 +217,12 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// ALL stands alone. NONE is only valid with NO_ACCESS. Use each host
+/// barrier's own access: the depth texture and its UAV twin can differ.
+fn canonical_sync(sync: u32, access: u32) -> u32 {
+    if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync }
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
@@ -225,7 +231,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
-    match layout {
+    let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
@@ -243,7 +249,8 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         _ => (layout, access, sync),
-    }
+    };
+    (layout, access, canonical_sync(sync, access))
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -695,9 +702,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         if read.kept.is_empty() && read.textures.is_empty() {
             stats::add(stats::EMPTY_CALLS, 1);
         }
-        if read.orders_indirect {
-            stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
-        }
     }
 }
 
@@ -731,9 +735,15 @@ impl Read {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }
+            self.orders_indirect |= g.orders_indirect();
         }
         #[cfg(feature = "diagnostics")]
-        stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+        {
+            stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+            if self.orders_indirect {
+                stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
+            }
+        }
     }
 
     /// One texture entry of a group, as a barrier on the texture's host
@@ -752,7 +762,6 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -760,12 +769,8 @@ impl Read {
                 self.copies.len() - 1
             }
         };
+        self.texture_barriers(r, copy.texture.as_raw(), depth_unordered, twin.is_some());
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub));
@@ -773,19 +778,32 @@ impl Read {
                 self.twins.push((false, at, twin, r.sub));
             }
         }
+        self.says.push((at, written_layout(r.layout[1])));
+    }
+
+    /// Build the barriers recorded together for the depth resource and its twin,
+    /// or just the texture barrier when there is no twin.
+    fn texture_barriers(&mut self, r: &TextureRecord, host: *mut core::ffi::c_void, depth_unordered: bool, has_twin: bool) {
+        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        if has_twin {
+            // The shaders' unordered access is the twin's, a texture the
+            // entry does not name: its sync and access also as a global
+            // barrier, which orders the twin's writes and reads as the
+            // entry orders the depth texture's.
+            let sync = [0, 1].map(|i| canonical_sync(r.sync[i], r.access[i]));
+            self.take(Global { sync, access: r.access });
+        }
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource: host,
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
     }
 
     fn keep(&mut self, g: Global) {
-        self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
     }
 
@@ -1602,5 +1620,99 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_twin_uav_ordering(malformed: u32) {
+        // Both dispatches access the colour UAV. The second version also checks
+        // that normalization applies to SyncAfter, not just SyncBefore.
+        for bad in [0, 1] {
+            let mut r = TextureRecord {
+                sync: [SYNC_COMPUTE_SHADING; 2],
+                access: [ACCESS_UNORDERED_ACCESS; 2],
+                layout: [LAYOUT_UNORDERED_ACCESS; 2],
+                resource: 0,
+                sub: WHOLE,
+                flags: 0,
+                _pad: 0,
+            };
+            r.sync[bad] = malformed;
+            let mut read = Read::default();
+            read.texture_barriers(&r, std::ptr::null_mut(), true, true);
+            read.widen();
+            read.host_access();
+
+            let [depth] = read.textures.as_slice() else { panic!("expected one depth barrier") };
+            assert_eq!(depth.access, [ACCESS_COMMON; 2]);
+            assert_eq!(depth.sync[bad], SYNC_ALL);
+            assert_eq!(depth.sync[1 - bad], SYNC_COMPUTE_SHADING | SYNC_COPY);
+            let mut twin_sync = [SYNC_COMPUTE_SHADING; 2];
+            twin_sync[bad] = SYNC_ALL;
+            assert_eq!(read.kept, [Global { sync: twin_sync, access: [ACCESS_UNORDERED_ACCESS; 2] }]);
+        }
+    }
+
+    #[test]
+    fn twin_uav_barrier_orders_combined_all() {
+        check_twin_uav_ordering(SYNC_ALL | SYNC_COPY);
+    }
+
+    #[test]
+    fn twin_uav_barrier_orders_none_with_access() {
+        check_twin_uav_ordering(SYNC_NONE);
+    }
+
+    #[test]
+    fn sync_none_is_kept_only_with_no_access() {
+        let cases = [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false),
+        ];
+        for (layout, access, depth_unordered) in cases {
+            let (_, actual_access, sync) = side(layout, access, SYNC_NONE, depth_unordered);
+            assert_ne!(actual_access, ACCESS_NO_ACCESS);
+            assert_eq!(sync, SYNC_ALL);
+        }
+
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+        assert_eq!(
+            side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+    }
+
+    #[test]
+    fn sync_all_is_never_combined_with_other_scopes() {
+        let (_, _, sync) = side(
+            LAYOUT_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            SYNC_ALL | SYNC_COPY,
+            false,
+        );
+        assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn orders_indirect_reflects_the_host_access_pair() {
+        for (after, expected) in [(SYNC_EXECUTE_INDIRECT, true), (SYNC_ALL, true), (SYNC_COPY, false)] {
+            let mut read = Read::default();
+            read.take(Global {
+                sync: [SYNC_COPY, after],
+                access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+            });
+            read.widen();
+            read.host_access();
+            assert_eq!(read.kept[0].access, [ACCESS_COMMON; 2]);
+            assert_eq!(read.orders_indirect, expected);
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! A copy of nativ64-victory's test, against this crate's glue.
+//! A copy of the earlier integration's test, against this crate's glue.
 //!
 //! Write watching of XMem physical pages mapped at two addresses (no title needed).
 //!

@@ -2,7 +2,7 @@
 //! are larp-gpu's own (`extern "win64"` on Linux); device creation first hands the renderer
 //! what it takes from the runtime ([`setup`]).
 //!
-//! A copy of nativ64-victory's `d3d12.rs` with `victory_gpu` read as `larp_gpu`. Differences:
+//! A copy of the earlier integration's `d3d12.rs` with `victory_gpu` read as `larp_gpu`. Differences:
 //! no page mapper (larp-gpu has no `use_page_mapper`; its queue's page-mapping copies are not
 //! run), the caches in `larp-cache`, the card budget from `NATIV64_LARP_CARD_BUDGET_MB`, and the
 //! console model told in `preinit` ([`early`]), since larp's hook package reads it.

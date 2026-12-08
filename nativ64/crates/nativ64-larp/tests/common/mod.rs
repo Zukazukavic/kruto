@@ -4,7 +4,7 @@
 //! an image to tell which bytes changed, and a child process for the tests that need a fresh
 //! process (the sets keep state that is set once per process).
 //!
-//! `build`, `put16`/`put32`/`put64` and `read_abs` are copied from nativ64-victory's
+//! `build`, `put16`/`put32`/`put64` and `read_abs` are copied from the earlier integration's
 //! `tests/patches.rs` (GPL-3.0-or-later, as this crate), with the stamp of `titled` there.
 
 #![allow(dead_code)]
@@ -19,7 +19,7 @@ pub const HASH: &str = larp_game::KNOWN_BUILDS[0].blake3;
 /// The build the provider checks for: PE stamp and `SizeOfImage`.
 pub const BUILD: (u32, u32) = nativ64_larp::glue::BUILD;
 
-/// The title's `.rdata` and `.data` starts, as nativ64-victory's tests lay its image out.
+/// The title's `.rdata` and `.data` starts, as the earlier integration's tests lay its image out.
 pub const RDATA: u32 = 0x05f4_1000;
 pub const DATA: u32 = 0x067e_2000;
 
@@ -156,6 +156,7 @@ pub struct Site {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Config {
     pub diagnostics: bool,
+    pub range_allocator: bool, // the provider was given the matching source PE
     pub resolution: Option<(u32, u32)>,
     pub series_s: bool,
     pub tracy: bool,
@@ -172,13 +173,14 @@ impl Config {
 
     /// Every site any set of the package compares, for the title's file.
     pub fn everything() -> Vec<Site> {
-        let mut all = sites(&Config { diagnostics: true, resolution: Some((2560, 1080)), tracy: true, upscaler: true, cheats: true, ..Config::default() });
+        let mut all = sites(&Config { range_allocator: true, diagnostics: true, resolution: Some((2560, 1080)), tracy: true, upscaler: true, cheats: true, ..Config::default() });
         let more = sites(&Config { resolution: Some((3440, 1440)), series_s: true, ..Config::default() });
         for s in more {
             if !all.iter().any(|a| a.rva == s.rva && a.expect == s.expect) {
                 all.push(s);
             }
         }
+        all.push(script_site());
         all
     }
 }
@@ -201,6 +203,12 @@ fn call(set: &'static str, name: &str, rva: usize, bytes: [u8; 5]) -> Site {
 
 fn patch(set: &'static str, name: &str, rva: usize, old: &[u8], new: &[u8]) -> Site {
     Site { set, name: name.to_owned(), rva: rva as u32, expect: old.to_vec(), kind: Kind::Patch(new.to_vec()) }
+}
+
+pub fn range_sites() -> [Site; 2] {
+    use nativ64_larp::hooks::range_allocator::{FREE_NODE, SLOT_ENSURE};
+    [detour("range_allocator", "slot_ensure", &SLOT_ENSURE),
+     patch("range_allocator", "is_free_node", FREE_NODE.rva, FREE_NODE.old, FREE_NODE.new)]
 }
 
 /// Every site of every set that `config` places, in the provider's order, from larp's tables
@@ -246,6 +254,10 @@ pub fn sites(config: &Config) -> Vec<Site> {
             code
         };
         v.push(patch(s, "alias pool page count", rva, &code(count), &code(ALIAS_PAGES)));
+    }
+
+    if config.range_allocator {
+        v.extend(range_sites());
     }
 
     let s = "pieces";
@@ -458,10 +470,17 @@ pub fn sites(config: &Config) -> Vec<Site> {
     v
 }
 
-/// The cheats' one site (placed with `NATIV64_CHEATS=1` only).
+/// The reader site (placed with `NATIV64_CHEATS=1` only).
 pub fn cheats_site() -> Site {
     let t = larp_game::cheats::table(HASH).unwrap();
     call("cheats", "the cheat input update's call of its reader", t.tick.rva, t.tick.bytes)
+}
+
+/// Only the digest-reviewed image (not the synthetic package provider) gets this detour.
+pub fn script_site() -> Site {
+    use larp_game::cheats::script::{DISPLACED, HANDLERS};
+    Site { set: "cheats", name: "PLAYER_PED_ID".into(), rva: HANDLERS[0].entry as u32,
+        expect: DISPLACED.to_vec(), kind: Kind::Detour(vec![]) }
 }
 
 /// The sites of the set `set` alone.

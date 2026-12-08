@@ -1,5 +1,5 @@
 //! What nativ64 tells larp-gpu, and what larp's win32-linux shim under it asks nativ64. A copy
-//! of nativ64-victory's `glue.rs` with `victory_gpu` read as `larp_gpu` and larp-hle's calls in
+//! of the earlier integration's `glue.rs` with `victory_gpu` read as `larp_gpu` and larp-hle's calls in
 //! place of victory-hle's (seam spec section 3), less what the larp base does not need (GPU page
 //! protections, write-combined and lazy-landing notes, kernel reads, the pool as a section, the
 //! shim's key table: larp-gpu polls no key, the glue calls it instead).
@@ -36,7 +36,8 @@
 //!   memory): `kernel_write_begins` before, `kernel_wrote` after.
 //! - Storage ([`set_storage_hooks`]): a read's address destination is placed by
 //!   `mips::destination` at its enqueue (a mip buffer of larp-gpu's is written with nothing
-//!   announced, a handle refused) and `mips::landed` hears its end; the pool's page names for
+//!   announced, a handle refused) and `mips::landed` hears its end (failed for a read into a
+//!   mip buffer that never runs: cancelled, dropped by its queue's close); the pool's page names for
 //!   `regions` (`mapped_pages`); the BCPack decoder (`larp_formats::bcpack`).
 //! - Threads: larp-gpu's frame threads get a TEB and title TLS first ([`frame_thread`]), in case
 //!   title code is reached there.
@@ -56,7 +57,7 @@
 //!   `held_at_menu`.
 //! - Exit ([`save_at_exit`]): larp-gpu's pipeline cache is saved when the process exits through
 //!   libc's `exit`.
-//! - Faults: as nativ64-victory's: nativ64-run installs its own handlers first; [`install`]
+//! - Faults: as the earlier integration's: nativ64-run installs its own handlers first; [`install`]
 //!   then registers a vectored handler that declines everything, which makes the shim install
 //!   its SIGSEGV and SIGBUS handlers on top. A fault reaches larp-gpu's vectored handlers first
 //!   (its mapping gap, write guards, the write-combined heap's commits); whatever they decline
@@ -188,7 +189,7 @@ unsafe extern "system" fn decline(_: *mut EXCEPTION_POINTERS) -> i32 {
 // ---- build ----
 
 /// The build every offset of this base names (larp's tables and the heartbeat below): the
-/// title's PE `TimeDateStamp` and `SizeOfImage` of 1.0.2.1, as nativ64-victory's
+/// title's PE `TimeDateStamp` and `SizeOfImage` of 1.0.2.1, as the earlier integration's
 /// `ultrawide::BUILD`.
 pub const BUILD: (u32, u32) = (0x6AF7_83D4, 0x0B06_D000);
 
@@ -216,7 +217,7 @@ pub fn check_build(patcher: &Patcher) -> Result<(), String> {
 // ---- the title's hang detector ----
 
 /// The heartbeat: an 8-byte time the title stores as it advances, aligned, in its writable
-/// data (`LA/run.rs:42-44`, nativ64-victory's `watchdog::HEARTBEAT`).
+/// data (`LA/run.rs:42-44`, the earlier integration's `watchdog::HEARTBEAT`).
 pub const HEARTBEAT: u32 = 0x071B_6338;
 
 /// For the provider: larp-gpu feeds the title's hang detector while its pipeline waits hold a
@@ -258,6 +259,7 @@ pub fn frame_thread() {
 /// returning from `main`. Not by `TerminateProcess`, `_exit`, a fault's end or a kill: those
 /// keep what larp-gpu wrote as it went (blobs as made, the list every 20 s at most).
 extern "C" fn save_at_exit() {
+    crate::imports::report_upscaler();
     // A panic must not cross into libc.
     if std::panic::catch_unwind(larp_gpu::pipeline::save_pipeline_cache).is_err() {
         eprintln!("nativ64-larp: saving the pipeline cache at exit failed");
@@ -303,10 +305,14 @@ pub fn key_pressed(
     use nativ64_gpu::wsi::KeyEvent;
     use std::sync::atomic::Ordering::Relaxed;
     match event {
-        KeyEvent::Focus(front) => {
-            if !front {
-                held.iter().for_each(|h| h.store(false, Relaxed));
+        KeyEvent::Held(code) => {
+            if let Some(i) = KEYS.iter().position(|&(c, _)| c == code) {
+                held[i].store(true, Relaxed);
             }
+            None
+        }
+        KeyEvent::Focus(_) => {
+            held.iter().for_each(|h| h.store(false, Relaxed));
             None
         }
         KeyEvent::Key { code, down } => {
@@ -342,34 +348,50 @@ pub const MENU_KEYS: [(u32, u32); 11] = {
     ]
 };
 
-/// Which of [`MENU_KEYS`] are down, one bit each.
-static MENU_DOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The menu's actions held after `event`, given which of [`MENU_KEYS`] were down (`down`, kept
-/// from event to event); `None` when the event is no menu key's, so the menu is not told. A
-/// focus loss lets every key go.
-pub fn menu_held(event: nativ64_gpu::wsi::KeyEvent, down: &std::sync::atomic::AtomicU32) -> Option<u32> {
-    use nativ64_gpu::wsi::KeyEvent;
-    use std::sync::atomic::Ordering::Relaxed;
-    let now = match event {
-        KeyEvent::Focus(true) => return None,
-        KeyEvent::Focus(false) => {
-            down.store(0, Relaxed);
-            0
-        }
-        KeyEvent::Key { code, down: is_down } => {
-            let i = MENU_KEYS.iter().position(|&(c, _)| c == code)?;
-            let bit = 1u32 << i;
-            if is_down { down.fetch_or(bit, Relaxed) | bit } else { down.fetch_and(!bit, Relaxed) & !bit }
-        }
-    };
-    Some(MENU_KEYS.iter().enumerate().filter(|&(i, _)| now & (1 << i) != 0).fold(0, |all, (_, &(_, a))| all | a))
+#[derive(Default)]
+struct MenuKeyboard {
+    down: u32,
+    /// Keys already down when focus entered. None can start a menu action until released.
+    wait_release: u32,
+    unfocused: bool,
 }
 
-/// nativ64-gpu's key observer: the settings menu's keys go to the menu ([`menu_held`]), and
-/// [`key_pressed`]'s action is run in larp-gpu.
+impl MenuKeyboard {
+    fn held(&mut self, event: nativ64_gpu::wsi::KeyEvent) -> Option<u32> {
+        use nativ64_gpu::wsi::KeyEvent;
+        match event {
+            KeyEvent::Focus(front) => {
+                self.down = 0;
+                self.wait_release = 0;
+                self.unfocused = !front;
+                return Some(0);
+            }
+            KeyEvent::Held(code) => {
+                let i = MENU_KEYS.iter().position(|&(c, _)| c == code)?;
+                self.wait_release |= 1 << i;
+                return None;
+            }
+            KeyEvent::Key { code, down } => {
+                let i = MENU_KEYS.iter().position(|&(c, _)| c == code)?;
+                let bit = 1 << i;
+                if !down {
+                    self.down &= !bit;
+                    self.wait_release &= !bit;
+                } else if !self.unfocused && self.wait_release & bit == 0 {
+                    self.down |= bit;
+                }
+            }
+        }
+        Some(MENU_KEYS.iter().enumerate().filter(|&(i, _)| self.down & (1 << i) != 0)
+            .fold(0, |all, (_, &(_, a))| all | a))
+    }
+}
+
+/// The keyboard observer sends menu keys to F10 and handles larp-gpu's panel keys.
 pub fn on_key(event: nativ64_gpu::wsi::KeyEvent) {
-    if let Some(held) = menu_held(event, &MENU_DOWN) {
+    static MENU: std::sync::LazyLock<std::sync::Mutex<MenuKeyboard>> = std::sync::LazyLock::new(Default::default);
+    let held = MENU.lock().unwrap_or_else(|e| e.into_inner()).held(event);
+    if let Some(held) = held {
         crate::hle::settings::input(held, held != 0);
     }
     if event == nativ64_gpu::wsi::KeyEvent::Focus(true) {
@@ -422,8 +444,11 @@ pub fn enqueue(at: usize, len: usize) -> (Place, Option<Kept>) {
 }
 
 /// After the read ran (`ok`: whole), on its queue's thread before the queue's next command:
-/// larp-gpu hears that a buffer's bytes landed (`mips::landed`). Nothing for a read into title
-/// memory or one refused (no token).
+/// larp-gpu hears that a buffer's bytes landed (`mips::landed`). A read into a buffer (`Own`)
+/// that never runs (cancelled, dropped by its queue's close or last release, enqueued on a
+/// closed queue) comes here once with `ok` false, on the thread that dropped it, so the buffer
+/// is marked failed (no upload) and the change stops waiting for it. Nothing for a read into
+/// title memory or one refused (no token).
 pub fn ended(kept: Option<Kept>, ok: bool) {
     let Some(kept) = kept else { return };
     match kept.downcast::<larp_gpu::mips::Destination>() {
@@ -759,7 +784,7 @@ fn touch_keep() -> bool {
 
 /// The pages of `[at, at + len)` count as written for the kernel's write watch from now on,
 /// bytes unchanged, where they are committed and writable: `MADV_POPULATE_WRITE`, a write fault
-/// per page taken by the kernel (nativ64-victory's `touch`, see there). With the split watch its
+/// per page taken by the kernel (the earlier integration's `touch`, see there). With the split watch its
 /// pages are marked written there instead. The caller leaves the alias pool out.
 fn touch(at: usize, len: usize, why: usize) {
     const PAGE: usize = 4096;
@@ -839,6 +864,7 @@ fn stats() {
 
 /// The glue's lines (with each of larp-gpu's diagnostics reports, and from [`stats`]).
 fn report() {
+    crate::imports::report_upscaler();
     for line in lines() {
         tracing::info!("nativ64-larp: {line}");
     }
@@ -1048,6 +1074,35 @@ mod tests {
         ended(Some(Box::new(Destination::Title)), true);
     }
 
+    /// A read into a mip buffer that never ran ends failed (as the storage queues end a dropped
+    /// `Own` read): the handle's change has no read pending any more and the buffer is gone.
+    #[test]
+    fn a_failed_end_of_a_mip_read_releases_its_buffer() {
+        use larp_gpu::mips;
+        let len = 64u64;
+        let handle = mips::hand_out(&mips::Range {
+            kind: mips::Kind::Whole,
+            texinfo: 0x1000,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: len,
+            cpu_read: true,
+            shifted: false,
+            content: None,
+        });
+        let at = mips::read_into(handle, 0, len) as usize;
+        mips::issued(handle);
+        assert!(mips::reads_pending(handle));
+        let (where_, kept) = enqueue(at, len as usize);
+        assert_eq!(where_, Place::Own);
+        assert!(kept.is_some());
+        ended(kept, false);
+        assert!(!mips::reads_pending(handle), "the change waits for no read");
+        assert!(matches!(mips::destination(at, len as usize), Destination::Title), "the buffer is gone");
+        mips::release(handle);
+    }
+
     #[test]
     fn pool_ranges_follow_the_order_of_reservations() {
         let o = &OBSERVER;
@@ -1146,8 +1201,8 @@ mod tests {
     fn the_menu_keys_give_the_menu_its_actions_while_held() {
         use crate::hle::settings as m;
         use nativ64_gpu::wsi::KeyEvent;
-        let down = std::sync::atomic::AtomicU32::new(0);
-        let key = |code, d| menu_held(KeyEvent::Key { code, down: d }, &down);
+        let keys = std::cell::RefCell::new(MenuKeyboard::default());
+        let key = |code, down| keys.borrow_mut().held(KeyEvent::Key { code, down });
         assert_eq!(key(68, true), Some(m::TOGGLE));
         assert_eq!(key(68, true), Some(m::TOGGLE), "a repeated down changes nothing");
         assert_eq!(key(28, true), Some(m::TOGGLE | m::CONFIRM));
@@ -1158,10 +1213,11 @@ mod tests {
         assert_eq!(key(30, true), None, "a letter");
         assert_eq!(key(67, true), None, "F9, the performance panel's");
         assert_eq!(key(65, true), None, "F7, the capture's");
-        assert_eq!(menu_held(KeyEvent::Focus(true), &down), None);
+        assert_eq!(keys.borrow_mut().held(KeyEvent::Focus(true)), Some(0));
         // a focus loss lets every key go
-        assert_eq!(menu_held(KeyEvent::Focus(false), &down), Some(0));
+        assert_eq!(keys.borrow_mut().held(KeyEvent::Focus(false)), Some(0));
         assert_eq!(key(96, false), Some(0));
+        assert_eq!(keys.borrow_mut().held(KeyEvent::Focus(true)), Some(0));
         for (code, action) in [
             (103, m::UP),
             (108, m::DOWN),

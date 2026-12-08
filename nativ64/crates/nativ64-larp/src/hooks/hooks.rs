@@ -2,7 +2,7 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::hle as larp_hle;
 use crate::loader as larp_loader;
 
@@ -818,6 +818,8 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
+/// The lifecycle callback really was placed; its trampoline alone does not prove that.
+static SESSION_BOUNDARY: AtomicBool = AtomicBool::new(false);
 
 /// In place of `frame_render_phases_create()`: the function, which ends
 /// with the title's own wait for all its pipeline jobs, then the layer's
@@ -826,8 +828,10 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "win64" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    larp_hle::cheats::session_loading(true);
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    larp_hle::cheats::session_loading(false);
     result
 }
 
@@ -844,7 +848,10 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            SESSION_BOUNDARY.store(true, Ordering::Release);
+            tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva);
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1406,8 +1413,14 @@ extern "win64" fn upscaler_mode_picked() -> u32 {
     let original: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(PICK_MODE.load(Ordering::Acquire)) };
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
-    let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = if crate::imports::upscaler_armed() && picked == 6
+        && unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() } & 0x40 != 0
+        && larp_hle::dlss::answers() { 7 } else { picked };
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let pair = (u64::from(picked) << 32) | u64::from(answered);
+    if LAST.swap(pair, Ordering::Relaxed) != pair {
+        tracing::info!(picked, answered, "upscaler: title mode pick (6 = title, 7 = FidelityFX)");
+    }
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1490,7 +1503,9 @@ static RESET_SIZES: AtomicUsize = AtomicUsize::new(0);
 /// itself, which asks the upscaler's pick and render size, as does every
 /// callback of the reset after it.
 extern "win64" fn reset_sizes() {
-    larp_hle::dlss::resetting();
+    if crate::imports::upscaler_armed() {
+        larp_hle::dlss::resetting();
+    }
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
     let original: extern "win64" fn() = unsafe { std::mem::transmute(RESET_SIZES.load(Ordering::Acquire)) };
@@ -1511,7 +1526,10 @@ extern "win64" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32,
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was.
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
-    original(fsr, width, height, out_width, out_height);
+    let result = original(fsr, width, height, out_width, out_height);
+    if !crate::imports::upscaler_armed() {
+        return result;
+    }
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
     // SAFETY: the two results the title's function has just written.
     unsafe {
@@ -1526,61 +1544,26 @@ extern "win64" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32,
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
+    place_upscaler(base, mode, true).is_ok()
+}
+
+/// The pick alone observes the native fallback (never force Series S from 7 to 6).
+/// Even after a late refusal all callbacks still run the originals until the single
+/// import gate opens. No guest thread is running during installation.
+pub(super) fn place_upscaler(base: usize, mode: &larp_game::hooks::UpscalerMode, replace: bool) -> Result<(), String> {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    // The render size first: the path is not taken without it.
-    let f = &mode.render_size;
-    let entry = fsr_render_size as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
-        Ok(()) => tracing::debug!(
-            "hook: frame_upscaler_fsr_render_size at title+{:#x} (LARP_UPSCALER): the settings' part of the output size",
-            f.rva
-        ),
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_fsr_render_size at title+{:#x} not placed: {e}", f.rva);
-            larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
-            return false;
-        }
+    let place = |f: &larp_game::hooks::Function, name, hook, original| {
+        // SAFETY: this build's entry and ABI, before the title runs.
+        unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) }
+            .map_err(|e| format!("{name} at title+{:#x} not placed: {e}", f.rva))
+    };
+    place(&mode.pick, "frame_upscaler_pick_mode", upscaler_mode_picked as *const () as usize, &PICK_MODE)?;
+    if replace {
+        place(&mode.render_size, "frame_upscaler_fsr_render_size", fsr_render_size as *const () as usize, &FSR_RENDER_SIZE)?;
+        place(&mode.reset_sizes, "frame_reset_cb_output_render_size", reset_sizes as *const () as usize, &RESET_SIZES)?;
+        larp_hle::dlss::reset_hooked(base + mode.reset_request);
     }
-    let f = &mode.pick;
-    let entry = upscaler_mode_picked as *const () as usize;
-    // SAFETY: the table is for this exact image (its hash), mapped at
-    // `base`, and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
-        Ok(()) => {
-            tracing::debug!(
-                "hook: frame_upscaler_pick_mode at title+{:#x} (LARP_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
-                f.rva
-            );
-            // The frame reset last: a change of the settings while the
-            // title runs needs it, the start does not.
-            let f = &mode.reset_sizes;
-            let entry = reset_sizes as *const () as usize;
-            // SAFETY: as above.
-            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
-                Ok(()) => {
-                    larp_hle::dlss::reset_hooked(base + mode.reset_request);
-                    tracing::debug!(
-                        "hook: frame_reset_cb_output_render_size at title+{:#x} (LARP_UPSCALER): the settings' \
-                         upscaler and render size taken at the title's frame reset",
-                        f.rva
-                    );
-                }
-                Err(e) => tracing::warn!(
-                    "upscaler: frame_reset_cb_output_render_size at title+{:#x} not placed: {e}; a change of upscaler \
-                     or its render size waits for the next start",
-                    f.rva
-                ),
-            }
-            true
-        }
-        Err(e) => {
-            println!("dlss           not used: frame_upscaler_pick_mode at title+{:#x} not placed: {e}", f.rva);
-            larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
-            false
-        }
-    }
+    Ok(())
 }
 
 /// `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` as they were.
@@ -2447,8 +2430,12 @@ extern "win64" fn cheat_input_read() {
 /// (`larp_game::cheats`), so the settings menu's Cheats page can run them.
 /// Nothing runs until a row of the page is picked. Call before the title
 /// runs.
-pub fn cheats(blake3_hex: &str, base: usize) {
+pub fn cheats(blake3_hex: &str, base: usize, source_sha256: Option<[u8; 32]>) {
     const WITHOUT: &str = "the settings menu's Cheats page offers nothing";
+    if !SESSION_BOUNDARY.load(Ordering::Acquire) {
+        tracing::warn!("hook: session startup is not observed: {WITHOUT}");
+        return;
+    }
     let Some(t) = larp_game::cheats::table(blake3_hex) else {
         tracing::warn!("hook: none for this build (cheats): {WITHOUT}");
         return;
@@ -2459,11 +2446,12 @@ pub fn cheats(blake3_hex: &str, base: usize) {
     };
     CHEAT_READER.store(base + reader, Ordering::Release);
     // SAFETY: the table is for this exact image (its hash), mapped at `base` and relocated.
-    let usable = unsafe { larp_hle::cheats::hooked(t, base) };
+    let usable = unsafe { larp_hle::cheats::hooked(t, base, source_sha256 == Some(super::REVIEWED_SHA256)) };
     // SAFETY: a direct call of this exact image (its bytes are compared by `call_site`); the
     // hook has the reader's signature; no title code runs yet.
     match unsafe { larp_loader::call_site(base + t.tick.rva, &t.tick.bytes, cheat_input_read as *const () as usize) } {
         Ok(()) => {
+            if source_sha256 == Some(super::REVIEWED_SHA256) { unsafe { larp_hle::cheats::script::install(base) }; }
             larp_hle::cheats::placed();
             tracing::info!("hook: cheat input update at title+{:#x} ({usable} cheats offered)", t.tick.rva);
         }

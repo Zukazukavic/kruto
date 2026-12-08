@@ -1,4 +1,4 @@
-//! A copy of nativ64-victory's test, against this crate's glue.
+//! A copy of the earlier integration's test, against this crate's glue.
 //!
 //! What the write watch says about XMem memory after changes no page table sees (no title
 //! needed), with `glue`'s page observer in place as in a run.

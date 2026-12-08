@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod bookmarks;
 mod file;
 mod menu;
 
@@ -28,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub(crate) use menu::{clock_moved, clock_sampled, script_done, world_invalidated};
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open, menu_text,
 };
@@ -130,6 +132,8 @@ impl Opt {
 struct State {
     path: PathBuf,
     file: file::File,
+    book: Option<Result<bookmarks::Book, String>>,
+    last_position: Option<super::cheats::Position>,
     opts: Vec<Opt>,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
@@ -173,7 +177,17 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
-    let value = match s.target {
+    match env_value(s, &text) {
+        Some(v) => Some((text.trim().to_owned(), v)),
+        None => {
+            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            None
+        }
+    }
+}
+
+fn env_value(s: &Setting, text: &str) -> Option<f64> {
+    match s.target {
         Target::UpscalerScale => text
             .trim()
             .parse::<f64>()
@@ -192,6 +206,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" => Some(3.0),
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -254,13 +270,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
                     .map(|c| c.value)
             }
-        }
-    };
-    match value {
-        Some(v) => Some((text.trim().to_owned(), v)),
-        None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
-            None
         }
     }
 }
@@ -498,6 +507,7 @@ pub fn load(path: PathBuf) {
         file,
         opts,
         menu: menu::Menu::default(),
+        book: None, last_position: None,
         manager: None,
         live: false,
         applied: false,
@@ -882,4 +892,27 @@ pub fn output_size() -> Option<(u32, u32)> {
     let s = state();
     let opt = s.as_ref()?.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
     opt.written().map(size_of)
+}
+
+#[cfg(test)]
+mod provider_switches {
+    use super::*;
+
+    #[test]
+    fn named_and_numbered_providers_and_generated_counts_match_larp() {
+        fn parse(target: Target, text: &str) -> Option<f64> {
+            env_value(SETTINGS.iter().find(|s| s.target == target).unwrap(), text)
+        }
+        for (sr, fg, n) in [("dlss", "dlss", 1), ("fsr", "fsr", 2), ("dittosr", "mvfg", 3)] {
+            let number = n.to_string();
+            for (t, word) in [(Target::Upscaler, sr), (Target::FrameGenerator, fg)] {
+                assert_eq!(parse(t, word), Some(n as f64));
+                assert_eq!(parse(t, &number), Some(n as f64));
+            }
+        }
+        assert_eq!(parse(Target::FrameGenerator, "4"), Some(4.0));
+        assert_eq!(parse(Target::Upscaler, "4"), None);
+        assert_eq!(parse(Target::Upscaler, "off"), Some(0.0));
+        assert_eq!(parse(Target::FrameGeneration, "2x"), Some(1.0));
+    }
 }

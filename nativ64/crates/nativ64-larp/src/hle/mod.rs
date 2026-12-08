@@ -103,7 +103,7 @@ pub mod modules {
 
     pub mod gameinput {
         /// larp's mouse and keyboard mode (Darner's mouse). nativ64 has its own
-        /// (nativ64-victory's `mousehook` patch), not ported to this base (rule R11).
+        /// (the earlier integration's `mousehook` patch), not ported to this base (rule R11).
         pub mod mnk {
             /// The settings' `darner_mouse` option: a no-op on this base.
             pub fn set_enabled(on: bool) {

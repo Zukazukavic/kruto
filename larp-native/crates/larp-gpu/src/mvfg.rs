@@ -390,9 +390,17 @@ impl Context {
         })
     }
 
+    #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+    pub(crate) fn history_for_test(&self) -> [ID3D12Resource; 2] {
+        let history = self.history.lock().unwrap();
+        [history.depth.clone().unwrap(), history.vectors.clone().unwrap()]
+    }
+
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps. Returns the exact history depth and vectors named by this list:
+    /// the caller must keep both through completion, even if the next frame replaces them.
+    /// None for no outputs; errors are returned before recording.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<[ID3D12Resource; 2]>, String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -404,7 +412,7 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
@@ -579,7 +587,7 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(Some([depth_a, vectors_a]))
     }
 }
 

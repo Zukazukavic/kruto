@@ -44,12 +44,12 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{HostList, host};
+use crate::host::{HostList, Landing, host};
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
@@ -132,6 +132,14 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// Of a copy of memory the GPU owns with no readback object (staging
+    /// memory): the qwords a size was emitted into ([`Shadow::stage`]), in
+    /// order, for as long as the copy lives. The title's CPU reads them, so
+    /// what a card copy of the title's writes of one is put back into title
+    /// memory behind the submission that runs it.
+    staged: Mutex<Vec<u64>>,
+    /// Whether `staged` holds any.
+    any_staged: AtomicBool,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -199,9 +207,9 @@ struct Card {
 }
 
 /// Small title buffers' copies (under [`CARD_LEAST`]), alive
-/// (they stay in the PC's memory). Then per frame line (taken): 1/2 copies
-/// asked for (bound, or brought up to date) in the card's memory and in
-/// the PC's only.
+/// (they stay in the PC's memory). Then, since the frame-rate line that
+/// last logged them (it takes them): 1/2 copies asked for (bound, or brought
+/// up to date) in the card's memory and in the PC's only.
 pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
@@ -295,20 +303,15 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // Below the host RAM floor (Kelvaroq 0091/0099, ported) a new card
+    // copy is not made either: the copy stays on the host. Uploads that
+    // return host memory are never gated on this.
+    if !crate::host::host_ram_ok() {
+        return None;
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
-    if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-    }
-    buffer
+    crate::cardmem::place(size, &CARD_BYTES[0], most, || (), || host.uav_buffer(crate::hostmem::Pool::Copies, size))
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -396,20 +399,10 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
-        MAPPED[2].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
-    if made.is_none() {
-        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-    } else {
-        MAPPED[1].fetch_add(1, Ordering::Relaxed);
-    }
+    let made = crate::cardmem::place(size, &MAPPED[0], WINDOW_MAPPED_MOST,
+        || { MAPPED[2].fetch_add(1, Ordering::Relaxed); },
+        || host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true));
+    if made.is_some() { MAPPED[1].fetch_add(1, Ordering::Relaxed); }
     made
 }
 
@@ -735,20 +728,40 @@ fn pooled(n: usize) -> Vec<u8> {
     v
 }
 
-/// Returns a snapshot buffer to the pool: at most 8 kept, the largest, and
-/// of those the largest one and the next ones up to `KEPT` bytes in all.
+/// Maximum total capacity (64 MiB) and single-buffer ceiling retained in [`POOL`].
+const SNAPSHOT_POOL_KEPT: usize = 64 << 20;
+
+/// Returns a snapshot buffer to the pool: refuses zero-capacity buffers and
+/// single buffers larger than [`SNAPSHOT_POOL_KEPT`], keeps at most 8 buffers
+/// totaling at most [`SNAPSHOT_POOL_KEPT`] bytes, and drops evictions outside
+/// [`POOL`]'s lock.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    pool.truncate(8);
-    let (mut seen, mut total) = (0, 0usize);
-    pool.retain(|v| {
-        seen += 1;
-        total = total.saturating_add(v.capacity());
-        seen == 1 || total <= KEPT
-    });
+    if v.capacity() == 0 || v.capacity() > SNAPSHOT_POOL_KEPT {
+        return;
+    }
+    let dropped = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(v);
+        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+        let mut dropped = if pool.len() > 8 {
+            pool.drain(8..).collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut total = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            let next = total.saturating_add(pool[i].capacity());
+            if next <= SNAPSHOT_POOL_KEPT {
+                total = next;
+                i += 1;
+            } else {
+                dropped.push(pool.remove(i));
+            }
+        }
+        dropped
+    };
+    drop(dropped);
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -1695,6 +1708,11 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    crate::descriptor::host::returned_line();
+    crate::descriptor::stage::memory_line();
+    crate::host::landed_line();
+    crate::hold::line();
+    crate::heaphold::line();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1950,6 +1968,8 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            staged: Mutex::default(),
+            any_staged: AtomicBool::new(false),
             held: Default::default(),
         }
     }
@@ -1996,7 +2016,7 @@ impl Shadow {
             }
             buffer
         });
-        let buffer = match pooled {
+        let buffer = match pooled.or_else(|| crate::ownedslab::buffer(size)) {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
@@ -2142,6 +2162,19 @@ impl Shadow {
         self.readback.as_ref()
     }
 
+    /// Lands `[from, to)` of staging memory from `data`. Do not land into released
+    /// or re-registered guest storage. Hold the registry read lock through the
+    /// write: unregister/replacement cannot race the check.
+    pub(crate) fn land_registered(self: &Arc<Self>, from: u64, to: u64, data: *const u8) {
+        let map = buffers();
+        if holding(&map, from, to)
+            .and_then(|key| map.get(&key)?.shadow.as_ref())
+            .is_some_and(|s| Arc::ptr_eq(s, self))
+        {
+            crate::host::write_mapped(from as *mut u8, data, (to - from) as usize);
+        }
+    }
+
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
     pub(crate) fn uploaded(&self) -> bool {
@@ -2198,6 +2231,7 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            debug_assert_eq!(self.landing(), Landing::Card);
             list.hold_copy(self);
             return;
         }
@@ -2206,6 +2240,7 @@ impl Shadow {
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
+            debug_assert_eq!(self.landing(), Landing::Card);
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
             return;
@@ -2217,6 +2252,7 @@ impl Shadow {
                 crate::pieces::gpu_written(address, len);
             }
             list.hold_copy(self);
+            debug_assert_eq!(self.readback.is_some(), self.landing() == Landing::Behind);
             if self.readback.is_some() {
                 list.note_readback(self, address as usize, len as usize);
             }
@@ -2224,7 +2260,64 @@ impl Shadow {
             crate::regions::unbacked(address as usize, len as usize);
             return;
         }
+        debug_assert_eq!(self.landing(), Landing::Mirror);
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// How bytes the card writes to `[address, address + len)` of the copy
+    /// reach title memory, case for case as [`Shadow::gpu_writes`] declares
+    /// them. It is asked of the destination alone: the source of a copy does
+    /// not enter (`crate::host::Landing`).
+    pub(crate) fn landing(&self) -> Landing {
+        if self.fed || self.uploaded.is_some() {
+            Landing::Card
+        } else if self.owned {
+            if self.readback.is_some() { Landing::Behind } else { Landing::Staging }
+        } else {
+            Landing::Mirror
+        }
+    }
+
+    /// A size is emitted into the qword at `address` of this copy of
+    /// staging memory: the title's CPU reads it there. From now on the
+    /// qword is staged: what a card copy of the title's writes of it is
+    /// an output at each execution that finds it so
+    /// (`crate::host::HostList::stage_outputs`), whenever the copy was
+    /// recorded.
+    pub(crate) fn stage(&self, address: u64) {
+        let mut staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(at) = staged.binary_search(&address) {
+            staged.insert(at, address);
+            self.any_staged.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes of `[address, address + len)` in staged qwords
+    /// ([`Shadow::stage`]), a piece for each: what a card write of that
+    /// range puts back into title memory, and no byte beside it.
+    pub(crate) fn staged_pieces(&self, address: u64, len: u64) -> Vec<(u64, u64)> {
+        if !self.any_staged.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let end = address.saturating_add(len);
+        let staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let from = staged.partition_point(|&word| word.saturating_add(8) <= address);
+        let to = staged.partition_point(|&word| word < end);
+        staged.get(from..to).map_or_else(Vec::new, |words| {
+            words.iter().map(|&word| (word.max(address), word.saturating_add(8).min(end))).collect()
+        })
+    }
+
+    /// A copy the title has the card make writes `[address, address + len)`
+    /// of the copy in `list` (a size it emits, a buffer copy, a texture
+    /// read back): `list` holds it as the output it is where the bytes land
+    /// in title memory ([`Shadow::landing`]).
+    pub(crate) fn output(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        match self.landing() {
+            Landing::Card => {}
+            Landing::Staging => list.note_card_write(self, address, len),
+            landing => list.note_output(address as usize, len as usize, landing),
+        }
     }
 
     /// At submission: a card copy of a flight writes `[address, address +
@@ -3774,6 +3867,17 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let released = match OWNED_SENDS.try_lock() {
+        Ok(mut sends) => sends.staging.trim(finished, now),
+        Err(_) => return,
+    };
+    if !released.is_empty() {
+        tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4901,6 +5005,32 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+        // Single buffer > 64 MiB must be refused, not kept.
+        give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
+        assert!(POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        // Returning 3 * 30 MiB = 90 MiB keeps total <= 64 MiB (at most 2 buffers = 60 MiB).
+        for _ in 0..3 {
+            give_back(Vec::with_capacity(30 << 20));
+        }
+        {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(total <= SNAPSHOT_POOL_KEPT, "total {total} exceeded {SNAPSHOT_POOL_KEPT}");
+            assert_eq!(pool.len(), 2);
+        }
+
+        // Reuse pops a matching buffer.
+        let reused = pooled(20 << 20);
+        assert!(reused.capacity() >= (20 << 20));
+        assert_eq!(POOL.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        drop(reused);
+        let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 
     /// The memory line's count of windows: each copy once, and apart those
     /// the sweep cannot let go, by what keeps them.

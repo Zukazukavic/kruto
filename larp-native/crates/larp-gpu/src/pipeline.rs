@@ -61,6 +61,8 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Arc<[u8]>,
+    original_rows: bool,
+    fallback: OnceLock<Arc<Shader>>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -110,6 +112,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: Arc::from(bytes),
+                original_rows: false,
+                fallback: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -138,6 +142,13 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    fn original(&self) -> Arc<Self> {
+        self.fallback.get_or_init(|| Arc::new(Self {
+            stage: self.stage, hash: self.hash.clone(), container: self.container.clone(),
+            original_rows: true, fallback: OnceLock::new(), translated: OnceLock::new(), quad: OnceLock::new(),
+        })).clone()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -145,7 +156,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, self.original_rows);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -277,7 +288,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, self.original_rows);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -323,11 +334,18 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     }
     let began = std::time::Instant::now();
     let mut made_here = false;
+    let wait = wait_diag::scope(wait_diag::Bucket::ShaderWait);
     let t = cell.get_or_init(|| {
         made_here = true;
         init()
     });
+    wait.finish_as(if made_here { wait_diag::Bucket::ShaderInit } else { wait_diag::Bucket::ShaderWait });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if made_here && crate::slow_frame::enabled() && !make::on_worker() {
+        use crate::slow_frame::{add, Field::*};
+        add(Shader, ns / 1000);
+        add(Shaders, 1);
+    }
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
     t.as_ref()
 }
@@ -378,6 +396,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Arc::from([]),
+        original_rows: first.original_rows,
+        fallback: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
     }))
@@ -388,26 +408,32 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
 /// and the console resources its code reads, as [`translate`] gives them.
 fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
     use larp_shader::{Container, FourCC};
+    let parse = wait_diag::scope(wait_diag::Bucket::ContainerParse);
     let c = Container::parse(container).ok()?;
     let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    drop(parse);
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
     Some(native_half(host, programs))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool, original_rows: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
+    let parse = wait_diag::scope(wait_diag::Bucket::ContainerParse);
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
+    drop(parse);
+    let host = if original_rows {
+        crate::shader_cache::original_rows(container, quad_masked)?
+    } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -418,9 +444,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
+    let decode = wait_diag::scope(wait_diag::Bucket::StoreDecode);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    drop(decode);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -577,7 +605,34 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    make::ready(&pipeline(this).host, false)
+}
+
+/// Only the lookup whose failure omits the draw, not inspection of its state.
+pub(crate) fn required_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { return None; }
+    make::ready(&pipeline(this).host, true)
+}
+
+/// A selected base pipeline is not an issued draw. Keep the variant key until
+/// issue; an early return after selection rejects that fallback.
+#[derive(Default)]
+pub(crate) struct QuadFallback(Option<(String, u64)>);
+impl QuadFallback {
+    fn count(&mut self, outcome: wait_diag::DrawOutcome) {
+        if let Some((key, frame)) = self.0.take() { wait_diag::draw(key, frame, outcome); }
+    }
+    pub(crate) fn finish(mut self, issued: bool) {
+        if issued { self.count(wait_diag::DrawOutcome::BaseIssued); }
+    }
+    pub(crate) fn select(&mut self, this: This) {
+        if wait_diag::enabled() && !this.is_null() && let Some(p) = pipeline(this).quad.get() {
+            self.0 = Some((p.key().into(), crate::frame::current()));
+        }
+    }
+}
+impl Drop for QuadFallback {
+    fn drop(&mut self) { self.count(wait_diag::DrawOutcome::BaseRejected); }
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -590,7 +645,7 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     let p = pipeline(this);
-    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+    make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))), false)
 }
 
 /// Host pipelines queued and not made yet.
@@ -951,10 +1006,13 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+mod wait_diag;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
 pub(crate) fn save_lists_soon() {
+    if wait_diag::enabled() { wait_diag::summary(); }
     blobs::save_soon();
 }
 

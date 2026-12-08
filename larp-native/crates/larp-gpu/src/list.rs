@@ -11,6 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::mem::offset_of;
+use std::sync::Arc;
 
 use crate::object::{
     self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid,
@@ -123,11 +124,9 @@ struct List {
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
     gate: Vec<ValueWait>,
-    /// A submission took the host side since the title last reset the
-    /// list; then whether what it took did work besides the title's
-    /// pipeline syncs (`crate::host::HostList::untouched`).
-    taken: std::sync::atomic::AtomicBool,
-    worked: std::sync::atomic::AtomicBool,
+    /// Sealed at Close. Each queued execution takes its own reference to
+    /// each part, independent of title reset/release and the other queues.
+    executable: Vec<(Vec<ValueWait>, Detached)>,
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
@@ -161,19 +160,16 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     crate::copystat::recorded(started);
 }
 
-/// The submission of `lists` has run: each gives its descriptor tables'
-/// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
-/// keeps them: its state goes with its last part.
-pub(crate) fn tables_done(lists: &[This]) {
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
-        if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
-        }
+/// Finish an execution-dependent compute operation at this exact point,
+/// outside the draw-state lock (splitting replays that state).
+pub(crate) fn with_compute(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let mut trace = None;
+    with_state(this, |l, s| { f(l, s); trace = s.take_trace(); });
+    if let Some(trace) = trace {
+        // (not behind a cut: what `f` declared for the trace is on this part)
+        record_rt(this, |l| { l.rt.trace(trace.work); false });
+        #[cfg(feature = "diagnostics")]
+        if let Some(list) = host_list(this) { crate::passrec::after(list, trace.after); }
     }
 }
 
@@ -188,7 +184,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()))
+    (list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).chain(list.executable.iter().map(|(_, p)| p.host())))
         .map(|h| h.list.as_raw() as usize)
         .collect()
 }
@@ -199,30 +195,25 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
-}
-
-/// All the host lists a closed title list was recorded into, in order: its
-/// earlier parts (cut at its value writes and waits), then its current
-/// one. For a submission that runs them at once, which takes only lists
-/// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
     let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+    list.host.as_ref().or_else(|| list.executable.last().map(|(_, p)| p.host()))
 }
 
-/// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
-/// ours (its function table is ours) and has a host list: for work of the layer's that a
-/// hooked call of the title records in the middle of the list (`crate::rt`).
-pub(crate) fn with_recording<R>(
-    this: This,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
-) -> Option<R> {
+/// Run an RT builder hook on a validated list. Only its final compute-state
+/// invalidation needs the state lock; recording may call the guest arena.
+///
+/// A builder may emit sizes, each an output (`crate::host::Landing`), where
+/// its descriptions say: it is not recorded behind a bottom-of-pipe write
+/// in one part.
+pub(crate) fn with_rt_recording(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
+    if recording(this)?.host.as_ref()?.has_bottom_write(None) {
+        cut_part(this);
+    }
+    record_rt(this, f)
+}
+
+/// The title's list behind `this`, if it is one of ours.
+fn recording<'a>(this: This) -> Option<&'a List> {
     if this.is_null() {
         return None;
     }
@@ -233,27 +224,125 @@ pub(crate) fn with_recording<R>(
         return None;
     }
     // SAFETY: one of our lists, by its table.
-    let list = unsafe { &*this.cast::<List>() };
+    Some(unsafe { &*this.cast::<List>() })
+}
+
+fn record_rt(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
+    let list = recording(this)?;
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-    Some(f(host, &mut state))
+    if f(host) {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).host_compute_lost();
+    }
+    // Behind a mirrored size, and behind work finished at submission: what
+    // the title records next is in another part.
+    if host.has_output() || host.rt.needs_cut() {
+        cut_part(this);
+    }
+    Some(())
 }
 
-/// The host side of a submitted list, taken from it: a queue that waits
-/// for a fence runs it later, and the title may reset the list meanwhile.
-/// With it go the upload memory and the dynamic descriptor slots its
-/// commands name, kept until it has run.
-pub(crate) struct Detached {
-    host: crate::host::HostList,
+/// Ends the host part an exclusively recording title list stands in and
+/// continues the recording in a fresh one. Every cut is required: it orders
+/// an output against the rest of the recording (`crate::host::Landing`), or
+/// puts work finished at submission where it belongs. So with no host list
+/// to continue in it fails, and never goes on as if cut. (A closed list
+/// records nothing.)
+fn cut_part(this: This) {
+    // SAFETY: one of our lists, by the caller.
+    if unsafe { &*this.cast::<List>() }.host.is_none() {
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        crate::host::fail(format_args!("no host list to continue a title list in behind a cut: its parts cannot be ordered"));
+    };
+    continue_recording(this, fresh);
+}
+
+/// The part a bottom-of-pipe write of `bytes` at `address` is recorded in:
+/// not the one of a card write into staging memory on its bytes, which
+/// may be an output when it runs (`crate::host::Landing`).
+fn cut_for_write(this: This, address: u64, bytes: usize) {
+    if host_list(this).is_some_and(|l| l.has_card_write(address as usize, bytes)) {
+        cut_part(this);
+    }
+}
+
+/// The part a copy of the title's made on the CPU is recorded in
+/// (`crate::host::Landing`): not the one of a bottom-of-pipe write to the
+/// bytes it reads or writes, nor of a card write into staging memory on
+/// them (a range not wholly the GPU's is copied on the CPU).
+fn part_for_cpu_copy<'a>(this: This, dst: usize, src: usize, len: usize) -> Option<&'a crate::host::HostList> {
+    let list = host_list(this)?;
+    if [dst, src].into_iter().any(|at| list.has_bottom_write(Some((at, len))) || list.has_card_write(at, len)) {
+        cut_part(this);
+    }
+    host_list(this)
+}
+
+/// Continue an exclusively recording guest list, preserving draw state,
+/// open queries, RT tickets and the recording shared at guest Close.
+fn continue_recording(this: This, fresh: crate::host::HostList) {
+    // SAFETY: this validated guest list is exclusively recording on this thread.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    crate::descriptor::host::clear_list_memo(std::ptr::from_ref(list.host.as_ref().unwrap()) as usize);
+    let current = list.host.replace(fresh).unwrap();
+    let next = list.host.as_ref().unwrap();
+    next.rt.inherit(&current.rt);
+    let open = crate::query::hand_over(&current);
+    current.close();
+    list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host: current });
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(next);
+    crate::query::take_over(next, open);
+}
+
+/// Every part keeps the draw state and upload blocks of the whole recording.
+/// A queue can still own an early part after the title drops the last one.
+struct Recording {
+    state: crate::draw::State,
     _uploads: Vec<Vec<u8>>,
-    /// The recording's draw state; none with an earlier part of a list cut
-    /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
 }
 
-impl Detached {
+impl Recording {
+    fn new(state: crate::draw::State, uploads: Vec<Vec<u8>>) -> Arc<Self> {
+        let mut recording = Self { state, _uploads: uploads };
+        // The recording owns the per-slot leases before the read epoch ends.
+        recording.state.closed();
+        Arc::new(recording)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.state.clear();
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < IDLE_MOST.0 {
+            spare.push(std::mem::take(&mut self.state));
+        }
+    }
+}
+
+pub(crate) type Detached = Arc<RecordedPart>;
+pub(crate) struct RecordedPart {
+    host: Option<crate::host::HostList>,
+    _recording: Arc<Recording>,
+}
+
+impl RecordedPart {
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        self.host.as_ref().unwrap()
+    }
+}
+
+impl Drop for RecordedPart {
+    fn drop(&mut self) {
+        let host = self.host.take().unwrap();
+        host.release();
+        let bytes = host.scratch_kept();
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0.push(Idle(host, bytes));
+            idle.1 += bytes;
+        }
     }
 }
 
@@ -326,98 +415,6 @@ fn spare_list() -> Option<crate::host::HostList> {
     idle_list().or_else(|| crate::host::host().and_then(|h| h.new_closed_list().ok()))
 }
 
-/// The host sides of lists whose submission has run (submissions are
-/// waited for; `ran` names the ones it ran, by their place in `lists`):
-/// what they held is let go, as before, and the host lists are given back
-/// (their allocators with them) and kept for [`fresh_list`] and
-/// [`spare_list`].
-pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if crate::perf_flags::opt_list_reuse() {
-        let mut states = Vec::with_capacity(lists.len());
-        let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
-        let mut projected = idle_len;
-        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-            if let Some(mut state) = _state {
-                state.clear();
-                states.push(state);
-            }
-            drop(_uploads);
-            if !ran.contains(&i) {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                continue;
-            }
-            if projected >= IDLE_MOST.0 {
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                continue;
-            }
-            host.release();
-            let bytes = host.scratch_kept();
-            to_idle.push((host, bytes));
-            projected += 1;
-        }
-        if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
-            }
-        }
-        if !to_idle.is_empty() {
-            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-            for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-                    idle.0.push(Idle(host, bytes));
-                    idle.1 += bytes;
-                } else {
-                    #[cfg(feature = "diagnostics")]
-                    crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-                }
-            }
-        }
-        return;
-    }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named
-        // (the state cleared as dropping it did, and kept for another).
-        if let Some(mut state) = _state {
-            state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
-        }
-        drop(_uploads);
-        if !ran.contains(&i) {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-            continue;
-        }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            continue;
-        }
-        // As the title's reset does: what the list kept for its commands
-        // goes; and its allocators' leases.
-        host.release();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-        }
-    }
-}
-
 /// A wait for a memory value recorded into list `this`: the list is cut
 /// there (`crate::queue`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
@@ -452,6 +449,7 @@ fn cut(this: This, wait: ValueWait) {
         return;
     };
     if current.untouched() {
+        current.rt.after_wait();
         list.gate.push(wait);
         return;
     }
@@ -460,10 +458,13 @@ fn cut(this: This, wait: ValueWait) {
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!("command lists: no host list for the part after a wait; the wait moves to the part's start (said once)"));
+        current.rt.after_wait();
         list.gate.push(wait);
         return;
     };
-    // The title's queries open here go on in the next part.
+    // The next part sees builds earlier in this title list, and its open queries.
+    fresh.rt.inherit(&current.rt);
+    fresh.rt.after_wait();
     let open = crate::query::hand_over(current);
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -534,6 +535,7 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
+    cut_for_write(this, address, bytes);
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -544,6 +546,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         && current.untouched()
         && let Some(last) = list.earlier.last()
         && last.host.ends_at_write()
+        && !last.host.has_card_write(address as usize, bytes)
     {
         defer_write_on(&last.host, address, what, bytes);
         write(WRITE_JOINED);
@@ -561,7 +564,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         write(WRITE_NO_LIST);
         return;
     };
-    // The title's queries open here go on in the next part.
+    // The next part sees builds earlier in this title list, and its open queries.
+    fresh.rt.inherit(&current.rt);
     let open = crate::query::hand_over(current);
     current.end_at_write();
     current.close();
@@ -591,7 +595,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
 /// Whether title list `list` recorded a wait for a memory value: then a
 /// submission gives it to its queue part by part ([`detach_parts`]).
 fn waits_in(list: &List) -> bool {
-    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty())
+    list.executable.iter().any(|(waits, _)| !waits.is_empty())
 }
 
 /// Whether list `this` recorded a wait for a memory value (with waits cut
@@ -610,168 +614,71 @@ pub(crate) fn cut_list(this: This) -> bool {
 /// the order those run in.
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
-/// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
-/// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
-/// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
-/// shortcut: a list the submission names a second time runs again only if
-/// it has no wait and its host lists are in the entry being filled;
-/// otherwise the second naming is dropped (logged once).
+/// Lend each closed part to this execution; never consume the recording.
+fn execution<T>(parts: &[(Vec<ValueWait>, Arc<T>)]) -> impl Iterator<Item = (Vec<ValueWait>, Arc<T>)> + '_ {
+    parts.iter().cloned()
+}
+
+fn submitted_parts(lists: &[This]) -> impl Iterator<Item = (Vec<ValueWait>, Detached)> + '_ {
+    lists.iter().filter(|l| !l.is_null()).flat_map(|&this| {
+        // SAFETY: the title submits closed lists, not concurrently reset.
+        execution(&unsafe { &*this.cast::<List>() }.executable)
+    })
+}
+
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its host lists are (entry, places), or none
-    // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
+    let mut parts = Parts::new();
+    for (waits, run) in submitted_parts(lists) {
+        if parts.is_empty() || !waits.is_empty() {
+            parts.push((waits, Vec::new(), Vec::new()));
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            "command lists: a list named twice by a submission that waits for memory values runs once \
-                             (said once)"
-                        )
-                    });
-                }
-            }
-            continue;
-        }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
-        let mut places = Vec::new();
-        for (waits, detached) in pieces {
-            if !waits.is_empty() {
-                parts.push((waits, Vec::new(), Vec::new()));
-            }
-            let entry = parts.len() - 1;
-            let (_, taken, order) = &mut parts[entry];
-            let place = taken.len();
-            order.push(place);
-            taken.push(detached);
-            places.push(place);
-        }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        let (_, taken, order) = parts.last_mut().unwrap();
+        order.push(taken.len());
+        taken.push(run);
     }
-    // (The first entry is empty if the first list begins with a wait.)
-    parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
 }
 
-/// A submission takes `host`, the first host list of title list `list`:
-/// it is told what the title's list holds that the host lists do not show
-/// ([`crate::host::Repeat`]). A list submitted again with no reset since
-/// (the title's setup lists, recorded once) has a host side given back by
-/// then, holding nothing (it is not run): what its first submission ran is
-/// not run again, but its pipeline syncs are ([`crate::host::Host`]'s
-/// submission).
-fn taking(list: &List, host: &crate::host::HostList) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let again = list.taken.swap(true, Relaxed);
-    if !again {
-        list.worked.store(!host.untouched(), Relaxed);
-    }
-    host.mark(crate::host::Repeat {
-        syncs: list.syncs.load(Relaxed) > 0,
-        again,
-        worked: again && list.worked.load(Relaxed),
-    });
+pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let taken: Vec<_> = submitted_parts(lists).map(|(_, run)| run).collect();
+    let order = (0..taken.len()).collect();
+    (taken, order)
 }
 
-/// Takes the host sides of submitted lists without waits for memory values
-/// (each once, however often the submission names it) and leaves each list
-/// a closed host list for its next reset ([`spare_list`]): what was taken,
-/// and which of them run in what order. A list cut at its bottom-of-pipe
-/// writes ([`end_at_write`]) gives its parts in order, its upload memory and
-/// draw state going with the last.
-pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
-            continue;
-        }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
-        for part in earlier {
-            places.push(taken.len());
-            taken.push(Detached {
-                host: part.host,
-                _uploads: Vec::new(),
-                _state: None,
-            });
-        }
-        places.push(taken.len());
-        taken.push(Detached {
-            host,
-            _uploads: uploads,
-            _state: Some(state),
-        });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
-    }
-    (taken, order)
+#[cfg(test)]
+#[test]
+fn replay_keeps_slots_until_reset_and_both_queue_fences() {
+    check_replay_slots(None);
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "needs the card: run under the GPU lock"]
+fn device_replay_keeps_backing_resource() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let gpu = crate::gputest::gpu();
+    let buffer = crate::gputest::buffer(gpu.device(), D3D12_HEAP_TYPE_UPLOAD, 256,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    check_replay_slots(Some(buffer));
+    crate::gputest::check("replay slot lifetime");
+}
+
+#[cfg(test)]
+fn check_replay_slots(resource: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>) {
+    let mut state = crate::draw::State::default();
+    let pool = crate::descriptor::stage::replay_pool::Pool::record(&mut state, resource);
+    let mut list = vec![(Vec::new(), Recording::new(state, Vec::new()))];
+    let run = || execution(&list).next().unwrap().1;
+    drop(run()); // first landing must not release A
+    let (graphics, compute) = (run(), run());
+    pool.churn();
+    pool.check(false);
+    list.clear(); // title reset with both executions outstanding
+    pool.check(false);
+    drop(compute);
+    pool.check(false);
+    drop(graphics);
+    pool.check(true);
 }
 
 pub(crate) extern "win64" fn create_allocator(
@@ -785,6 +692,67 @@ pub(crate) extern "win64" fn create_allocator(
         kind,
     });
     object::hand_out(ALLOCATOR, allocator, iid, &ALLOCATOR_IIDS, out)
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) struct TestList(pub(crate) This);
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+impl TestList {
+    pub(crate) fn close(&self) {
+        assert_eq!(close(self.0), S_OK);
+    }
+
+    pub(crate) fn reset(&self) {
+        assert_eq!(reset(self.0, std::ptr::dangling(), std::ptr::null()), S_OK);
+    }
+
+    pub(crate) fn parts(&self) -> Vec<&crate::host::HostList> {
+        // SAFETY: this fixture owns the closed list for the duration of the borrow.
+        let list = unsafe { &*self.0.cast::<List>() };
+        assert!(list.host.is_none() && !list.executable.is_empty());
+        list.executable.iter().map(|(_, p)| p.host()).collect()
+    }
+
+    pub(crate) fn copy_region(&self, dst: u64, src: u64, len: u64) {
+        copy_bytes(self.0, dst as *mut u8, src as *mut u8, len);
+    }
+
+    pub(crate) fn write_value(&self, dst: u64, value: u64) {
+        write64(self.0, dst, value, 0, 0);
+    }
+
+    pub(crate) fn copy_memory(&self, dst: u64, src: u64, len: u64) {
+        copy_memory(self.0, dst, src, len, 0);
+    }
+
+    /// CopyTextureRegion of the first `width` texels of title texture
+    /// `texture` (of `format`) into title buffer `buffer` at `offset`.
+    pub(crate) fn read_texture(&self, buffer: This, offset: u64, texture: This, format: u32, width: u32) {
+        let to = CopyLocation { resource: buffer, kind: 1, footprint: crate::resource::PlacedFootprint::row(offset, format, width) };
+        let from = CopyLocation { resource: texture, kind: 0, footprint: crate::resource::PlacedFootprint::row(0, format, width) };
+        copy_texture_region(self.0, &to, 0, 0, 0, &from, std::ptr::null());
+    }
+
+    pub(crate) fn wait_for_one(&self, address: u64) {
+        wait_value64(self.0, address, 3, 1, 0);
+    }
+
+    pub(crate) fn signal_one(&self, address: u64) {
+        write64(self.0, address, 1, 0, 0);
+    }
+
+    pub(crate) fn new() -> Self {
+        let mut this = std::ptr::null();
+        // The guest allocator is only checked for null (host lists own allocator leases).
+        assert_eq!(new_list(0, std::ptr::dangling(), std::ptr::null(), &LIST_IIDS[0], &mut this), S_OK);
+        Self(this)
+    }
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+impl Drop for TestList {
+    fn drop(&mut self) { list_release(self.0); }
 }
 
 /// Lists start open, as in D3D12.
@@ -868,8 +836,7 @@ fn new_list(
         },
         earlier: Vec::new(),
         gate: Vec::new(),
-        taken: std::sync::atomic::AtomicBool::new(false),
-        worked: std::sync::atomic::AtomicBool::new(false),
+        executable: Vec::new(),
         syncs: std::sync::atomic::AtomicU32::new(0),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
@@ -899,8 +866,20 @@ extern "win64" fn list_type(this: This) -> u32 {
 }
 extern "win64" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    // SAFETY: Close ends the title's exclusive recording, before any submit.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if let Some(host) = list.host.as_ref() {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+        let host = list.host.take().unwrap();
+        list.earlier.push(Part { waits: std::mem::take(&mut list.gate), host });
+        let state = std::mem::replace(list.state.get_mut().unwrap_or_else(|e| e.into_inner()), spare_state());
+        let recording = Recording::new(state, std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner())));
+        let setup = list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        for (i, Part { waits, host }) in list.earlier.drain(..).enumerate() {
+            host.set_setup(i == 0 && setup);
+            list.executable.push((waits, Arc::new(RecordedPart { host: Some(host), _recording: recording.clone() })));
+        }
     }
     S_OK
 }
@@ -911,7 +890,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
-    // Every submission of the list has run (submissions are waited for).
+    // Executions may still be in flight; each owns the closed recording.
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -923,11 +902,14 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+        list.executable.clear();
+        if list.host.is_none() {
+            list.host = spare_list();
+        }
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     with_state(this, |host, state| {
+        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
@@ -1095,7 +1077,14 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
 /// is released right after the copy is recorded). False otherwise: the copy
 /// is done in title memory at submission, as before.
-fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+///
+/// A destination that comes back into title memory is an output, whatever
+/// the source (`crate::host::Landing`): the copy is not recorded behind a
+/// bottom-of-pipe write to its bytes in one part, nor behind one to a
+/// source it reads from title memory, and outside staging memory it ends
+/// its part. Only where this returns true is the recording cut: the
+/// caller's host list still is the list's when it returns false.
+fn copy_owned(this: This, dst: u64, src: u64, len: u64) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
     // copy then finds its mirrored copy.
@@ -1137,6 +1126,37 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
         return true;
     }
+    // The source's bytes come from title memory when the list is prepared
+    // (a mirror's refresh, a buffer object's upload), or are the card's.
+    let reads_title = !from.only_held() || from.uploaded();
+    if host_list(this).is_some_and(|l| {
+        (to.landing() != crate::host::Landing::Card && l.has_bottom_write(Some((dst as usize, n))))
+            || (reads_title && l.has_bottom_write(Some((src as usize, n))))
+    }) {
+        cut_part(this);
+    }
+    let Some(list) = host_list(this) else { return true };
+    card_copy(list, host, (&to, dst), (&from, src), len, owned_side);
+    if reads_title {
+        list.note_copied(src as usize, n);
+    }
+    to.output(list, dst, len);
+    if list.has_output() {
+        cut_part(this);
+    }
+    true
+}
+
+/// [`copy_owned`]'s copy on the card, recorded where `list` stands.
+fn card_copy(
+    list: &crate::host::HostList,
+    host: &crate::host::Host,
+    (to, dst): (&std::sync::Arc<crate::shadow::Shadow>, u64),
+    (from, src): (&std::sync::Arc<crate::shadow::Shadow>, u64),
+    len: u64,
+    owned_side: bool,
+) {
+    let n = len as usize;
     from.refresh(list, src, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopySource, len));
     to.refresh(list, dst, len, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, len));
     to.gpu_writes(list, dst, len);
@@ -1148,16 +1168,18 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = owned_side;
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
-    // above), which the list keeps.
+    // by the caller), which the list keeps.
     unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
+        if std::sync::Arc::ptr_eq(from, to) {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
             let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
-                return true;
+                return;
             };
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
@@ -1173,7 +1195,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-    true
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -1187,11 +1208,18 @@ extern "win64" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
-        && let Some(to) = buffer_range(dst, dst_offset, len)
+    if let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
+    {
+        copy_bytes(this, to, from, len);
+    }
+}
+
+/// Record the copy after resolving the two guest buffer ranges.
+fn copy_bytes(this: This, to: *mut u8, from: *mut u8, len: u64) {
+    if host_list(this).is_some()
+        && !copy_owned(this, to as u64, from as u64, len)
+        && let Some(list) = part_for_cpu_copy(this, to as usize, from as usize, len as usize)
     {
         list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
     }
@@ -1239,7 +1267,8 @@ extern "win64" fn copy_resource(this: This, dst: This, src: This) {
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
-    ) && !copy_owned(list, to as u64, from as u64, a.min(b))
+    ) && !copy_owned(this, to as u64, from as u64, a.min(b))
+        && let Some(list) = part_for_cpu_copy(this, to as usize, from as usize, a.min(b) as usize)
     {
         list.defer_copy(to, from, a.min(b) as usize, crate::host::StepFrom::CopyResource);
     }
@@ -1290,7 +1319,7 @@ extern "win64" fn copy_texture_region(
         // nobody wrote.
         static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let made = read_back(list, dst, x, y, z, src, source_box);
+        let made = read_back(this, dst, x, y, z, src, source_box);
         if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
@@ -1449,9 +1478,42 @@ fn owned_footprint_source(
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
-/// into `list`, or says why not.
+/// into title list `this`, or says why not. Its destination is an output
+/// (`crate::host::Landing`): not recorded behind a bottom-of-pipe write to
+/// its bytes in one part, and the end of its part.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
 fn read_back(
+    this: This,
+    dst: CopyLocation,
+    x: u32,
+    y: u32,
+    z: u32,
+    src: CopyLocation,
+    source_box: *const [u32; 6],
+) -> Result<(), &'static str> {
+    let behind_write = dst.footprint.host_rows().is_some_and(|(_, [_, row, rows, pitch])| {
+        let bytes = pitch * (rows - 1) + row;
+        crate::resource::buffer_bytes(dst.resource).is_some_and(|(data, size)| {
+            dst.footprint.offset.checked_add(bytes).is_some_and(|end| end <= size)
+                && host_list(this).is_some_and(|l| {
+                    l.has_bottom_write(Some((data as usize + dst.footprint.offset as usize, bytes as usize)))
+                })
+        })
+    });
+    if behind_write {
+        cut_part(this);
+    }
+    let list = host_list(this).ok_or("no list")?;
+    let made = read_back_on(list, dst, x, y, z, src, source_box);
+    if list.has_output() {
+        cut_part(this);
+    }
+    made
+}
+
+/// [`read_back`] where `list` stands.
+#[allow(clippy::too_many_arguments)] // the method's own arguments
+fn read_back_on(
     list: &crate::host::HostList,
     dst: CopyLocation,
     x: u32,
@@ -1494,6 +1556,7 @@ fn read_back(
         };
         copy.refresh(list, data as u64, bytes, crate::askwhy::Ask::sized(crate::askwhy::Who::CopyDest, bytes as u64));
         copy.gpu_writes(list, data as u64, bytes);
+        copy.output(list, data as u64, bytes);
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
@@ -1552,6 +1615,7 @@ fn read_back(
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.note_output(data as usize, bytes as usize, crate::host::Landing::Behind);
     Ok(())
 }
 
@@ -1785,20 +1849,13 @@ extern "win64" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    if host_list(this).is_some()
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
+        && !copy_owned(this, dst, src, len)
+        && let Some(list) = part_for_cpu_copy(this, dst as usize, src as usize, len as usize)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_memory_copy(dst as usize, src as usize, len as usize);
     }
 }
 
@@ -2252,12 +2309,12 @@ mod state {
     pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        super::with_compute(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        super::with_compute(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2344,7 +2401,7 @@ extern "win64" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        with_compute(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
                 s.queried(list, ran);
@@ -2626,6 +2683,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    cut_for_write(this, address, bytes);
     if let Some(list) = host_list(this) {
         defer_write_on(list, address, what, bytes);
         return;

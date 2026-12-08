@@ -393,6 +393,65 @@ fn big(at: *mut u8, size: usize, made: bool) {
     }
 }
 
+/// Keep large-block diagnostics in step with the allocator's ownership.
+fn realloc_big(at: *mut u8, old: usize, size: usize, realloc: impl FnOnce() -> *mut u8) -> *mut u8 {
+    // After a move the old address may already belong to another thread.
+    big(at, old, false);
+    let moved = realloc();
+    if moved.is_null() {
+        big(at, old, true);
+    } else {
+        big(moved, size, true);
+    }
+    moved
+}
+
+#[cfg(test)]
+mod realloc_tests {
+    use super::*;
+
+    fn tracked(at: *mut u8) -> Option<u64> {
+        BIG_AT.iter().zip(&BIG_BYTES).find(|(p, _)| p.load(Relaxed) == at as usize).map(|(_, b)| b.load(Relaxed))
+    }
+
+    #[test]
+    fn realloc_releases_the_old_entry_before_address_reuse() {
+        // Two distinct address tokens; big() never dereferences them.
+        let mut tokens = [0u8; 2];
+        let old = &raw mut tokens[0];
+        let new = &raw mut tokens[1];
+        big(old, BIG, true);
+        let mut during = None;
+        realloc_big(old, BIG, 2 * BIG, || {
+            during = tracked(old);
+            big(old, 3 * BIG, true); // Another allocation got the old address.
+            new
+        });
+        let after = (tracked(old), tracked(new));
+        big(old, 3 * BIG, false);
+        big(new, 2 * BIG, false);
+        assert_eq!(during, None);
+        assert_eq!(after, (Some((3 * BIG) as u64), Some((2 * BIG) as u64)));
+    }
+
+    #[test]
+    fn failed_realloc_restores_the_original_entry() {
+        let mut token = 0u8;
+        let old = &raw mut token;
+        big(old, BIG, true);
+        let mut during = None;
+        let moved = realloc_big(old, BIG, 2 * BIG, || {
+            during = tracked(old);
+            std::ptr::null_mut()
+        });
+        let after = tracked(old);
+        big(old, BIG, false);
+        assert!(moved.is_null());
+        assert_eq!(during, None);
+        assert_eq!(after, Some(BIG as u64));
+    }
+}
+
 /// The sizes of our own big blocks alive, largest first, in MB.
 fn big_blocks() -> String {
     let mut sizes: Vec<u64> = BIG_BYTES.iter().map(|b| b.load(Relaxed)).filter(|&b| b != 0).collect();
@@ -436,13 +495,13 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = realloc_big(at, layout.size(), size, || {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { std::alloc::System.realloc(at, layout, size) }
+        });
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
-            big(at, layout.size(), false);
-            big(moved, size, true);
         }
         moved
     }

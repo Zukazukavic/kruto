@@ -1,18 +1,11 @@
-//! larp's XG (this crate, nativ64-victory's copied over `larp_formats`) against nativ64-gpu's,
-//! through the exports and the computer's table as the title calls them, on a spread of
-//! texture descriptions. A copy of nativ64-victory's `tests/xg_compare.rs`.
-//!
-//! `xg_report` prints every difference, grouped by what differs, with examples
-//! (`cargo test -p nativ64-larp --test xg_compare -- --nocapture`); with
-//! `NATIV64_XG_REPORT=<file>` it also writes one line per difference there. It fails only if
-//! an implementation does not read back its own copies. `xg_layouts_agree` (ignored) fails
-//! while any difference is left.
+//! XG export and vtable probes. The fixture records both the old renderer's answers
+//! and the cases where larp differed. Agreement with either is allowed for those fields.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
-use nativ64_gpu::xg_xs::LayoutOut;
-use nativ64_larp::xg::{PackedMips, ResourceDesc, SubresourceTiling, S_OK};
+use nativ64_larp::xg::LayoutOut;
+use nativ64_larp::xg::{PackedMips, ResourceDesc, S_OK, SubresourceTiling};
 
 type Suggest = unsafe extern "win64" fn(*const ResourceDesc, u32, *mut u32) -> i32;
 type Create = unsafe extern "win64" fn(*const ResourceDesc, *mut *mut c_void) -> i32;
@@ -92,42 +85,6 @@ fn make(x: &Xg, d: &ResourceDesc) -> Result<Computer, i32> {
     }
 }
 
-/// Differences, by kind (the field path without indices), with examples.
-#[derive(Default)]
-struct Report {
-    kinds: BTreeMap<String, (usize, Vec<String>)>,
-    lines: Vec<String>,
-    compared: usize,
-    both_refused: usize,
-    /// Per (dimension, layout field): descriptions without and with differences.
-    by_layout: BTreeMap<(u32, u32), (usize, usize)>,
-}
-
-impl Report {
-    fn diff(&mut self, kind: &str, desc: &str, what: String) {
-        let line = format!("{desc}: {what}");
-        let e = self.kinds.entry(kind.to_string()).or_default();
-        e.0 += 1;
-        if e.1.len() < 6 {
-            e.1.push(line.clone());
-        }
-        self.lines.push(line);
-    }
-
-    fn check<T: PartialEq + std::fmt::Debug>(
-        &mut self,
-        kind: &str,
-        desc: &str,
-        path: &str,
-        v: T,
-        n: T,
-    ) {
-        if v != n {
-            self.diff(kind, desc, format!("{path}: larp {v:?}, nativ64 {n:?}"));
-        }
-    }
-}
-
 fn label(d: &ResourceDesc) -> String {
     format!(
         "dim{} {}x{}x{} mips{} fmt{} s{} layout{:#x} flags{:#x}",
@@ -141,106 +98,6 @@ fn label(d: &ResourceDesc) -> String {
         d.layout,
         d.flags
     )
-}
-
-fn compare_layouts(r: &mut Report, at: &str, v: &LayoutOut, n: &LayoutOut) {
-    r.check("size", at, "size", v.size, n.size);
-    r.check("alignment", at, "alignment", v.alignment, n.alignment);
-    r.check("mips", at, "mips", v.mips, n.mips);
-    r.check("planes", at, "planes", v.planes, n.planes);
-    r.check("dimension", at, "dimension", v.dimension, n.dimension);
-    let planes = v.planes.max(n.planes).min(4) as usize;
-    for k in 0..planes {
-        let (a, b) = (&v.plane[k], &n.plane[k]);
-        let p = |f: &str| format!("plane[{k}].{f}");
-        macro_rules! plane_field {
-            ($($f:ident),*) => {$(
-                r.check(concat!("plane.", stringify!($f)), at, &p(stringify!($f)), a.$f, b.$f);
-            )*};
-        }
-        plane_field!(
-            usage,
-            size,
-            slice_size,
-            offset,
-            alignment,
-            element_bytes,
-            first_tail_mip,
-            tail_mips
-        );
-        let mips = (v.mips.max(n.mips) as usize).min(15);
-        for i in 0..mips {
-            let (a, b) = (&a.mips[i], &b.mips[i]);
-            let m = |f: &str| format!("plane[{k}].mips[{i}].{f}");
-            macro_rules! mip_field {
-                ($($f:ident),*) => {$(
-                    r.check(concat!("mip.", stringify!($f)), at, &m(stringify!($f)), a.$f, b.$f);
-                )*};
-            }
-            mip_field!(
-                size,
-                offset,
-                slice_size,
-                pitch_texels,
-                pitch_bytes,
-                alignment,
-                padded,
-                elements,
-                texels,
-                depth_or_array,
-                samples,
-                swizzle,
-                bank_rotation,
-                block_depth,
-                in_tail,
-                tail_position
-            );
-        }
-    }
-}
-
-/// Element offsets at a few coordinates of every mip of plane 0.
-fn compare_offsets(
-    r: &mut Report,
-    at: &str,
-    cv: &Computer,
-    cn: &Computer,
-    l: &LayoutOut,
-    slices: u32,
-) {
-    let (fv, fn_): (ElementOffset, ElementOffset) = (cv.slot(6), cn.slot(6));
-    for mip in 0..l.mips.min(15) {
-        let m = &l.plane[0].mips[mip as usize];
-        let (w, h) = (m.elements[0].max(1), m.elements[1].max(1));
-        let d = if l.dimension == 4 {
-            m.depth_or_array.max(1)
-        } else {
-            slices
-        };
-        for (x, y, z) in [
-            (0, 0, 0),
-            (w - 1, h - 1, d - 1),
-            (w / 2, h / 3, d / 2),
-            (w - 1, 0, 0),
-            (0, h - 1, 0),
-        ] {
-            let (mut bv, mut bn) = (9u32, 9u32);
-            // SAFETY: live computers; the bit outputs are ours.
-            let (ov, on) = unsafe {
-                (
-                    fv(cv.0, 0, mip, x.into(), y, z, 0, &mut bv),
-                    fn_(cn.0, 0, mip, x.into(), y, z, 0, &mut bn),
-                )
-            };
-            r.check(
-                "element offset",
-                at,
-                &format!("offset(mip {mip}, {x}, {y}, {z})"),
-                ov,
-                on,
-            );
-        }
-    }
 }
 
 /// `GetResourceTiling` from the start, room for 64 entries.
@@ -266,7 +123,7 @@ fn tiling(c: &Computer) -> (i32, u32, PackedMips, [u32; 3], u32, Vec<Subresource
 
 /// A buffer that ends where an inaccessible page begins (and starts on one): a copy that
 /// writes or reads outside it faults at once, in the call that does it, instead of damaging
-/// the heap. With `NATIV64_XG_TRACE` set, each call is named on stderr before it is made.
+/// the heap.
 struct Guarded {
     map: *mut u8,
     map_len: usize,
@@ -315,141 +172,6 @@ impl Drop for Guarded {
         // SAFETY: our own mapping.
         unsafe { libc::munmap(self.map.cast(), self.map_len) };
     }
-}
-
-fn trace(what: impl FnOnce() -> String) {
-    if std::env::var_os("NATIV64_XG_TRACE").is_some() {
-        eprintln!("XG-TRACE {}", what());
-    }
-}
-
-/// Copies a pattern into the mips of the first and last slice of plane 0 with both, compares
-/// the tiled memory, and checks that each reads its own copy back and writes only inside the
-/// buffers (the hard assertions).
-fn compare_copies(
-    r: &mut Report,
-    at: &str,
-    d: &ResourceDesc,
-    cv: &Computer,
-    cn: &Computer,
-    lv: &LayoutOut,
-    ln: &LayoutOut,
-) -> Result<(), String> {
-    let size = lv.size.max(ln.size) as usize;
-    if size > 8 << 20 || lv.mips == 0 {
-        return Ok(());
-    }
-    let (p, q) = (&lv.plane[0], &ln.plane[0]);
-    let bpe = p.element_bytes.max(q.element_bytes);
-    let three_d = d.dimension == 4;
-    let slices = if three_d {
-        1
-    } else {
-        u32::from(d.depth_or_array).max(1)
-    };
-    let tv = Guarded::new(size, 0);
-    let tn = Guarded::new(size, 0);
-    let impls: [(&str, &Computer, CopyInto, CopyFrom, &Guarded, &LayoutOut); 2] = [
-        ("larp", cv, cv.slot(8), cv.slot(9), &tv, lv),
-        ("nativ64", cn, cn.slot(8), cn.slot(9), &tn, ln),
-    ];
-    let ends = if slices > 1 {
-        vec![0, slices - 1]
-    } else {
-        vec![0]
-    };
-    // Tiled memory is compared only when both took every copy.
-    let mut both_copied = true;
-    for slice in ends {
-        for mip in 0..lv.mips.min(15) {
-            // Rows, height and depth large enough for either layout's idea of the mip, plus
-            // one more depth slice (filled with 0x55) that neither may touch.
-            let (m, o) = (&p.mips[mip as usize], &q.mips[mip as usize]);
-            let row = m.elements[0].max(o.elements[0]).max(1) * bpe;
-            let height = m.elements[1].max(o.elements[1]).max(1);
-            let depth = if three_d {
-                m.depth_or_array.max(o.depth_or_array).max(1)
-            } else {
-                1
-            };
-            let plane_bytes = (row * height) as usize;
-            let linear = plane_bytes * depth as usize;
-            let data = Guarded::new(linear + plane_bytes, 0x55);
-            // SAFETY: our buffer.
-            let pattern = unsafe { std::slice::from_raw_parts_mut(data.at, linear) };
-            for (i, b) in pattern.iter_mut().enumerate() {
-                *b = (i as u32).wrapping_mul(2_654_435_761).rotate_right(13) as u8 | 1;
-            }
-            let sub = mip + slice * lv.mips;
-            let mut hr = [0; 2];
-            for (k, (name, c, into, from, t, own)) in impls.iter().enumerate() {
-                // The linear bytes this subresource covers by the implementation's own layout.
-                let om = &own.plane[0].mips[mip as usize];
-                let own_depth = if three_d { om.depth_or_array.max(1) } else { 1 };
-                let extent = (own_depth as usize - 1) * plane_bytes
-                    + (om.elements[1].max(1) as usize - 1) * row as usize
-                    + (om.elements[0] * own.plane[0].element_bytes) as usize;
-                trace(|| {
-                    format!("{at}: {name} copy into {sub} (row {row}, depth pitch {plane_bytes}, extent {extent}, tiled {size})")
-                });
-                // SAFETY: guarded buffers of the larger size; rows as computed above.
-                hr[k] = unsafe { into(c.0, t.at, 0, sub, data.at, row, plane_bytes as u32) };
-                if hr[k] != S_OK {
-                    continue;
-                }
-                // Starts as the pattern, then 0xaa past it: a read back must give the pattern
-                // inside the extent and leave the rest alone.
-                let back = Guarded::new(linear + plane_bytes, 0xaa);
-                // SAFETY: our buffers.
-                unsafe { std::ptr::copy_nonoverlapping(data.at, back.at, linear) };
-                trace(|| format!("{at}: {name} copy from {sub}"));
-                // SAFETY: as above.
-                let h = unsafe { from(c.0, back.at, 0, sub, 0, t.at, row, plane_bytes as u32) };
-                let (b, d) = (back.bytes(), data.bytes());
-                if h != S_OK || b[..extent] != d[..extent] {
-                    return Err(format!(
-                        "{at}: {name} does not read back subresource {sub} (hr {h:#x})"
-                    ));
-                }
-                let past = (extent..linear + plane_bytes)
-                    .filter(|&i| {
-                        if i < linear {
-                            b[i] != d[i]
-                        } else {
-                            b[i] != 0xaa
-                        }
-                    })
-                    .count();
-                if past > 0 {
-                    r.diff(
-                        &format!("{name} writes past the subresource it reports"),
-                        at,
-                        format!("CopyFromSubresource({sub}) changed {past} linear bytes past its reported extent of {extent} (depth {own_depth}, depth pitch {plane_bytes})"),
-                    );
-                }
-            }
-            both_copied &= hr == [S_OK, S_OK];
-            let what = format!("copy into subresource {sub}");
-            r.check(
-                "copy result",
-                at,
-                &what,
-                format!("{:#x}", hr[0]),
-                format!("{:#x}", hr[1]),
-            );
-        }
-    }
-    let (a, b) = (tv.bytes(), tn.bytes());
-    if both_copied && a != b {
-        let first = a.iter().zip(b).position(|(x, y)| x != y).unwrap();
-        let count = a.iter().zip(b).filter(|(x, y)| x != y).count();
-        r.diff(
-            "tiled bytes",
-            at,
-            format!("{count} of {size} tiled bytes differ, first at {first:#x}"),
-        );
-    }
-    Ok(())
 }
 
 fn descriptions() -> Vec<ResourceDesc> {
@@ -598,118 +320,206 @@ fn descriptions() -> Vec<ResourceDesc> {
     out
 }
 
-fn run() -> (Report, Vec<String>) {
-    let v = xg("larp", nativ64_larp::lookup);
-    let n = xg("nativ64", nativ64_gpu::lookup);
-    let mut r = Report::default();
-    let mut broken = vec![];
-    for d in descriptions() {
-        let at = label(&d);
-        let before = r.lines.len();
-        let (mut sv, mut sn) = (0u32, 0u32);
-        // SAFETY: a description and room for the answer.
-        unsafe {
-            assert_eq!((v.suggest)(&d, 0, &mut sv), S_OK);
-            assert_eq!((n.suggest)(&d, 0, &mut sn), S_OK);
-        }
-        if d.layout == 0 {
-            r.check(
-                "suggested mode",
-                &at,
-                "XGSuggestSwizzleMode",
-                format!("{sv:#x}"),
-                format!("{sn:#x}"),
+// The two implementations sometimes disagree about extents. Keep the original probe
+// coordinates and the larger copy buffers so both measurements use identical inputs.
+struct Probes {
+    planes: usize,
+    layout_mips: usize,
+    size: usize,
+    // Per mip: width, height, depth for offsets; row bytes, rows, depth for copies.
+    mips: Vec<[u32; 6]>,
+}
+
+type Answers = BTreeMap<String, String>;
+
+fn measure(c: &Computer, d: &ResourceDesc, l: &LayoutOut, p: &Probes, out: &mut Answers) {
+    macro_rules! fields {
+        ($prefix:expr, $obj:expr, $($f:ident),+) => {$(
+            out.insert(format!("{}{}", $prefix, stringify!($f)), format!("{:?}", $obj.$f));
+        )+};
+    }
+    fields!("", l, size, alignment, mips, planes, dimension);
+    for k in 0..p.planes {
+        let plane = &l.plane[k];
+        fields!(
+            format!("p{k}."),
+            plane,
+            usage,
+            size,
+            slice_size,
+            offset,
+            alignment,
+            element_bytes,
+            standard_mips,
+            tail_mips
+        );
+        for i in 0..p.layout_mips {
+            fields!(
+                format!("p{k}m{i}."),
+                plane.mips[i],
+                size,
+                offset,
+                slice_size,
+                pitch_texels,
+                pitch_bytes,
+                alignment,
+                padded,
+                elements,
+                texels,
+                depth_or_array,
+                samples,
+                swizzle,
+                bank_rotation,
+                slice_depth,
+                in_tail,
+                tail_position
             );
         }
-        let (cv, cn) = match (make(&v, &d), make(&n, &d)) {
-            (Ok(cv), Ok(cn)) => (cv, cn),
-            (Err(_), Err(_)) => {
-                r.both_refused += 1;
-                continue;
-            }
-            (a, b) => {
-                let show = |x: &Result<Computer, i32>| match x {
-                    Ok(_) => "S_OK".to_string(),
-                    Err(hr) => format!("{hr:#x}"),
-                };
-                r.diff(
-                    "create result",
-                    &at,
-                    format!(
-                        "XGCreateTextureComputer: larp {}, nativ64 {}",
-                        show(&a),
-                        show(&b)
-                    ),
-                );
-                continue;
-            }
-        };
-        r.compared += 1;
-        let (lv, ln) = (cv.layout(), cn.layout());
-        compare_layouts(&mut r, &at, &lv, &ln);
-        let slices = if d.dimension == 4 {
-            1
-        } else {
-            u32::from(d.depth_or_array).max(1)
-        };
-        compare_offsets(&mut r, &at, &cv, &cn, &lv, slices);
-        let (tv, tn) = (tiling(&cv), tiling(&cn));
-        r.check(
-            "tiling result",
-            &at,
-            "GetResourceTiling hr",
-            format!("{:#x}", tv.0),
-            format!("{:#x}", tn.0),
-        );
-        if tv.0 == S_OK && tn.0 == S_OK {
-            r.check("tiling tiles", &at, "tiles", tv.1, tn.1);
-            r.check("tiling packed", &at, "packed mips", tv.2, tn.2);
-            r.check("tiling shape", &at, "tile shape", tv.3, tn.3);
-            r.check("tiling count", &at, "count", tv.4, tn.4);
-            r.check("tiling entries", &at, "entries", &tv.5, &tn.5);
-        }
-        if let Err(e) = compare_copies(&mut r, &at, &d, &cv, &cn, &lv, &ln) {
-            broken.push(e);
-            break;
-        }
-        let e = r.by_layout.entry((d.dimension, d.layout)).or_default();
-        if r.lines.len() == before {
-            e.0 += 1;
-        } else {
-            e.1 += 1;
+    }
+    let offset: ElementOffset = c.slot(6);
+    for (mip, &[w, h, zs, ..]) in p.mips.iter().enumerate() {
+        for (x, y, z) in [
+            (0, 0, 0),
+            (w - 1, h - 1, zs - 1),
+            (w / 2, h / 3, zs / 2),
+            (w - 1, 0, 0),
+            (0, h - 1, 0),
+        ] {
+            let mut bit = 9;
+            let v = unsafe { offset(c.0, 0, mip as u32, x.into(), y, z, 0, &mut bit) };
+            out.insert(format!("offset({mip},{x},{y},{z})"), v.to_string());
         }
     }
-    (r, broken)
+    let (hr, tiles, packed, shape, count, entries) = tiling(c);
+    out.insert(
+        "tiling".into(),
+        format!("{hr} {tiles} {packed:?} {shape:?} {count} {entries:?}"),
+    );
+    if p.size > 8 << 20 || p.mips.is_empty() {
+        return;
+    }
+    assert!(l.size <= p.size as u64, "layout exceeds fixture buffer");
+    let tiled = Guarded::new(p.size, 0);
+    let into: CopyInto = c.slot(8);
+    let from: CopyFrom = c.slot(9);
+    let three_d = d.dimension == 4;
+    let last = if three_d {
+        0
+    } else {
+        d.depth_or_array.saturating_sub(1) as u32
+    };
+    for slice in std::iter::once(0).chain((last != 0).then_some(last)) {
+        for (i, &[_, _, _, row, h, depth]) in p.mips.iter().enumerate() {
+            let pitch = row * h;
+            let len = (pitch * depth) as usize;
+            let m = &l.plane[0].mips[i];
+            let own_depth = if three_d { m.depth_or_array.max(1) } else { 1 };
+            assert!(
+                m.elements[0] * l.plane[0].element_bytes <= row
+                    && m.elements[1] <= h
+                    && own_depth <= depth
+            );
+            let extent = ((own_depth - 1) * pitch
+                + (m.elements[1].max(1) - 1) * row
+                + m.elements[0] * l.plane[0].element_bytes) as usize;
+            let data = Guarded::new(len + pitch as usize, 0x55);
+            let pattern = unsafe { std::slice::from_raw_parts_mut(data.at, len) };
+            for (j, b) in pattern.iter_mut().enumerate() {
+                *b = (j as u32).wrapping_mul(2_654_435_761).rotate_right(13) as u8 | 1;
+            }
+            let sub = i as u32 + slice * p.mips.len() as u32;
+            let hr = unsafe { into(c.0, tiled.at, 0, sub, data.at, row, pitch) };
+            let mut answer = hr.to_string();
+            if hr == S_OK {
+                let back = Guarded::new(len + pitch as usize, 0xaa);
+                unsafe { std::ptr::copy_nonoverlapping(data.at, back.at, len) };
+                assert_eq!(
+                    unsafe { from(c.0, back.at, 0, sub, 0, tiled.at, row, pitch) },
+                    S_OK
+                );
+                assert!(
+                    back.bytes()[..extent] == data.bytes()[..extent],
+                    "{} sub {sub}",
+                    label(d)
+                );
+                let past = (extent..back.len)
+                    .filter(|&j| back.bytes()[j] != if j < len { data.bytes()[j] } else { 0xaa })
+                    .count();
+                answer.push_str(&format!(" changed-past-extent={past}"));
+            }
+            out.insert(format!("copy{sub}"), answer);
+        }
+    }
+    out.insert(
+        "tiled.blake3".into(),
+        blake3::hash(tiled.bytes()).to_string(),
+    );
 }
 
+fn open(x: &Xg, d: &ResourceDesc, out: &mut Answers) -> Option<Computer> {
+    let mut mode = 0;
+    assert_eq!(unsafe { (x.suggest)(d, 0, &mut mode) }, S_OK);
+    if d.layout == 0 {
+        out.insert("suggest".into(), mode.to_string());
+    }
+    let c = make(x, d);
+    out.insert(
+        "create".into(),
+        c.as_ref().err().copied().unwrap_or(S_OK).to_string(),
+    );
+    c.ok()
+}
 #[test]
 fn xg_report() {
-    let (r, broken) = run();
-    println!(
-        "XG comparison: {} descriptions both accept, {} both refuse, {} differences",
-        r.compared,
-        r.both_refused,
-        r.lines.len()
-    );
-    println!("== descriptions that agree in every compared value, by dimension and layout field:");
-    for ((dim, layout), (same, differ)) in &r.by_layout {
-        println!("   dim {dim} layout {layout:#x}: {same} agree, {differ} differ");
-    }
-    for (kind, (count, examples)) in &r.kinds {
-        println!("== {kind}: {count}");
-        for e in examples {
-            println!("   {e}");
+    let file = include_bytes!("fixtures/xg-dd4436c.zlib");
+    let start = file.windows(2).position(|s| s == b"\n\n").unwrap() + 2;
+    let records = miniz_oxide::inflate::decompress_to_vec_zlib(&file[start..]).unwrap();
+    let mut lines = std::str::from_utf8(&records).unwrap().lines().peekable();
+    let x = xg("larp", nativ64_larp::lookup);
+    let mut compared = 0;
+    let cases = descriptions();
+    for d in &cases {
+        let at = label(d);
+        assert_eq!(lines.next().unwrap(), format!("case {at}"));
+        let mut actual = Answers::new();
+        let computer = open(&x, d, &mut actual);
+        if let Some(probe) = lines.next_if(|l| l.starts_with("probe ")) {
+            let nums: Vec<usize> = probe[6..]
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let mips = nums[3..]
+                .chunks(6)
+                .map(|s| <[usize; 6]>::try_from(s).unwrap().map(|i| i as u32))
+                .collect();
+            let p = Probes {
+                planes: nums[0],
+                layout_mips: nums[1],
+                size: nums[2],
+                mips,
+            };
+            let c = computer.expect(&at);
+            measure(&c, d, &c.layout(), &p, &mut actual);
+            compared += 1;
         }
+        while let Some(row) = lines.next_if(|l| !l.starts_with("case ")) {
+            let mut fields = row.split('\t');
+            let key = fields.next().unwrap();
+            let reference = fields.next().unwrap();
+            let known = fields.next().map(|tag| {
+                assert_eq!(tag, "expected-difference");
+                fields.next().unwrap()
+            });
+            let value = actual
+                .remove(key)
+                .unwrap_or_else(|| panic!("{at}: missing {key}"));
+            assert!(
+                value == reference || Some(value.as_str()) == known,
+                "{at}: {key} = {value}, reference {reference}, known difference {known:?}"
+            );
+        }
+        assert!(actual.is_empty(), "{at}: extra answers {actual:?}");
     }
-    if let Some(path) = std::env::var_os("NATIV64_XG_REPORT") {
-        std::fs::write(path, r.lines.join("\n") + "\n").unwrap();
-    }
-    assert!(broken.is_empty(), "{broken:#?}");
-}
-
-#[test]
-#[ignore = "fails while the two XG implementations differ; see xg_report"]
-fn xg_layouts_agree() {
-    let (r, _) = run();
-    assert!(r.lines.is_empty(), "{} differences", r.lines.len());
+    assert!(lines.next().is_none());
+    println!("{} descriptions, {compared} paired computers", cases.len());
 }

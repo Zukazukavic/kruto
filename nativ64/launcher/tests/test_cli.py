@@ -2,9 +2,11 @@
 
 import io
 import os
+import shlex
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from helpers import TempHome, wait_for
 
@@ -20,16 +22,42 @@ class Cli(TempHome):
         code = cli.main(list(argv), core=core or Core(self.paths), out=out)
         return code, out.getvalue()
 
+    def test_version(self):
+        self.with_xdg()
+        r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.0.0")
+
+    def test_retired_engine_is_rejected_before_changing_settings(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unrecognized arguments: --engine", r.stderr)
+        self.assertFalse(self.paths.own_settings.exists())
+
     def test_print_env_by_the_script(self):
         self.with_xdg()
+        # The script checks the selected binary even when it only prints the environment.
+        binary = self.fake_larp_binary()
+        Core(self.paths).store.set_many({}, extra=f"NATIV64_RUN={shlex.quote(str(binary))}")
         r = subprocess.run([sys.executable, str(SCRIPT), "--print-env"], env=self.env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
         self.assertIn("-u NATIV64_INPUT_SCRIPT", lines)
-        self.assertIn("VICTORY_AMBIENT=0.8", lines)
-        self.assertIn("VICTORY_CAPTURE=<run dir>/frames", lines)
-        self.assertIn(f"VICTORY_MENU_FILE={self.root}/state/nativ64-launcher/victory-settings.txt", lines)
+        self.assertIn("VICTORY_REFRESH_CHECK=1", lines)
+        self.assertIn("LARP_CAPTURE=<run dir>/frames", lines)
+        self.assertFalse(any(line.startswith("VICTORY_MENU_FILE=") for line in lines))
         self.assertFalse((self.root / "state").exists(), "--print-env wrote something")
+
+    def test_print_env_resolves_inherited_upscaler_in_diagnostics(self):
+        self.fake_larp_binary()
+        core = Core(self.paths)
+        core.store.apply_snapshot(core.presets.get("diagnostics"))
+        with patch.dict(os.environ, {"LARP_UPSCALER": "2"}):
+            code, out = self.run_cli("--print-env", core=core)
+        self.assertEqual(code, 0, out)
+        self.assertIn("VKD3D_CONFIG=fault,breadcrumbs,no_descriptor_heap", out.splitlines())
 
     def test_config_file_sets_the_game_folder(self):
         self.with_xdg()
@@ -38,7 +66,7 @@ class Cli(TempHome):
         (cfg / "config.toml").write_text('game_dir = "/some/game"\ntree = "other"\n')
         p = paths.load(self.env)
         self.assertEqual(str(p.game), "/some/game")
-        self.assertTrue(str(p.host_binary).endswith("target/other/release/nativ64-run"))
+        self.assertTrue(str(p.larp_binary).endswith("target/larp/release/nativ64-run"))
         self.assertEqual(str(paths.load(self.env, game="/x").game), "/x")
         self.assertEqual(paths.load({"HOME": str(self.home)}).game, paths.REPO_DIR.parent)
 

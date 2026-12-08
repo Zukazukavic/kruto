@@ -33,12 +33,13 @@
 //!
 //! The layer lets a texture go only once the submissions that name
 //! it have finished, so a piece is not taken again while the card may use
-//! it. A piece holds what the texture before it held: the levels a
+//! it. A heap the allocator lets go (its last piece gone) is held a while
+//! longer, its memory mapped (`crate::heaphold`, larp #1181). A piece holds what the texture before it held: the levels a
 //! placement shows are uploaded before they are read
 //! (`crate::texevents`).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use once_cell::sync::OnceCell;
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
@@ -56,6 +57,8 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        heap: *mut *mut c_void,
+        offset: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
@@ -73,38 +76,46 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+static ALLOCATOR: OnceCell<Option<Allocator>> = OnceCell::new();
 
-fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
-            }
-        })
-        .as_ref()
+/// A speculative allocator or texture shares a successful initialization with
+/// demand. Only demand may cache a permanent failure (`get_or_init`).
+pub(crate) fn prepare<T>(cell: &OnceCell<Option<T>>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    cell.get_or_try_init(|| make().map(Some).ok_or(())).ok()?.as_ref()
+}
+
+/// Do not enter the ordinary texture path until the shared allocator is ready:
+/// on a cold start *it* caches demand failure, independently of Hosted.
+pub(crate) fn prepare_allocator(host: &crate::host::Host) -> Option<()> {
+    prepare(&ALLOCATOR, || make_allocator(host)).map(|_| ())
+}
+
+fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
+    // SAFETY: plain queries and object creation; the allocator
+    // holds the device and the adapter it is given.
+    let made = unsafe {
+        (|| -> windows::core::Result<Allocator> {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let mut allocator = std::ptr::null_mut();
+            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+            Ok(Allocator(allocator))
+        })()
+    };
+    match made {
+        Ok(allocator) => {
+            tracing::info!(
+                "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                 layer's pools, a heap made while the card's budget allows",
+                BLOCK >> 20
+            );
+            Some(allocator)
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            None
+        }
+    }
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -117,9 +128,9 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
-    let allocator = allocator(host)?;
+    let allocator = ALLOCATOR.get_or_init(|| make_allocator(host)).as_ref()?;
     let mut texture = std::ptr::null_mut();
-    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let (mut bytes, mut how, mut saved, mut heap, mut offset) = (0u64, 0u32, 0u64, std::ptr::null_mut(), 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
@@ -134,6 +145,8 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            &mut heap,
+            &mut offset,
         )
     };
     if made.is_err() || texture.is_null() {
@@ -159,7 +172,15 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some(unsafe { ID3D12Resource::from_raw(texture) })
+    let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    // Its heap, held a while once the allocator lets it go (larp #1181): a
+    // heap of the pools, or one of its own (the texture's size).
+    crate::heaphold::placed(heap, if how & 3 == 2 { bytes } else { BLOCK });
+    if crate::heaphold::tracing() {
+        // SAFETY: the caller's whole description.
+        crate::heaphold::trace_placed(heap, &texture, offset, bytes, unsafe { &*desc });
+    }
+    Some(texture)
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -203,6 +224,18 @@ mod tests {
     use windows::core::Interface;
 
     use crate::gputest::{self, buffer, check, fill, finish, queue, transition, words};
+
+    #[test]
+    fn speculative_allocator_failure_leaves_demand_initialization_available() {
+        let cell = super::OnceCell::new();
+        assert_eq!(super::prepare(&cell, || None), None);
+        assert_eq!(cell.get_or_init(|| Some(7)), &Some(7));
+        assert_eq!(super::prepare(&cell, || panic!("already initialized")), Some(&7));
+
+        let failed = super::OnceCell::<Option<u8>>::new();
+        failed.get_or_init(|| None);
+        assert_eq!(super::prepare(&failed, || panic!("demand failure is sticky")), None);
+    }
 
     fn desc(width: u64, height: u32, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {

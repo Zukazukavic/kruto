@@ -6,7 +6,7 @@
 //! asks [`current`]:
 //! - XMem's title memory (`nativ64-gpu`'s `xmem`): the limits `XMemGetWorkingSetStatistics`
 //!   reports and the most `XMemTransferMemory` hands back ([`Model::title_memory`]).
-//! - The renderer of `NATIV64_D3D12=victory` (`nativ64-victory`), told the model before its
+//! - The renderer of `NATIV64_D3D12=larp` (`nativ64-larp`), told the model before its
 //!   first device; its DXGI adapter description reports that model's memory.
 //!
 //! Unset, the registry value stays missing and everything else is Series X, as before. A
@@ -229,26 +229,26 @@ mod tests {
 
     #[test]
     fn the_start_line_names_every_place() {
-        let unset = start_lines(None, Some("nativ64-victory"));
+        let unset = start_lines(None, Some("nativ64-larp"));
         assert_eq!(
             unset,
             ["nativ64: console Series X (NATIV64_CONSOLE_MODE unset): registry ConsoleMode \
               missing (the title takes a PC); XMem title memory 13824 MiB, 10240 MiB of it \
-              GPU-optimal; renderer (nativ64-victory) told Series X"]
+              GPU-optimal; renderer (nativ64-larp) told Series X"]
         );
-        let s = start_lines(Some(&mode("series-s")), Some("nativ64-victory"));
+        let s = start_lines(Some(&mode("series-s")), Some("nativ64-larp"));
         assert_eq!(
             s,
             ["nativ64: console Series S (NATIV64_CONSOLE_MODE=series-s): registry ConsoleMode \
               0x60; XMem title memory 7776 MiB, 0 MiB of it GPU-optimal; renderer \
-              (nativ64-victory) told Series S"]
+              (nativ64-larp) told Series S"]
         );
         let x = start_lines(Some(&mode("series-x")), None);
         assert_eq!(x.len(), 1);
         assert!(x[0].starts_with("nativ64: console Series X (NATIV64_CONSOLE_MODE=series-x): registry ConsoleMode 0x64;"));
         assert!(x[0].ends_with("; D3D12 layer nativ64-gpu's, which has no model"));
         // another number: answered, Series X elsewhere, one warning
-        let other = start_lines(Some(&mode("0x61")), Some("nativ64-victory"));
+        let other = start_lines(Some(&mode("0x61")), Some("nativ64-larp"));
         assert_eq!(other.len(), 2);
         assert!(other[0].contains("console Series X (NATIV64_CONSOLE_MODE=0x61): registry ConsoleMode 0x61;"));
         assert!(other[1].starts_with("nativ64: warning: NATIV64_CONSOLE_MODE=0x61 is neither 0x64"));

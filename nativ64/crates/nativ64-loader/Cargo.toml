@@ -11,13 +11,15 @@ publish = false
 nativ64 = { path = "../nativ64" }
 nativ64-gpu = { path = "../nativ64-gpu" }
 libc = "0.2"
-# GPL-3.0-or-later: a binary built with the `larp` feature is GPL-3.0-or-later as a whole.
+# A runner linked with larp is GPL-3.0-or-later.
 nativ64-larp = { path = "../nativ64-larp", optional = true }
 
 [features]
-# larp's renderer, a second base, chosen at run time with NATIV64_D3D12=larp. Exclusive with
-# `victory`: each base's win32-linux defines the same Win32 symbols. Build it with
-# `--config crates/nativ64-larp/linux-native-larp.toml` into its own target dir.
 larp = ["dep:nativ64-larp"]
 # The same with larp-gpu's diagnostics.
 larp-diagnostics = ["larp", "nativ64-larp/diagnostics"]
+
+[[bin]]
+name = "nativ64-run"
+path = "src/bin/nativ64-run.rs"
+required-features = ["larp"]

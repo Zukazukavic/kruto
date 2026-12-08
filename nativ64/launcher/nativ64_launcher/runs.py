@@ -130,11 +130,12 @@ class Runner:
 
         d = new_run_dir(self.paths.state)
         (d / "frames").mkdir()
-        composed = make(str(d))
+        base = os.environ if base_env is None else base_env
+        composed = make(str(d)).for_base(base)
         log = d / "title.log"
         started = time.time()
         write_run_env(d / "run.env", composed, diffs(composed), started)
-        env = composed.environ(os.environ if base_env is None else base_env)
+        env = composed.environ(base)
         for k in INPUT_VARS:
             env.pop(k, None)
 
@@ -174,18 +175,17 @@ class Runner:
 
     # The windowless import check
 
-    def check_env(self, engine: dict[str, str], base_env: dict | None = None) -> dict:
-        """`engine`: the chosen engine's NATIV64_RUN, NATIV64_D3D12 and NATIV64_VICTORY_HOST
-        (Core.check)."""
+    def check_env(self, runner_env: dict[str, str], base_env: dict | None = None) -> dict:
+        """Run the import check without a display or scripted input."""
         env = dict(os.environ if base_env is None else base_env)
-        for k in (*INPUT_VARS, "WAYLAND_DISPLAY", "DISPLAY"):
+        for k in (*INPUT_VARS, "WAYLAND_DISPLAY", "DISPLAY", "NATIV64_D3D12"):
             env.pop(k, None)
-        env.update({"NATIV64_GPU": "RTX 5090", **engine})
+        env.update({"NATIV64_GPU": "RTX 5090", **runner_env})
         return env
 
-    def check(self, engine: dict[str, str], base_env: dict | None = None, timeout: float = 600) -> tuple[int, str]:
+    def check(self, runner_env: dict[str, str], base_env: dict | None = None, timeout: float = 600) -> tuple[int, str]:
         try:
-            r = subprocess.run(self.check_command, cwd=self.paths.game, env=self.check_env(engine, base_env),
+            r = subprocess.run(self.check_command, cwd=self.paths.game, env=self.check_env(runner_env, base_env),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                timeout=timeout)
         except subprocess.TimeoutExpired as e:

@@ -192,9 +192,48 @@ impl WindowBackend for HeadlessBackend {
 
 static BACKEND: Mutex<Option<Box<dyn WindowBackend>>> = Mutex::new(None);
 
+// Present and destruction exclude each other. Event dispatch has a separate
+// lock so a queue waiting for a frame token cannot stop the window's input.
+static OUTPUT_LIFETIME:Mutex<()>=Mutex::new(());
+/// Retire external work before the backend destroys its window or connection.
+static RELEASE_OUTPUT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+pub fn on_surface_release(f: fn()) -> bool {
+    RELEASE_OUTPUT.set(f).is_ok()
+}
+fn release_output() {
+    if let Some(f) = RELEASE_OUTPUT.get() {
+        f();
+    }
+}
+
+/// Keep the window backend alive and exclude destruction until use returns.
+/// The closure may query window state. Destruction and backend replacement wait for it.
+pub fn with_content_output<R>(
+    hwnd: usize,
+    size: Option<(u32, u32)>,
+    use_surface: impl FnOnce(RawSurface, u32, u32) -> R,
+) -> Option<R> {
+    let _lifetime=lock(&OUTPUT_LIFETIME);
+    let (raw,w,h)=with_backend(|b| {
+        let raw = b.content_surface(hwnd)?;
+        let (w, h) = size.or_else(|| {
+            b.client_size(hwnd)
+                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
+        })?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        b.set_content_size(hwnd, w, h);
+        Some((raw,w,h))
+    })?;
+    Some(use_surface(raw,w,h))
+}
+
 /// Installs the host backend (default: headless).
 pub fn set_backend(b: Box<dyn WindowBackend>) {
-    *lock(&BACKEND) = Some(b);
+    let _lifetime=lock(&OUTPUT_LIFETIME);
+    if lock(&BACKEND).is_some(){release_output();}
+    *lock(&BACKEND)=Some(b);
 }
 
 /// The native surface of `hwnd` in the installed backend (None when headless or unknown).
@@ -529,6 +568,8 @@ pub fn destroy_window(hwnd: usize) -> bool {
     call_proc(p, hwnd, WM_DESTROY, 0, 0);
     call_proc(p, hwnd, WM_NCDESTROY, 0, 0);
     forget_window(hwnd);
+    let _lifetime=lock(&OUTPUT_LIFETIME);
+    release_output();
     with_backend(|b| b.on_destroy(hwnd));
     true
 }

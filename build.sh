@@ -7,8 +7,6 @@
 #   ./build.sh check           only check the tools and say what is missing
 #
 # Options:
-#   --vulkan                   also build the experimental direct Vulkan engine
-#                              (vulkan-engine/; it has not drawn a frame of a title yet)
 #   --no-diagnostics           skip the second nativ64-run with larp's diagnostics
 #   --vkd3d LIST               vkd3d-proton builds to make, comma-separated, or "all"
 #                              (default: diag2; others: diag2s, bigheap, v32-diag2, v32-bigheap)
@@ -22,12 +20,12 @@
 #                              the replacement shaders from instead of fetching them
 #   DXC=FILE                   a dxc program to use instead of downloading the pinned release
 #                              (its ../lib must hold libdxcompiler.so and libdxil.so)
+#   LARP_DLSS_SDK, LARP_FSR_SDK   existing SDK checkouts holding the pinned commits
 #   CARGO_NET_OFFLINE=true     cargo uses only its cache
 #
 # It downloads crates from crates.io, vkd3d-proton (with its submodules, among them
-# dxil-spirv), larp's replacement shaders and the DirectX Shader Compiler release from
-# GitHub. It never
-# downloads or reads game files. Running it again redoes only what changed.
+# dxil-spirv), larp's replacement shaders, DXC and the DLSS and FidelityFX SDKs.
+# It never downloads or reads game files. Running it again redoes only what changed.
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
@@ -48,8 +46,12 @@ VKD3D_REV_V32=16ff748bd71a8662ac993fdf66f79370357608c4
 # larp's replacement shaders (HLSL), from upstream larp: the commit, and the git tree id of its
 # shaders/ folder, which is checked after the fetch (a content checksum of every file).
 LARP_URL=https://github.com/gamingwithhomie/larp.git
-LARP_COMMIT=df507746a09b9104db8ed216cef5c2cb89a68969
-LARP_SHADERS_TREE=63b9cc844cf78d45d2494cddb016caa5dcc9dbcc
+LARP_COMMIT=235cae5c08e8c1fbb54bd790a488450a47d42b9a
+LARP_SHADERS_TREE=0872619b2c58858386e258f65fe29a25ae831952
+
+# Public SDK tags and their immutable commit IDs.
+DLSS_REV=9981c6350dc58c0ce21f024fd65e31e851c31689
+FSR_REV=7539ae8b6568ad29ed78a753404351daf3b5cca7
 
 DXC_VERSION=v1.9.2609
 DXC_URL=https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/linux_dxc_2026_09_28.x86_x64.tar.gz
@@ -68,7 +70,6 @@ WINRS_CRATES=(
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 
-WITH_VULKAN=0
 WITH_DIAG=1
 VKD3D_BUILDS=diag2
 
@@ -90,6 +91,10 @@ check_tools() {
     command -v c++ >/dev/null || command -v g++ >/dev/null || need "C++ compiler (c++)" base-devel gcc-c++ build-essential
     command -v nm >/dev/null || need "nm" binutils binutils binutils
     command -v pkg-config >/dev/null || command -v pkgconf >/dev/null || need pkg-config pkgconf pkgconf-pkg-config pkg-config
+    if command -v pkg-config >/dev/null; then
+        pkg-config --exists vulkan || need "Vulkan headers and loader" vulkan-devel vulkan-loader-devel libvulkan-dev
+        pkg-config --exists zlib || need "zlib headers" zlib zlib-devel zlib1g-dev
+    fi
     command -v meson >/dev/null || need meson meson meson meson
     command -v ninja >/dev/null || need ninja ninja ninja-build ninja-build
     command -v cmake >/dev/null || need cmake cmake cmake cmake
@@ -116,10 +121,6 @@ check_tools() {
         fi
     else
         need "Rust (rustup, or cargo and rustc)" rustup rustup rustup
-    fi
-    if [[ $WITH_VULKAN == 1 ]]; then
-        command -v glslc >/dev/null || need "glslc (for --vulkan)" shaderc glslc glslc
-        command -v spirv-val >/dev/null || need "spirv-val (for --vulkan)" spirv-tools spirv-tools spirv-tools
     fi
     command -v systemd-run >/dev/null || warn+=("systemd-run: runs bound the title's memory with it; without it they run unbounded")
     local w
@@ -317,7 +318,7 @@ larp_shaders() {  # build/larp-shaders/shaders, checked against LARP_SHADERS_TRE
     git init -q "$repo"
     if [[ -n ${LARP_SRC:-} ]]; then
         say "larp's replacement shaders: from $LARP_SRC (${LARP_COMMIT:0:8})"
-        git -C "$repo" fetch -q "$LARP_SRC" "$LARP_COMMIT" || die "LARP_SRC=$LARP_SRC has no commit $LARP_COMMIT"
+        repo=$LARP_SRC
     else
         say "larp's replacement shaders: fetching ${LARP_COMMIT:0:8} from $LARP_URL"
         git -C "$repo" fetch -q --depth 1 "$LARP_URL" "$LARP_COMMIT" || die "could not fetch $LARP_COMMIT from $LARP_URL"
@@ -325,7 +326,7 @@ larp_shaders() {  # build/larp-shaders/shaders, checked against LARP_SHADERS_TRE
     tree=$(git -C "$repo" rev-parse "$LARP_COMMIT:shaders")
     [[ $tree == "$LARP_SHADERS_TREE" ]] || die "larp's shaders/ at ${LARP_COMMIT:0:8} is tree $tree, not the pinned $LARP_SHADERS_TREE"
     git -C "$repo" archive "$LARP_COMMIT" shaders | tar -x -C "$dir"
-    rm -rf "$repo"
+    rm -rf "$dir/repo"
     printf '%s\n' "$LARP_SHADERS_TREE" >"$dir/.complete"
 }
 
@@ -339,7 +340,7 @@ dxc() {
         local lib
         lib=$(cd -- "$(dirname -- "$DXC")/../lib" && pwd -P) || die "DXC=$DXC: no ../lib beside it"
         [[ -f $lib/libdxcompiler.so ]] || die "DXC=$DXC: no libdxcompiler.so in $lib"
-        DXC_PROGRAM=$DXC DXC_LIB=$lib
+        DXC_PROGRAM=$(realpath -- "$DXC") DXC_LIB=$lib
     else
         if [[ ! -f $dir/.complete ]]; then
             local tgz="$BUILD/dxc-$DXC_VERSION.tar.gz"
@@ -364,6 +365,45 @@ dxc() {
         [[ -f $l ]] && cp "$l" "$BUILD/licenses/dxc-$(basename -- "$l")"
     done
     say "dxc: $("$DXC_PROGRAM" --version 2>/dev/null | head -n 1 || echo "$DXC_PROGRAM")"
+}
+
+# Read the pinned objects, never the caller's working files. An SDK override
+# can point inside a checkout (LARP_FSR_SDK normally ends in Kits/FidelityFX).
+sdk_files() {
+    local dest=$1 local_src=$2 url=$3 tag=$4 rev=$5; shift 5
+    [[ -f $dest/.revision && $(<"$dest/.revision") == "$rev" ]] && return
+    local work repo
+    work=$(mktemp -d "$BUILD/sdk.XXXXXX")
+    if [[ -n $local_src ]]; then
+        repo=$(git -C "$local_src" rev-parse --show-toplevel) || die "not an SDK checkout: $local_src"
+    else
+        repo="$work/repo"
+        git init -q "$repo"
+        git -C "$repo" fetch -q --depth 1 "$url" "refs/tags/$tag"
+        [[ $(git -C "$repo" rev-parse 'FETCH_HEAD^{commit}') == "$rev" ]] || die "unexpected commit for $tag"
+    fi
+    mkdir "$work/tree"
+    git -C "$repo" archive "$rev" -- "$@" | tar -x -C "$work/tree"
+    printf '%s\n' "$rev" >"$work/tree/.revision"
+    rm -rf "$dest"
+    mv "$work/tree" "$dest"
+    rm -rf "$work"
+}
+
+upscaler_sdks() {
+    say "DLSS v310.9.16 and FidelityFX SDK 2.4.0"
+    sdk_files "$BUILD/dlss" "${LARP_DLSS_SDK:-}" https://github.com/NVIDIA/DLSS.git \
+        v310.9.16 "$DLSS_REV" include lib/Linux_x86_64/libnvsdk_ngx.a LICENSE.txt
+    sdk_files "$BUILD/fsr" "${LARP_FSR_SDK:-}" https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git \
+        v2.4.0 "$FSR_REV" Kits/FidelityFX/{api,backend/vk,upscalers,docs/license.md} 3rdpartynotice.md
+    export LARP_DLSS_SDK="$BUILD/dlss" LARP_FSR_SDK="$BUILD/fsr/Kits/FidelityFX"
+    export DXC="$DXC_PROGRAM"
+    "$DXC" --version >/dev/null || die "the FSR shader compiler failed to start"
+    cp "$LARP_DLSS_SDK/LICENSE.txt" "$BUILD/licenses/NVIDIA-RTX-SDK.txt"
+    cp "$LARP_FSR_SDK/docs/license.md" "$BUILD/licenses/FidelityFX-SDK.md"
+    cp "$BUILD/fsr/3rdpartynotice.md" "$BUILD/licenses/FidelityFX-third-party.md"
+    cp "$ROOT/larp-native/crates/larp-gpu/fsr-vk/LICENSE-AMD" "$BUILD/licenses/FSR3-MIT.txt"
+    cp "$ROOT/larp-native/crates/larp-gpu/src/nis/LICENSE.txt" "$BUILD/licenses/NIS-MIT.txt"
 }
 
 # 7. nativ64-run
@@ -428,36 +468,23 @@ larp() {
     say "replacement shaders: $(find "$STAGE/nativ64/target/shader-replace" -name '*.dxil' | wc -l) compiled"
 }
 
-vulkan() {
-    local config="$BUILD/cargo-vulkan.toml" src
-    src="$(vkd3d_pristine "$VKD3D_REV_MAIN")/subprojects/dxil-spirv"
-    cargo_config "$config" victory_linux_d3d12 "$RPATH_VKD3D" '$ORIGIN/../../../../lib/dxil-spirv'
-    cat >>"$config" <<EOF
-VICTORY_DXIL_SPIRV_SOURCE = "$src"
-VICTORY_DXIL_SPIRV_BUILD = "$STAGE/lib/dxil-spirv"
-EOF
-    # The renderer port's other two switches (the NVIDIA-optimised base's API, the window's keys).
-    sed -i 's/^rustflags = \[/rustflags = ["--cfg", "victory_nv", "--cfg", "victory_keys", /' "$config"
-    say "nativ64-run (direct Vulkan engine, experimental): cargo build -j $JOBS"
-    (cd "$ROOT/vulkan-engine/nativ64" && cargo --config "$config" build --locked --release -j "$JOBS" \
-        -p nativ64-loader --bin nativ64-run --features victory-diagnostics,direct-vulkan --target-dir "$TARGET/vk")
-    mkdir -p "$STAGE/nativ64/target/vk/release"
-    install -m 755 "$TARGET/vk/release/nativ64-run" "$STAGE/nativ64/target/vk/release/nativ64-run"
-    checkout_link vk
-}
-
 # 8. The launcher, the run scripts and the licences
 
 stage_rest() {
     local n="$STAGE/nativ64"
-    rm -rf "$n/launcher.new"
-    mkdir -p "$n/crates/nativ64-victory" "$STAGE/scripts" "$STAGE/licenses"
+    # Do not carry retired binaries or loose crate data into a new package.
+    local t
+    for t in "$n"/target/*; do
+        case ${t##*/} in larp|shader-replace) continue ;; larp-diag) [[ $WITH_DIAG == 1 ]] && continue ;; esac
+        rm -rf "$t"
+    done
+    rm -rf "$n/crates" "$n/launcher.new"
+    mkdir -p "$STAGE/scripts" "$STAGE/licenses"
     cp -R "$ROOT/nativ64/launcher" "$n/launcher.new"
     rm -rf "$n/launcher.new/tests"
     find "$n/launcher.new" -name __pycache__ -type d -prune -exec rm -rf {} +
     rm -rf "$n/launcher"
     mv "$n/launcher.new" "$n/launcher"
-    cp "$ROOT/nativ64/crates/nativ64-victory/played-set.env" "$n/crates/nativ64-victory/"
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
@@ -477,7 +504,6 @@ main() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             check) cmd=check; shift ;;
-            --vulkan) WITH_VULKAN=1; shift ;;
             --no-diagnostics) WITH_DIAG=0; shift ;;
             --vkd3d) [[ $# -ge 2 ]] || die "--vkd3d needs a list"; VKD3D_BUILDS=$2; shift 2 ;;
             --vkd3d=*) VKD3D_BUILDS=${1#--vkd3d=}; shift ;;
@@ -501,10 +527,10 @@ main() {
     dxil_spirv
     larp_shaders
     dxc
+    upscaler_sdks
     larp
-    [[ $WITH_VULKAN == 1 ]] && vulkan
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

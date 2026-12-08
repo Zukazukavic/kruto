@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "thiserror",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -310,6 +311,7 @@ name = "larp-gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "blake3",
  "cc",
  "dxgi-wayland",
@@ -318,6 +320,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "once_cell",
  "tracing",
  "win32-linux",
  "windows",
@@ -339,6 +342,7 @@ dependencies = [
  "larp-tracy",
  "opus-pure",
  "tracing",
+ "windows",
  "windows-sys",
  "zlib-rs",
 ]

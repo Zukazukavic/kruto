@@ -4,7 +4,7 @@ This repository builds a native Linux port of an Xbox Series title from source. 
 own x86-64 code runs as a Linux process. Wine, Proton and virtual machines are not involved.
 This repository does not hold game files and it does not explain how to get or decrypt them.
 
-It is a beta, tested on one machine with two graphics cards (see [Tested on](#tested-on)).
+The port has been tested on one machine with two graphics cards (see [Tested on](#tested-on)).
 
 ## How it works
 
@@ -14,10 +14,8 @@ flowchart TD
     loader --> title["Title code<br/>as a Linux process"]
     title --> host["System services<br/>sound, input, files, threads"]
     title --> larp["larp<br/>Xbox D3D12 to D3D12"]
-    title -.->|experimental| direct["Direct Vulkan engine"]
     larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
     vkd3d --> gpu["Vulkan driver and GPU"]
-    direct -.-> gpu
 ```
 
 An Xbox Series title is an x86-64 executable in the Windows PE format. A PC processor runs
@@ -42,20 +40,26 @@ prepares the shader cache and starts runs.
 
 ## Current state
 
-- The larp renderer is playable on an NVIDIA RTX 5090 and an AMD RX 9070 XT at about 60 fps.
-  The built-in profiles "larp NVIDIA" and "larp AMD" hold the settings those runs used.
+- The latest recorded NVIDIA run had a median of 36 to 39 fps in the world at 1920x1080
+  with a 60 fps cap. The RX 9070 XT ran an earlier build. Nobody has tested the new
+  AMD profile in play yet.
 - larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
   memory in the top left corner. Both profiles turn it on, and F9 hides it.
 - F10 opens larp's settings menu. With the launcher's "Cheats" setting on
   (`NATIV64_CHEATS=1`) its last page has a few single-player cheats: health, the wanted
   level, the weather, the clock, money and a handful of vehicles. It is off by default.
-- Upscalers and frame generation from the Windows builds of larp (DLSS, FSR, Streamline) are
-  not available on Linux. On NVIDIA the driver's Smooth Motion works, and the NVIDIA profile
-  turns it on.
+- Larp is the only renderer. Open the launcher's Help tab for the guide. The profiles are
+  `larp NVIDIA`, `larp AMD` and `diagnostics`.
+- Upscaler defaults to Off, which keeps the game's upscaler. DLSS uses NGX on NVIDIA cards.
+  FSR 3.1.6 uses FidelityFX on any vendor's card. Both native paths are experimental.
+- Resolution sets the scene size. Upscaler render scale sets the fraction of each dimension
+  larp renders before upscaling. Some HUD elements keep their original resolution.
+- With DLSS or FSR selected, choose MVFG and a multiplier to generate frames from motion
+  vectors. This does not change the simulation rate. MVFG is separate from Smooth Motion.
 
 Known issues:
 
-- The first start takes 400 to 700 seconds while every shader is translated and every
+- A cold start can take about 12 minutes while every shader is translated and every
   pipeline is built. larp holds the input until its pipelines are ready. The launcher's
   Prepare does the shader part ahead of time. Later starts reuse the translated shaders and the
   driver's pipeline cache.
@@ -91,13 +95,13 @@ Known issues:
 
 ## Use the release
 
-The 0.1.0 release tarball needs glibc 2.44 or newer, so it runs only on rolling distributions
+A tarball built on the tested system needs glibc 2.44 or newer, so it runs only on rolling distributions
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
 older, build from source instead.
 
 ```
-tar -xf nativ64-linux-0.1.0-x86_64.tar.zst
-cd nativ64-linux-0.1.0-x86_64
+tar -xf nativ64-linux-1.0.0-x86_64.tar.zst
+cd nativ64-linux-1.0.0-x86_64
 ./run.sh --self-check
 ```
 
@@ -152,7 +156,7 @@ masked. [nativ64/docs/launcher.md](nativ64/docs/launcher.md) describes the launc
 `./build.sh check` lists any missing tool with its package name on Arch, Fedora and
 Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
 C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
-Debian/Ubuntu: `wine64-tools`), git, curl, Python 3.11 and binutils.
+Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
 
 ```
 git clone <this repository>
@@ -174,43 +178,23 @@ cd <its folder>
    them against the pinned git tree id;
 6. downloads the DirectX Shader Compiler release v1.9.2609 (checksum pinned), which compiles
    those shaders;
-7. builds `nativ64-run` with larp, and a second one with larp's diagnostics
+7. reads the Linux NGX headers and static library from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS)
+   at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+   at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
+8. builds `nativ64-run` with larp, and a second one with larp's diagnostics
    (`--no-diagnostics` skips it);
-8. stages everything with the launcher in `build/stage`, laid out as the release.
+9. stages everything with the launcher in `build/stage`, laid out as the release.
 
 Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
 `CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
-`LARP_SRC` a local larp clone and `DXC` a dxc you already have. It never downloads or reads game files.
+`LARP_SRC` a local larp clone and `DXC` an existing Linux dxc.
+Set `LARP_DLSS_SDK` to a DLSS checkout
+and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
+DLSS uses driver-installed NGX models. The build does not bundle them. It never downloads or reads game files.
 
 `./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
 libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
 loader, and it refuses to package a file that holds a path of the build machine.
-
-## The direct Vulkan engine (experimental)
-
-`vulkan-engine/` holds a second renderer under development: VIctory's renderer with a host
-that records Vulkan directly, with no Direct3D 12 layer and no vkd3d-proton device. Shaders
-still go through DXIL, which dxil-spirv converts to SPIR-V. It is a snapshot of its own
-branches, with its own copy of nativ64.
-
-With the title it now creates every pipeline the title asks for and presents its first
-frames, but it does not draw a scene yet: in the latest run it presented 10 frames, kept 7 of
-24 draws and then stopped presenting. Mesh shaders are the main missing feature. Build it with
-`./build.sh --vulkan` (it also needs `glslc` and `spirv-val`). The binary lands in
-`build/stage/nativ64/target/vk/release/nativ64-run`, where the launcher's "Native Vulkan"
-engine looks for it.
-
-The plan, in order:
-
-1. **Diagnostics** (in progress). Tell the first fatal refusal apart from work that is
-   silently left out, and record which draws and dispatches a frame kept. The title's
-   pipelines are all created.
-2. **A real frame** on the RTX 5090 with ray tracing off: a recognisable scene and its UI.
-3. **Interactive play on both cards**, with correct depth, skin, seams and UI, and bounded
-   memory over a long session.
-4. **Speed**: batched command buffers, narrower barriers, less staging, a prepare step. Then
-   compare frame times and start-up with larp on both cards. Direct Vulkan becomes the
-   default only once it matches larp, and larp stays as a reference until then.
 
 ## Repository layout
 
@@ -220,20 +204,13 @@ The plan, in order:
 | `larp-native/` | The larp crates nativ64 builds, ported to Linux. larp's replacement shaders are fetched by `build.sh` |
 | `native-d3d12/` | `dxgi-wayland` (DXGI on a Wayland surface) and the patches to the `windows` crates |
 | `patches/vkd3d-proton/` | Our vkd3d-proton patches: `diag2` (fault reports, pipeline statistics), `scratch-counts`, `bigheap` |
-| `vulkan-engine/` | The experimental direct Vulkan engine: its renderer and its copy of nativ64 |
 | `scripts/run-title.sh` | Starts `nativ64-run` on the title; the launcher calls it |
 | `build.sh`, `package.sh`, `run.sh`, `packaging/` | Build, release and run scripts |
 
-`nativ64/crates/nativ64-victory/` holds only three source files that `nativ64-larp` includes,
-and the launcher's played-set file. The rest of that crate belonged to an older renderer base
-and is not part of this tree.
-
 ## Licences
 
-The repository as a whole is distributed under the GNU General Public License, version 3 or
-later ([LICENSE](LICENSE)): larp and VIctory are GPL-3.0, and some of their code was copied
-into the nativ64 crates. Files and folders that carry other notices (MIT, Apache-2.0,
-LGPL-2.1 for the vkd3d-proton patches) keep them. [LICENSES.md](LICENSES.md) lists them.
+Larp and the code copied from it use GPL-3.0-or-later. Other components keep their own
+licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) before distributing a binary.
 
 ## Credits
 

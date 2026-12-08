@@ -184,7 +184,11 @@ pub(crate) fn words(buffer: &ID3D12Resource, count: usize) -> Vec<u32> {
 /// A compute program `main` of `source` (with its `[RootSignature]`), compiled as larp-gpu
 /// compiles its own (`crate::host::compile`: `D3DCompile`, the shim's DXC), and its pipeline.
 pub(crate) fn compute(device: &ID3D12Device, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
-    let code = crate::host::compile(source, s!("main"), s!("cs_5_1")).expect("the test's program compiles (LARP_DXCOMPILER)");
+    compute_model(device, source, s!("cs_5_1"))
+}
+
+pub(crate) fn compute_model(device: &ID3D12Device, source: &str, model: windows::core::PCSTR) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let code = crate::host::compile(source, s!("main"), model).expect("the test's program compiles (LARP_DXCOMPILER)");
     // SAFETY: the container holds the root signature; the description points at live data and
     // its root signature reference is borrowed, not released.
     unsafe {
@@ -197,6 +201,30 @@ pub(crate) fn compute(device: &ID3D12Device, source: &str) -> (ID3D12RootSignatu
             })
             .expect("a compute pipeline");
         (root, pipeline)
+    }
+}
+
+/// A fullscreen triangle with no render target. The test pixel shader writes
+/// its observations through a UAV; its container supplies the root signature.
+pub(crate) fn pixel(device: &ID3D12Device, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let vs = crate::host::compile(r#"
+        float4 main(uint v : SV_VertexID) : SV_Position {
+            return float4(v == 2 ? 3 : -1, v == 1 ? 3 : -1, 0, 1);
+        }"#, s!("main"), s!("vs_6_0")).unwrap();
+    let ps = crate::host::compile(source, s!("main"), s!("ps_6_5")).unwrap();
+    let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps).unwrap();
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root), VS: code(&vs), PS: code(&ps),
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(), ..Default::default()
+            },
+            SampleMask: u32::MAX, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default()
+        };
+        (root, device.CreateGraphicsPipelineState(&desc).unwrap())
     }
 }
 

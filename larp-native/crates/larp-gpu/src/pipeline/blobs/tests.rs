@@ -18,13 +18,19 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        // The clock alone is not enough: tests that start on other threads
+        // in the same tick got one folder, and the first to end deleted it
+        // under the others (a blob read back as compiled). The count makes
+        // each name this process's own.
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
-            .join(format!("larp-pso-test-{}-{nonce}", std::process::id()));
+            .join(format!("larp-pso-test-{}-{nonce}-{seq}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -33,6 +39,58 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The diagnostic join fixture calls the real lookup on each source while a maker is active.
+pub(in crate::pipeline) fn exercise_blob_sources() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    assert!(!store.on_disk(PSO));
+    assert!(matches!(read(&store, PSO), Found::Absent));
+    store.pending.lock().unwrap().insert(PSO.into(), Arc::from(BLOB_A));
+    assert!(matches!(read(&store, PSO), Found::Blob(_)));
+    assert!(store.on_disk(PSO));
+    store.pending.lock().unwrap().clear();
+    let dir = store.entries.as_ref().unwrap();
+    write(dir, PSO, BLOB_B, false);
+    let (_, passed) = unless_on_disk(true, || pipeline_in::<()>(Some(&store), PSO, "graphics",
+        |_| panic!("a warm hit should not reach the driver"), |_| unreachable!()));
+    assert!(passed);
+    assert!(matches!(read(&store, PSO), Found::Blob(_)));
+    fs::write(path_of(dir, PSO), b"short header").unwrap();
+    assert!(matches!(read(&store, PSO), Found::Damaged));
+}
+
+/// Tests run on many threads, and each `Scratch` has to be its own: two
+/// tests that start in the same clock tick must not share (and then delete)
+/// one folder.
+#[test]
+fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
+    const THREADS: usize = 16;
+    for _ in 0..50 {
+        let start = std::sync::Barrier::new(THREADS);
+        let paths: Vec<PathBuf> = std::thread::scope(|s| {
+            let made: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let scratch = Scratch::new();
+                        let path = scratch.0.clone();
+                        std::mem::forget(scratch);
+                        path
+                    })
+                })
+                .collect();
+            made.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let mut unique = paths.clone();
+        unique.sort();
+        unique.dedup();
+        for path in &unique {
+            let _ = fs::remove_dir_all(path);
+        }
+        assert_eq!(unique.len(), paths.len(), "two scratch folders got one name");
     }
 }
 
@@ -101,19 +159,16 @@ fn entry(store: &Store) -> PathBuf {
 }
 
 fn await_persistence(store: &Store, blob: &[u8]) {
+    const HANG_GUARD: Duration = Duration::from_secs(120);
     let path = entry(store);
-    let bytes = [header(blob).as_slice(), blob].concat();
     let began = Instant::now();
-    loop {
-        if fs::read(&path).is_ok_and(|actual| actual == bytes) {
-            break;
-        }
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "entry did not reach disk: {path:?}"
-        );
+    // The writer forgets each pending entry after the write attempt, even on failure.
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < HANG_GUARD, "writer did not finish: {path:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let bytes = [header(blob).as_slice(), blob].concat();
+    assert_eq!(fs::read(&path).unwrap(), bytes, "wrong entry on disk: {path:?}");
 }
 
 #[test]
@@ -312,4 +367,31 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("0")));
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
+}
+
+/// The only user of [`in_play`] among the tests, so no other test writes
+/// these counters.
+#[test]
+fn in_play_splits_creations_from_their_blob_and_compiled() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let driver = Driver::default();
+    let (before_from_blob, before_compiled) = in_play_counts();
+
+    // No entry yet: compiled without one, its blob kept for the next.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    // The kept blob: created from it.
+    in_play(|| driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
+
+    let (from_blob, compiled) = in_play_counts();
+    assert_eq!(compiled.n, before_compiled.n + 1);
+    assert_eq!(from_blob.n, before_from_blob.n + 1);
+    assert!(compiled.total_ms >= before_compiled.total_ms);
+    assert!(from_blob.total_ms >= before_from_blob.total_ms);
+
+    // Outside `in_play` a creation is not counted.
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    assert_eq!(in_play_counts(), (from_blob, compiled));
 }

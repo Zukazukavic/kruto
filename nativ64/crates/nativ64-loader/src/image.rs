@@ -77,7 +77,7 @@ impl Image {
         let mut img = Image::load_one(data, &mut ctx, opts.base_hint, None)?;
         img.dlls = std::mem::take(&mut ctx.dlls);
         if let Some(provider) = &opts.patches {
-            let mut patcher = crate::patch::Patcher::new(img.base, img.size, &img.prots);
+            let mut patcher = crate::patch::Patcher::new(img.base, img.size, &img.prots).with_source(data);
             (provider.0)(&mut patcher);
             img.patched = patcher.finish().map_err(|e| LoadError::Os("mprotect(room)", e))?;
         }
@@ -597,22 +597,16 @@ pub(crate) fn current_stack() -> Result<(usize, usize), LoadError> {
     }
 }
 
-/// A host export by name: nativ64's, else nativ64-gpu's. With the `victory` feature and
-/// `NATIV64_D3D12=victory`, nativ64-victory answers first for `d3d12_xs` and `xg_xs` (and
-/// only those); what it does not serve yet still comes from nativ64-gpu. The same with the
-/// `larp` feature, `NATIV64_D3D12=larp` and nativ64-larp.
+#[cfg(feature = "larp")]
+fn larp_module(module: &str) -> bool {
+    nativ64_larp::MODULES.contains(&nativ64::normalize_module(module).as_str())
+}
+
+/// Larp owns the graphics modules; other imports use the host registries.
 fn host_export(module: &str, name: &str) -> Option<&'static nativ64::Export> {
-    #[cfg(feature = "victory")]
-    if nativ64_victory::selected() {
-        if let Some(e) = nativ64_victory::lookup(module, name) {
-            return Some(e);
-        }
-    }
     #[cfg(feature = "larp")]
-    if nativ64_larp::selected() {
-        if let Some(e) = nativ64_larp::lookup(module, name) {
-            return Some(e);
-        }
+    if larp_module(module) {
+        return nativ64_larp::lookup(module, name);
     }
     nativ64::lookup(module, name).or_else(|| nativ64_gpu::lookup(module, name))
 }
@@ -692,6 +686,10 @@ impl<'a> Ctx<'a> {
     /// Index of the package DLL for `module` in `dlls`, mapping it (and its dependencies) on
     /// first use. `None`: nativ64 provides the module (no file, forced native, or still loading).
     fn ensure(&mut self, module: &str) -> Result<Option<usize>, LoadError> {
+        #[cfg(feature = "larp")]
+        if larp_module(module) {
+            return Ok(None);
+        }
         let key = module_key(module);
         if self
             .opts
@@ -764,5 +762,13 @@ impl<'a> Ctx<'a> {
             ExportRef::Name(n) => host_export(&m, n),
         }
         .map(|e| e.addr as u64))
+    }
+}
+
+#[cfg(all(test, feature = "larp"))]
+#[test]
+fn graphics_exports_belong_to_larp_without_a_renderer_switch() {
+    for (module, name) in [("D3D12_XS.dll", "D3D12XboxCreateDevice"), ("XG_XS.dll", "XGCreateTextureComputer")] {
+        assert!(std::ptr::eq(host_export(module, name).unwrap(), nativ64_larp::lookup(module, name).unwrap()));
     }
 }

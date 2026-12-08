@@ -5,8 +5,13 @@
 //! (larp-port-2026-12-06/STAGE0.md, section 3): `VKD3D_PROTON_INCLUDE` names the folder
 //! holding `vkd3d_d3d12.h`, else `VKD3D_PROTON_LIB`'s `../include/vkd3d-proton`.
 
+#[path = "fsr-vk/build.rs"]
+mod fsr;
+
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo::rustc-check-cfg=cfg(larp_vk_ngx)");
+    println!("cargo::rustc-check-cfg=cfg(larp_vk_fsr)");
     // Linux against native vkd3d-proton (the checkout's `linux-native.toml`).
     println!("cargo::rustc-check-cfg=cfg(larp_linux_d3d12)");
     println!("cargo::rerun-if-env-changed=VKD3D_PROTON_INCLUDE");
@@ -60,4 +65,39 @@ fn main() {
         build.flag("-fpermissive");
     }
     build.compile("larp_d3d12ma");
+    build_ngx();
+    fsr::build();
+}
+
+// Use the local SDK without embedding an SDK checkout (or any models) in larp.
+fn build_ngx() {
+    use std::{env, path::PathBuf};
+    println!("cargo:rerun-if-changed=ngx");
+    println!("cargo:rerun-if-env-changed=LARP_DLSS_SDK");
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        return;
+    }
+    let sdk = env::var_os("LARP_DLSS_SDK")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join("third_party/DLSS")));
+    let Some(sdk) = sdk else { return };
+    let headers = sdk.join("include");
+    let libs = sdk.join("lib/Linux_x86_64");
+    if !headers.join("nvsdk_ngx_vk.h").is_file() || !libs.join("libnvsdk_ngx.a").is_file() {
+        println!("cargo:warning=no local DLSS SDK; native Vulkan DLSS unavailable (LARP_DLSS_SDK)");
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", headers.display());
+    println!("cargo:rerun-if-changed={}", libs.join("libnvsdk_ngx.a").display());
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(headers)
+        .flag_if_supported("-Wno-missing-field-initializers")
+        .file("ngx/sr.cpp")
+        .compile("larp_vk_sr");
+    println!("cargo:rustc-link-search=native={}", libs.display());
+    println!("cargo:rustc-link-lib=static=nvsdk_ngx");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-cfg=larp_vk_ngx");
 }

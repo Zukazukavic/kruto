@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,47 +225,50 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
-    // Counted first: the host may release the tag at once on a refusal.
+    // Count first: a refused tag gives the bytes back before keep returns.
     add(pool, place, bytes);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the object.
-    if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
-        // `unknown` goes here and takes the bytes out again.
+    if let Err(e) = keep(object, &KEY, Charge { pool, place, bytes }) {
         if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
         }
     }
 }
 
-/// A counted object's pool, place and bytes: private data of the object, a
-/// minimal COM object (its first field the table of `IUnknown`'s three
-/// methods) whose last release takes the bytes out.
-#[repr(C)]
-struct Tag {
-    methods: &'static Methods,
-    refs: AtomicU32,
+const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
+
+struct Charge {
     pool: Pool,
     place: Place,
     bytes: u64,
 }
 
-#[repr(C)]
-struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+impl Drop for Charge {
+    fn drop(&mut self) {
+        sub(self.pool as usize, self.place as usize, self.bytes);
+    }
 }
 
-static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, release: Tag::release };
+/// Transfer `value` to the object's private store (or drop it on refusal).
+/// Each owner uses a distinct key, set once. Unlike a destruction notifier,
+/// the store survives the last public Release if the runtime retains the object.
+pub(crate) fn keep<T: Send + Sync + 'static>(object: &ID3D12Object, key: &GUID, value: T) -> windows::core::Result<()> {
+    let tag = Box::into_raw(Box::new(Tag { methods: &Tag::<T>::METHODS, refs: AtomicU32::new(1), _value: value }));
+    // SAFETY: the first field is the IUnknown vtable; `unknown` owns our
+    // initial reference. On success the store takes a reference of its own.
+    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
+    unsafe { object.SetPrivateDataInterface(key, &unknown) }
+}
 
-/// The key of a [`Tag`] in an object's private data.
-const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
+#[repr(C)]
+struct Tag<T> {
+    methods: &'static IUnknown_Vtbl,
+    refs: AtomicU32,
+    _value: T,
+}
 
-impl Tag {
+impl<T> Tag<T> {
+    const METHODS: IUnknown_Vtbl = IUnknown_Vtbl { QueryInterface: Self::query, AddRef: Self::add_ref, Release: Self::release };
+
     unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_POINTER;
@@ -273,7 +276,7 @@ impl Tag {
         // SAFETY: the caller's pointers; `this` is a live `Tag`.
         unsafe {
             if !iid.is_null() && *iid == IUnknown::IID {
-                Tag::add_ref(this);
+                Self::add_ref(this);
                 *out = this;
                 return windows::Win32::Foundation::S_OK;
             }
@@ -284,16 +287,15 @@ impl Tag {
 
     unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
-        unsafe { &*this.cast::<Tag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
+        unsafe { &*this.cast::<Self>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         // SAFETY: a live `Tag`.
-        let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
-            let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            // SAFETY: the last reference: made by `Box::into_raw` in `keep`.
+            drop(unsafe { Box::from_raw(this.cast::<Self>()) });
         }
         left
     }

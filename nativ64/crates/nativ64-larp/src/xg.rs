@@ -1,7 +1,7 @@
 //! `xg_xs.dll`: the console's texture layout library, served from
 //! `larp_formats::texture` so that textures are laid out the way `larp-gpu` reads them.
 //!
-//! A copy of nativ64-victory's `xg.rs` with `victory_formats` read as `larp_formats` (larp's
+//! A copy of the earlier integration's `xg.rs` with `victory_formats` read as `larp_formats` (larp's
 //! texture layouts are a later generation of the same code, with the same type names).
 //!
 //! Ported from VIctory's `crates/victory-hle/src/modules/xg.rs` (the fork at 9a9091d,

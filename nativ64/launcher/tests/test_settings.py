@@ -1,7 +1,10 @@
 """The switch table, victory-settings.txt, the launcher's own file and presets."""
 
+import json
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
 
 from helpers import TempHome
 
@@ -24,15 +27,13 @@ class Table(unittest.TestCase):
         data = TABLE.read_text() + '''
 [[switch]]
 var = "VICTORY_NEW_THING"
-group = "picture"
+group = "window"
 label = "New thing"
 description = "A test entry."
 default = ""
 choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
 '''
         tomllib.loads(data)
-        import tempfile
-        from pathlib import Path
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "t.toml"
             p.write_text(data)
@@ -46,20 +47,6 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
             for s in t.switches:
                 if s.group == g:
                     self.assertTrue(s.experiment, s.id)
-
-
-    def test_switch_experiments_start_unset(self):
-        t = load_table()
-        for var in ("VICTORY_HEAP_RECHECK_LONG", "VICTORY_OBJECT_NOTES",
-                    "VICTORY_PAGE_WRITES", "VICTORY_SUBMIT_FRAMES", "VICTORY_SUBMIT_DEPTH",
-                    "VICTORY_REAPER", "VICTORY_BAKE_TEXTURES_MS", "VICTORY_AMBIENT_SHADE",
-                    "VICTORY_RAYS_MISS", "VICTORY_AMBIENT_FLOOR", "VICTORY_AMBIENT_SETTLE",
-                    "VICTORY_AMBIENT_RT", "VICTORY_CARD_HARD_PERCENT", "VICTORY_BAKE_ROOM"):
-            s = t.by_var(var)
-            self.assertIsNotNone(s, var)
-            self.assertTrue(s.experiment, var)
-            self.assertEqual(s.default, "", var)
-            self.assertEqual(s.apply, "env", var)
 
     def test_the_gamepad_can_be_left_unread(self):
         s = load_table().by_var("NATIV64_PAD")
@@ -80,34 +67,11 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
 
     def test_rumble_and_dualsense_switches_are_off_by_default(self):
         # nativ64 gameinput/rumble.rs `enabled`, gameinput/playstation.rs `parse_lightbar`,
-        # nativ64-victory patches/dualsense.rs `Asked::parse`
         t = load_table()
         rumble = t.by_var("NATIV64_RUMBLE")
         self.assertEqual((rumble.default, [c.value for c in rumble.choices], rumble.in_victory_file), ("", ["", "1"], False))
         light = t.by_var("NATIV64_DS_LIGHTBAR")
         self.assertEqual((light.default, light.free, light.in_victory_file), ("", True, False))
-        triggers = t.by_var("VICTORY_DS_TRIGGERS")
-        self.assertEqual((triggers.default, triggers.experiment, triggers.in_victory_file), ("", True, True))
-        self.assertEqual([c.value for c in triggers.choices], ["", "1", "2", "3"])
-
-    def test_darner_mouse_switches_are_off_by_default(self):
-        # nativ64-victory patches/mousehook.rs `Asked::from`
-        t = load_table()
-        mnk = t.by_var("VICTORY_MNK")
-        self.assertEqual((mnk.default, mnk.experiment, mnk.in_victory_file, [c.value for c in mnk.choices]),
-                         ("", True, True, ["", "1"]))
-        for var in ("VICTORY_MOUSE_SENS", "VICTORY_WHEEL_SENS", "VICTORY_NATIVE_MOUSE", "VICTORY_MNK_BINDINGS",
-                    "VICTORY_BINDINGS_ONLY"):
-            s = t.by_var(var)
-            self.assertEqual((s.default, s.group), ("", "console"), var)
-
-    def test_prompts_are_a_title_patch_off_by_default(self):
-        # nativ64-victory patches/prompts.rs `Asked::parse`
-        t = load_table()
-        s = t.by_var("VICTORY_PROMPTS")
-        self.assertEqual((s.default, s.experiment, s.in_victory_file), ("", True, True))
-        self.assertEqual([c.value for c in s.choices], ["", "playstation", "keys", "auto"])
-        self.assertTrue(t.by_var("VICTORY_PROMPT_FONT").free)
 
     def test_console_is_a_choice_not_an_experiment(self):
         t = load_table()
@@ -123,65 +87,11 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
         self.assertIn("crashed in its one run", s.description)
         self.assertFalse(s.in_victory_file)
 
-    def test_ultrawide_is_a_title_patch_off_by_default(self):
-        # nativ64-victory patches/ultrawide.rs `size`: WxH, 640x360 to 7680x4320
-        import re
-        s = load_table().by_var("VICTORY_ULTRAWIDE")
-        self.assertEqual((s.label, s.group, s.default, s.apply, s.experiment, s.free),
-                         ("Patch: ultrawide output", "console", "", "env", True, False))
-        values = [c.value for c in s.choices]
-        self.assertEqual(values[0], "")
-        self.assertIn("3440x1440", values)
-        for v in values[1:]:
-            w, h = map(int, re.fullmatch(r"(\d+)x(\d+)", v).groups())
-            self.assertTrue(640 <= w <= 7680 and 360 <= h <= 4320 and w * 9 > h * 16, v)
-        self.assertTrue(s.in_victory_file)
-
-    def test_view_finish_guard_is_on_unless_set_to_zero(self):
-        # nativ64-victory patches/mod.rs: VICTORY_VIEW_FINISH_GUARD=0 alone leaves it out
-        s = load_table().by_var("VICTORY_VIEW_FINISH_GUARD")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment, s.free), ("diagnostics", "", "env", True, False))
-        self.assertEqual([c.value for c in s.choices], ["", "0"])
-        self.assertTrue(s.in_victory_file)
-
-    def test_watchdog_feed_is_off_by_default(self):
-        # nativ64-victory patches/mod.rs: VICTORY_WATCHDOG_FEED=1
-        s = load_table().by_var("VICTORY_WATCHDOG_FEED")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment), ("diagnostics", "", "env", True))
-        self.assertEqual([c.value for c in s.choices], ["", "1"])
-
-    def test_first_person_choices_are_values_the_patch_knows(self):
-        # nativ64-victory patches/first_person.rs `asked`: "", 0, off, 1, on, key
-        s = load_table().by_var("VICTORY_FIRST_PERSON")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment), ("console", "", "env", True))
-        self.assertEqual([c.value for c in s.choices], ["", "key", "1"])
-        self.assertIn("F7", s.description)
-
-    def test_slot_hold_is_off_by_default(self):
-        # nativ64-victory patches/mod.rs: VICTORY_SLOT_HOLD=1
-        s = load_table().by_var("VICTORY_SLOT_HOLD")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment), ("picture", "", "env", True))
-        self.assertEqual([c.value for c in s.choices], ["", "1"])
-
-    def test_stream_budget_choices_are_values_the_patch_takes(self):
-        # nativ64-victory patches/stream_budget.rs `asked`: MB from 64
-        s = load_table().by_var("VICTORY_STREAM_BUDGET_MB")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment, s.free), ("console", "", "env", True, True))
-        values = [c.value for c in s.choices]
-        self.assertEqual(values[0], "")
-        for v in values[1:]:
-            self.assertTrue(64 <= int(v) <= 1 << 20, v)
-
-    def test_root_sizes_choices_are_values_the_patch_takes(self):
-        # nativ64-victory patches/root_size.rs `asked`: 1, check, or off
-        s = load_table().by_var("VICTORY_ROOT_SIZES")
-        self.assertEqual((s.group, s.default, s.apply, s.experiment, s.free), ("console", "", "env", True, False))
-        self.assertEqual([c.value for c in s.choices], ["", "1", "check"])
-
     def test_window_choices_are_values_the_backend_knows(self):
         # wsi/wayland.rs `parse_mode`: not set, fullscreen, windowed, windowed:WxH
         import re
         s = load_table().by_var("NATIV64_WINDOW")
+        self.assertIn("floating window", s.description)
         self.assertEqual((s.default, s.apply, s.experiment), ("", "env", False))
         values = [c.value for c in s.choices]
         self.assertEqual(values[:3], ["", "fullscreen", "windowed"])
@@ -208,8 +118,8 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
         self.assertTrue(s.is_default(""))
         self.assertIsNone(s.choice_for("HDMI-A-3"))
         self.assertFalse(s.is_default("HDMI-A-3"))
-        self.assertEqual([x.id for x in t.switches if x.free],
-                         ["NATIV64_OUTPUT", "NATIV64_WINDOW_SIZE", "NATIV64_CONTROLS_INI", "NATIV64_DS_LIGHTBAR", "VICTORY_MOUSE_SENS", "VICTORY_WHEEL_SENS", "VICTORY_MNK_BINDINGS", "VICTORY_PROMPT_FONT", "VICTORY_STREAM_BUDGET_MB"])
+        self.assertEqual([x.id for x in t.switches if x.free and x.group == "window"],
+                         ["NATIV64_OUTPUT", "NATIV64_WINDOW_SIZE"])
 
     def test_the_window_size_is_typed_in_and_unset_by_default(self):
         # wsi/wayland.rs `mode_with_size`: WxH, or not set
@@ -238,42 +148,39 @@ class VictoryFile(TempHome):
 
     def test_a_change_keeps_every_other_line(self):
         self.write("# Saved by the F1 menu\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_DLSS_PRESET=\r\n"
-                   "VICTORY_AMBIENT=1\r\nVICTORY_PANEL=0\r\n")
+                   "VICTORY_DSP_GAIN=1\r\nVICTORY_PANEL=0\r\n")
         core = Core(self.paths)
-        core.store.set("VICTORY_AMBIENT", "0.5")
-        core.store.set("VICTORY_BVH_BUILDER", "1")
+        core.store.set("VICTORY_DSP_GAIN", "3")
+        core.store.set("VICTORY_DSP_CONVOLVE", "0")
         self.assertEqual(self.read(), "# Saved by the F1 menu\r\nVICTORY_MENU_DLSS=quality\r\n"
-                         "VICTORY_DLSS_PRESET=\r\nVICTORY_AMBIENT=0.5\r\nVICTORY_PANEL=0\r\n"
-                         "VICTORY_BVH_BUILDER=1\r\n")
+                         "VICTORY_DLSS_PRESET=\r\nVICTORY_DSP_GAIN=3\r\nVICTORY_PANEL=0\r\n"
+                         "VICTORY_DSP_CONVOLVE=0\r\n")
 
     def test_back_to_default_removes_the_line_and_empty_means_unset(self):
         core = Core(self.paths)
-        core.store.set("VICTORY_AMBIENT", "")
-        self.assertEqual(self.read(), "VICTORY_AMBIENT=\n")
-        self.assertEqual(core.store.values()["VICTORY_AMBIENT"], "")
-        self.assertIn("VICTORY_AMBIENT", core.compose().unset)
-        core.store.set("VICTORY_AMBIENT", "0.8")
+        core.store.set("VICTORY_REFRESH_CHECK", "")
+        self.assertEqual(self.read(), "VICTORY_REFRESH_CHECK=\n")
+        self.assertEqual(core.store.values()["VICTORY_REFRESH_CHECK"], "")
+        self.assertIn("VICTORY_REFRESH_CHECK", core.compose().unset)
+        core.store.set("VICTORY_REFRESH_CHECK", "1")
         self.assertEqual(self.read(), "")
-        self.assertEqual(core.store.values()["VICTORY_AMBIENT"], "0.8")
+        self.assertEqual(core.store.values()["VICTORY_REFRESH_CHECK"], "1")
 
     def test_aliases_show_as_their_choice_and_stay_untouched(self):
-        self.write("VICTORY_PANEL=0\nVICTORY_FPS_LINE=1\n")
+        self.write("VICTORY_REFRESH_CHECK=\n")
         core = Core(self.paths)
-        s = core.table.by_id("VICTORY_PANEL")
-        v = core.store.values()["VICTORY_PANEL"]
-        self.assertEqual(v, "0")
-        self.assertEqual(s.choice_for(v).label, "Hidden")
-        self.assertTrue(s.is_default(v))
-        core.store.set("VICTORY_AMBIENT", "1")
-        self.assertIn("VICTORY_PANEL=0\n", self.read())
+        s = core.table.by_id("VICTORY_REFRESH_CHECK")
+        self.assertEqual(s.choice_for(core.store.values()[s.id]).value, "0")
+        core.store.set("VICTORY_DSP_GAIN", "1")
+        self.assertIn("VICTORY_REFRESH_CHECK=\n", self.read())
 
     def test_a_menu_change_shows_in_the_launcher(self):
         core = Core(self.paths)
-        core.store.set("VICTORY_FPS_LINE", "0")
+        core.store.set("VICTORY_REFRESH_CHECK", "0")
         # The F1 menu rewrites the file (CRLF, header, its own order).
-        self.write("# Saved by the F1 menu\r\nVICTORY_FPS_LINE=0\r\nVICTORY_PANEL=1\r\n")
-        self.assertEqual(core.store.values()["VICTORY_PANEL"], "1")
-        self.assertEqual(core.compose().set["VICTORY_PANEL"], "1")
+        self.write("# Saved by the F1 menu\r\nVICTORY_REFRESH_CHECK=0\r\nVICTORY_DSP_GAIN=1\r\n")
+        self.assertEqual(core.store.values()["VICTORY_DSP_GAIN"], "1")
+        self.assertEqual(core.compose().set["VICTORY_DSP_GAIN"], "1")
 
     def test_non_victory_choices_go_to_the_own_file(self):
         core = Core(self.paths)
@@ -285,7 +192,7 @@ class VictoryFile(TempHome):
         self.assertEqual(core.store.own().values, {"NATIV64_VICTORY_ALIAS_SPLIT": "1"})
 
     def test_defaults_keep_unknown_lines(self):
-        self.write("VICTORY_MENU_FPS=60\nVICTORY_DLSS_PRESET=\nVICTORY_AMBIENT=1\nVICTORY_SKIP_PIPELINES=\n")
+        self.write("VICTORY_MENU_FPS=60\nVICTORY_DLSS_PRESET=\nVICTORY_DSP_GAIN=1\nVICTORY_DSP_CONVOLVE=0\n")
         core = Core(self.paths)
         core.store.set("NATIV64_WINDOW", "windowed")
         core.store.set_many({}, extra="A=1")
@@ -296,9 +203,44 @@ class VictoryFile(TempHome):
         self.assertEqual(read_victory_file(self.paths.victory_settings),
                          {"VICTORY_MENU_FPS": "60", "VICTORY_DLSS_PRESET": ""})
 
+    def test_saved_legacy_engine_and_switches_are_ignored(self):
+        self.paths.config.mkdir(parents=True)
+        old = {"engine": "legacy", "RETIRED_SETTING": "1", "NATIV64_VICTORY_BCPACK": "1"}
+        self.paths.own_settings.write_text(json.dumps({"values": {**old, "NATIV64_OUTPUT": "DP-1"}}))
+        core = Core(self.paths)
+        c = core.compose()
+        self.assertEqual(c.errors, [])
+        self.assertEqual((c.set["NATIV64_D3D12"], c.set["NATIV64_RUN"], c.set["NATIV64_OUTPUT"]),
+                         ("larp", str(self.paths.larp_binary), "DP-1"))
+        self.assertTrue(old.keys().isdisjoint(c.set))
+        self.assertTrue(old.keys().isdisjoint(core.store.values()))
+
+    def test_old_settings_and_presets_load_without_warnings(self):
+        removed = "VICTORY_ULTRAWIDE"
+        self.paths.config.mkdir(parents=True)
+        self.paths.own_settings.write_text(json.dumps({"values": {removed: "3440x1440"}}))
+        self.paths.presets.write_text(json.dumps({"old": {"values": {
+            removed: "5120x1440", "NATIV64_WINDOW": "windowed"}}}))
+        core = Core(self.paths)
+        core.store.apply_snapshot(core.presets.get("old"))
+        self.assertNotIn(removed, core.store.values())
+        c = core.compose()
+        self.assertNotIn(removed, c.set)
+        self.assertEqual(c.set["NATIV64_WINDOW"], "windowed")
+        self.assertEqual((c.errors, c.notes), ([], []))
+
+        # Keep obsolete settings on disk without applying them.
+        self.write(f"{removed}=3440x1440\n")
+        c = core.compose()
+        self.assertNotIn(removed, c.set)
+        self.assertNotIn(removed, c.unset)
+        self.assertEqual(self.read(), f"{removed}=3440x1440\n")
+        self.assertNotIn(removed, core.store.values())
+        self.assertEqual((c.errors, c.notes), ([], []))
+
     def test_presets(self):
         core = Core(self.paths)
-        core.store.set("VICTORY_AMBIENT", "1")
+        core.store.set("VICTORY_DSP_GAIN", "1")
         core.store.set("NATIV64_WINDOW", "windowed")
         core.store.set_many({}, extra="X=1")
         core.presets.save("bright", core.store.snapshot())
@@ -306,7 +248,7 @@ class VictoryFile(TempHome):
         self.assertEqual(core.differences(), [])
         core.store.apply_snapshot(core.presets.get("bright"))
         v = core.store.values()
-        self.assertEqual((v["VICTORY_AMBIENT"], v["NATIV64_WINDOW"], core.store.extra()), ("1", "windowed", "X=1"))
+        self.assertEqual((v["VICTORY_DSP_GAIN"], v["NATIV64_WINDOW"], core.store.extra()), ("1", "windowed", "X=1"))
         builtins = list(core.presets.profiles())
         self.assertEqual(list(core.presets.user()), ["bright"])
         self.assertEqual(set(core.presets.names()), {"bright", *builtins}, "listed with the built-in profiles")

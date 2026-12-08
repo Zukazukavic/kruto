@@ -1,8 +1,8 @@
 # Audio: `AcpHal.dll`, `xapu.dll`, `chad.dll` and the endpoint
 
 Code: `crates/nativ64/src/acphal.rs`, `shape_xma.rs`, `xapu.rs`, `opus.rs`, `mmdevapi.rs`,
-`audio_out.rs`, `pulse.rs`, `chad.rs`; in the GPL build, the XMA bitstream decoder in
-`crates/nativ64-victory/src/xma.rs` and the DSP's convolution in `crates/nativ64-victory/src/dsp.rs`
+`audio_out.rs`, `pulse.rs`, `chad.rs`; in the larp build, the XMA decoder adapter in
+`crates/nativ64-larp/src/xma.rs` and the DSP's convolution in `crates/nativ64-larp/src/dsp.rs`
 and `dsp/convolve.rs`. The three DLLs are console DLLs, not API sets.
 
 ## Role
@@ -19,13 +19,13 @@ What plays now:
   render stream's event.
 - **Opus.** The host's libopus decodes xapu `Process` commands into the title's buffers.
 - **XMA.** A build that installs a codec decodes enabled SHAPE XMA contexts into their output
-  rings. Today that is `nativ64-run` built with the loader's `victory` feature, which uses
-  VIctory's GPL decoder. A plain nativ64 build leaves XMA rings alone, so XMA voices stay
+  rings. Today that is `nativ64-run` built with the loader's `larp` feature, which uses
+  the XMA decoder in `larp-formats`. A plain nativ64 build leaves XMA rings alone, so XMA voices stay
   silent there.
 - **DSP streams.** The title sends some sound through the console's DSP (`chad.dll`) and mixes
   what comes back: reverb, and speakers in the world such as TVs, radios and phone calls.
   nativ64 answers the calls as the console does. A build that installs a processor computes
-  the streams. Today that is the `victory` build, which computes mono convolutions of
+  the streams. Today that is the `larp` build, which computes mono convolutions of
   1024-frame blocks with VIctory's GPL code. Every other stream, and every stream in a plain
   nativ64 build, gets blocks of zeros, so the title hears silence from it. See "`chad.dll`"
   below. Nobody has heard this in a run yet.
@@ -304,7 +304,7 @@ shared. "VI" and "XCL" below name them.
   The LFE object is dropped in the downmix. Nothing reconnects after the server is lost.
   `IAudioClient` serves only `GetMixFormat`; its other slots trap.
 - The HAL's audio-frame messages come from the host's monotonic clock, not the device's.
-- DSP: only mono convolutions of 1024-frame blocks are computed, and only in the `victory`
+- DSP: only mono convolutions of 1024-frame blocks are computed, and only in the `larp`
   build. Stereo convolutions, 512-frame blocks and the other stream kinds give zeros. The
   level of the computed sound is a guess (see "`chad.dll`").
 
@@ -340,18 +340,8 @@ shared. "VI" and "XCL" below name them.
   and levels, that the sine is continuous sample to sample (no gap, no lost period), 100
   events per second, bounded latency (17-37 ms seen, no growth), and no underrun, late or
   dropped period.
-- `nativ64-victory/tests/xma_contexts.rs`: VIctory's decoder through the HAL commands and
-  nativ64's contexts, on hand-built silent XMA frames. It covers framing, error-free decoding,
-  ring blocks and the end of input. Tonal XMA data cannot be made without the title's assets
-  (no XMA encoder exists), so how real streams sound is untested.
-- `nativ64-victory`, the DSP: the convolution against the sum it stands for (every output
-  sample as the sum of input times response, computed directly) for responses of 1 to 3000
-  samples over several blocks, an impulse, the tail after the input stops, responses in
-  another layout, values that are not finite, the ramp (`src/dsp.rs`, `src/dsp/convolve.rs`);
-  the same through the `XDsp` calls, and the streams that are not computed
-  (`tests/dsp_streams.rs`); `VICTORY_DSP_CONVOLVE=0` (`tests/dsp_convolve_off.rs`). The
-  responses are built in the tests. The title's own responses and the level in its mix are
-  untested.
+- The larp convolution tests in `crates/nativ64-larp/src/dsp.rs` and `src/dsp/convolve.rs`
+  use synthetic responses.
 
 ## Open questions (the next played run's log answers them)
 
@@ -406,7 +396,7 @@ No code of it is in nativ64.
 - `XDspDeactivate(stream)`, `XDspDisconnect(dsp)`.
 - A convolution's response comes in the coprocessor's own layout: blocks of 2048 floats, each
   the spectrum of a 2048-sample window of the response, then a block that starts with the
-  word `0xFFFFACE1`. `crates/nativ64-victory/src/dsp/convolve.rs` describes it. nativ64 does
+  word `0xFFFFACE1`. `crates/nativ64-larp/src/dsp/convolve.rs` describes it. nativ64 does
   not read it.
 - VIctory saw only mono convolutions of 1024-frame blocks from this title, in a session with
   TVs, a phone call and reverb.
@@ -429,7 +419,7 @@ No code of it is in nativ64.
   ends. A stream runs its commands one at a time, in ticket order.
 - The hook. `chad::set_processors` installs an object. At each activation `chad.rs` asks it
   for a processor for the stream's shape and response (`chad::Processors`,
-  `chad::Processor`), and it answers with a processor or a reason. `nativ64-victory` installs
+  `chad::Processor`), and it answers with a processor or a reason. `nativ64-larp` installs
   VIctory's convolution this way (`dsp::install`, next to the XMA decoder). The convolution
   takes mono streams of 1024-frame blocks whose response is whole blocks of 2048 floats.
 - Without a processor the stream still opens and every command completes, with zeros in the

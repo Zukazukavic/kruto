@@ -21,6 +21,8 @@ use std::sync::{OnceLock, RwLock};
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+/// A reservation that is a placeholder (split and replaced later, physical pages mapped in).
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 /// 2 MiB pages (alignment); with `PAGES_64K_BIT`, 64 KiB pages.
 const PAGES_2M: u32 = 0x2000_0000;
 const PAGES_64K_BIT: u32 = 0x40_0000;
@@ -47,16 +49,40 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-/// `XMemVirtualAlloc` without its log line, for Rust callers (hook code) and XMem's own
-/// allocators: the page observer hears of it as of the title's calls ([`PageObserver::reserved`],
-/// [`PageObserver::allocated`], and the on-demand pair when asked for). On failure the thread's
-/// last error is set and the result is null.
+/// `XMemVirtualAlloc` without its log line, for Rust callers (hook code): the page observer
+/// hears of it as of the title's calls ([`PageObserver::reserved`], [`PageObserver::allocated`],
+/// and the on-demand pair when asked for). On failure the thread's last error is set and the
+/// result is null. What it reserves is not the title's own memory ([`TitleMemory`]).
 pub fn virtual_alloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
     flags: u64,
     protect: u32,
+) -> *mut c_void {
+    reserve(base, size, kind, flags, protect, false)
+}
+
+/// [`virtual_alloc`] of the title (its `XMemVirtualAlloc`, and XMem's allocators on its behalf):
+/// a new reservation that is not a placeholder is the title's own memory, its committed pages
+/// counted ([`TitleMemory`]).
+fn title_virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+) -> *mut c_void {
+    reserve(base, size, kind, flags, protect, true)
+}
+
+fn reserve(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    flags: u64,
+    protect: u32,
+    title: bool,
 ) -> *mut c_void {
     let (lo, hi) = address_range(flags);
     let align = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
@@ -90,7 +116,12 @@ pub fn virtual_alloc(
         // mapped later by physical page, so the range stays reserved).
         nativ64::api_ms_win_core_memory::replace_placeholder(base as usize, size, protect)
     } else {
-        nativ64::api_ms_win_core_memory::alloc(
+        let alloc = if title && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+            nativ64::api_ms_win_core_memory::alloc_counted
+        } else {
+            nativ64::api_ms_win_core_memory::alloc
+        };
+        alloc(
             base as usize,
             size,
             host_kind,
@@ -212,7 +243,7 @@ fn note_virtual_alloc(base: usize, size: usize, kind: u32, flags: u64, protect: 
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             notes.push("replaces a placeholder");
         }
-        if kind & 0x4_0000 != 0 {
+        if kind & MEM_RESERVE_PLACEHOLDER != 0 {
             notes.push("reserves a placeholder (the console's are 2 MiB aligned)");
         }
         if flags & ADDRESS_32BIT != 0 {
@@ -296,7 +327,92 @@ fn full_statistics() -> bool {
     })
 }
 
-/// The highest resident size reported to the title so far.
+/// What `XMemGetWorkingSetStatistics` reports as the title's use (`title_used`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsedFigure {
+    /// The title's own memory ([`TitleMemory`]): the default.
+    Title,
+    /// The process's resident size, `NATIV64_XMEM_USED=process`: what ours long reported, with
+    /// the host's memory in it (the GPU layers, the driver, larp, the shader caches, ours).
+    Process,
+}
+
+/// The figure `NATIV64_XMEM_USED` asks for: `process`, or the title's own memory (unset,
+/// `title`, or any other value).
+fn used_figure_of(value: Option<&str>) -> UsedFigure {
+    match value.map(str::trim) {
+        Some("process") => UsedFigure::Process,
+        _ => UsedFigure::Title,
+    }
+}
+
+/// [`used_figure_of`] the environment, read once and said when it is not the default.
+fn used_figure() -> UsedFigure {
+    static FIGURE: OnceLock<UsedFigure> = OnceLock::new();
+    *FIGURE.get_or_init(|| {
+        let value = std::env::var("NATIV64_XMEM_USED").ok();
+        let figure = used_figure_of(value.as_deref());
+        match value.as_deref().map(str::trim) {
+            Some("process") => eprintln!(
+                "nativ64: NATIV64_XMEM_USED=process: XMemGetWorkingSetStatistics reports the \
+                 process's resident size as the title's use"
+            ),
+            None | Some("title") => {}
+            Some(other) => eprintln!(
+                "nativ64: NATIV64_XMEM_USED={other:?} is not `process` or `title`: \
+                 XMemGetWorkingSetStatistics reports the title's own memory"
+            ),
+        }
+        figure
+    })
+}
+
+/// The title's own memory, what `XMemGetWorkingSetStatistics` reports as its use by default
+/// (the process's resident size has the host's memory in it: 27 GB against the 13.5 GB limit
+/// in one of upstream larp's runs, and a title that budgets its streaming from the figure
+/// believes it is far over its limit).
+// shortcut: memory the title gets from the host directly (kernel32 `VirtualAlloc`, the heap
+// functions, the C runtime's `malloc`) is not counted; nor are the reservations hook code makes
+// through [`virtual_alloc`] (larp's pager arena), what the title's own `XMemAlloc` hooks hand
+// out unless they take it from XMem, the private pages of a reservation physical pages were
+// mapped into (`mark_mapped` stops counting it), or a heap block's padding and header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TitleMemory {
+    /// Committed bytes of the title's `XMemVirtualAlloc` reservations and of XMem's own for its
+    /// `XMemAllocDefault` blocks (placeholders not; released ones count nothing), as the
+    /// allocation table keeps them (`nativ64::api_ms_win_core_memory::counted_committed`).
+    reservations: usize,
+    /// Bytes of the `XMemAllocDefault` blocks on the host heap ([`HEAP_BYTES`]).
+    heap: usize,
+    /// Bytes of the physical pages allocated and not freed (the pool's pages in use).
+    physical: usize,
+}
+
+impl TitleMemory {
+    /// The figures now: three reads, none of them a walk.
+    fn now() -> TitleMemory {
+        TitleMemory {
+            reservations: nativ64::api_ms_win_core_memory::counted_committed(),
+            heap: HEAP_BYTES.load(Ordering::Relaxed),
+            physical: pool_read().in_use * PHYSICAL_PAGE,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.reservations + self.heap + self.physical
+    }
+}
+
+/// The process's resident size (`/proc/self/statm`), 0 if unreadable.
+fn process_resident() -> usize {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
+        .unwrap_or(0)
+        * PAGE_SIZE
+}
+
+/// The highest `title_used` reported to the title so far (of the figure [`used_figure`] picks).
 static PEAK_USED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether the `n`th event of a kind is logged: the first `first`, then every power of two.
@@ -324,7 +440,7 @@ const PAGE_SIZE: usize = 4096;
 static TRANSFERRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What `XMemGetWorkingSetStatistics` reports for `model` with `transferred` bytes handed to
-/// the system and `used` bytes resident.
+/// the system and `used` bytes in use (the peak follows it).
 fn working_set(model: Model, transferred: usize, used: usize) -> WorkingSet {
     let (gpu_optimal, standard) = model.budget();
     WorkingSet {
@@ -380,6 +496,18 @@ struct PhysicalPool {
     /// The slot after the last one handed out: an allocation that fits there continues it.
     cursor: usize,
     in_use: usize,
+    pins: std::collections::HashMap<usize, usize>,
+    retired_pins: usize,
+    verified:
+        std::collections::HashMap<(usize, usize), nativ64::api_ms_win_core_memory::TrackedRange>,
+    tracking: bool,
+    retained: std::collections::HashMap<
+        (usize, usize),
+        (
+            nativ64::api_ms_win_core_memory::TrackedRange,
+            std::sync::Weak<PinnedRange>,
+        ),
+    >,
     /// Slots handed out and not freed.
     live: std::collections::HashSet<usize>,
     /// Reverse table: host address of each 64 KiB page that views a pool slot (filled by the map
@@ -389,6 +517,10 @@ struct PhysicalPool {
     /// range ([`views_of`]).
     viewers: std::collections::BTreeSet<(usize, usize)>,
 }
+
+mod pinned;
+mod vma;
+pub use pinned::{on_pin_retirement, pin_backing, track_private, PinnedRange, PrivateRange};
 
 /// The pool. Calls that change it take it for writing; storage writes and lookups share it.
 fn pool() -> &'static RwLock<PhysicalPool> {
@@ -798,6 +930,12 @@ fn view_protect(base: usize) -> u32 {
 
 /// Drops the reverse-table entries of `n` pages from `base`.
 fn forget_views(p: &mut PhysicalPool, base: usize, n: usize) {
+    if p.tracking {
+        nativ64::api_ms_win_core_memory::replacing_range(base, n * PHYSICAL_PAGE);
+        p.verified
+            .retain(|&(a, len), _| a >= base + n * PHYSICAL_PAGE || a + len <= base);
+    }
+
     for i in 0..n {
         let address = base + i * PHYSICAL_PAGE;
         if let Some(s) = p.views.remove(&address) {
@@ -1041,7 +1179,7 @@ fn plan_runs(p: &PhysicalPool, n: usize) -> Vec<(usize, usize)> {
 /// file cannot grow.
 fn take_physical_pages(n: usize) -> Option<Vec<usize>> {
     let mut p = pool_write();
-    if n == 0 || n > MAX_PHYSICAL_PAGES - p.in_use {
+    if n == 0 || n > MAX_PHYSICAL_PAGES - p.in_use - p.retired_pins {
         return None;
     }
     if p.fd.is_none() {
@@ -1194,7 +1332,7 @@ fn free_with(table: *const usize, address: *mut c_void, attributes: u64) {
 fn gpu_alloc(size: usize, attributes: u64) -> *mut c_void {
     let align_log2 = attributes >> ALIGNMENT_SHIFT & 0x1f;
     let kind = MEM_RESERVE | MEM_COMMIT | if align_log2 >= 21 { PAGES_2M } else { 0 };
-    virtual_alloc(std::ptr::null_mut(), size, kind, 3, 0x04)
+    title_virtual_alloc(std::ptr::null_mut(), size, kind, 3, 0x04)
 }
 
 /// Logs each new kind of `XMemAllocDefault` attributes once (page size, memory type, 32-bit,
@@ -1235,7 +1373,7 @@ fn default_alloc(size: usize, attributes: u64) -> *mut c_void {
         return gpu_alloc(size, attributes);
     }
     if attributes & ALLOC_32BIT != 0 {
-        return virtual_alloc(
+        return title_virtual_alloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
@@ -1257,12 +1395,18 @@ fn default_alloc(size: usize, attributes: u64) -> *mut c_void {
     }
     // SAFETY: `raw` holds `total + align` bytes; the user pointer, `align` bytes in, keeps
     // the header below it inside the block.
-    unsafe {
+    let user = unsafe {
         let user = (raw as *mut u8).add(align);
         (user.sub(HEADER) as *mut [usize; 2]).write([raw as usize, size]);
         user as *mut c_void
-    }
+    };
+    HEAP_BYTES.fetch_add(size, Ordering::Relaxed);
+    user
 }
+
+/// Bytes of the `XMemAllocDefault` blocks on the host heap not freed yet (the others are
+/// counted reservations).
+static HEAP_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_free(address: *mut c_void, attributes: u64) {
     if address.is_null() {
@@ -1280,7 +1424,7 @@ fn default_free(address: *mut c_void, attributes: u64) {
     }
     // SAFETY: the address came from `default_alloc`, which wrote the header.
     unsafe {
-        let [raw, _] = (address as *const u8)
+        let [raw, size] = (address as *const u8)
             .sub(HEADER)
             .cast::<[usize; 2]>()
             .read();
@@ -1295,6 +1439,7 @@ fn default_free(address: *mut c_void, attributes: u64) {
             let _ = nativ64::api_ms_win_core_memory::release(base);
             return;
         }
+        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         libc::free(raw as *mut c_void);
     }
 }
@@ -1331,7 +1476,7 @@ fn own_reservation(size: usize, align: usize) -> Option<*mut c_void> {
     // (Reservations start at 64 KiB, or 2 MiB with the page flag: `align` past the start
     // keeps the user pointer aligned and the header inside.)
     let kind = MEM_RESERVE | MEM_COMMIT | if align > 64 << 10 { PAGES_2M } else { 0 };
-    let base = virtual_alloc(std::ptr::null_mut(), len, kind, 0, 0x04);
+    let base = title_virtual_alloc(std::ptr::null_mut(), len, kind, 0, 0x04);
     if base.is_null() {
         return None;
     }
@@ -1396,13 +1541,27 @@ nativ64::win32! {
         };
         let mut change = Change::new(&ranges);
         let mut p = pool_write();
-        for &number in numbers {
+        let mut retired = false;
+        let mut status = 1;
+        'pages: for &number in numbers {
             let Some(slot) = live_slot(&p, number) else { continue };
-            p.live.remove(&slot);
-            free_slot(&mut p, slot);
-            p.in_use -= 1;
             let views: Vec<usize> = views_of(&p, slot).collect();
             for a in views {
+                if p.tracking {
+                    let replaced = match pinned::detach_current(&p, a, slot) {
+                        Ok(replaced) => replaced,
+                        Err(_) => { status = 0; break 'pages; }
+                    };
+                    p.views.remove(&a);
+                    p.viewers.remove(&(slot, a));
+                    p.verified.retain(|&(base, len), _| a >= base + len || a + PHYSICAL_PAGE <= base);
+                    if replaced {
+                        change.changed(a, PHYSICAL_PAGE);
+                        change.zeroed(a, PHYSICAL_PAGE);
+                        nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
+                    }
+                    continue;
+                }
                 change.changed(a, PHYSICAL_PAGE);
                 p.views.remove(&a);
                 p.viewers.remove(&(slot, a));
@@ -1420,17 +1579,18 @@ nativ64::win32! {
                 }
                 nativ64::api_ms_win_core_memory::note_change(a, PHYSICAL_PAGE);
             }
-            if let Some(fd) = p.fd {
-                // Reused slots start zeroed.
-                libc::fallocate(
-                    fd,
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    (slot * PHYSICAL_PAGE) as libc::off_t,
-                    PHYSICAL_PAGE as libc::off_t,
-                );
+            p.live.remove(&slot);
+            p.in_use -= 1;
+            if p.pins.contains_key(&slot) {
+                p.retired_pins += 1;
+                retired = true;
+            } else {
+                pinned::reclaim(&mut p, slot);
             }
         }
-        1
+        drop(p);
+        if retired { pinned::retired(); }
+        status
     }
 
     // Maps `n` consecutive pages at `address`, in place of what is there; null `pages` unmaps.
@@ -1473,23 +1633,31 @@ nativ64::win32! {
         if out.is_null() {
             return 0;
         }
-        let resident = std::fs::read_to_string("/proc/self/statm")
-            .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<usize>().ok())
-            .unwrap_or(0)
-            * PAGE_SIZE;
+        let figure = used_figure();
+        let own = (figure == UsedFigure::Title).then(TitleMemory::now);
+        let used = own.map_or_else(process_resident, |own| own.total());
         let w = working_set(
             nativ64::console::current(),
             TRANSFERRED.load(Ordering::Relaxed),
-            resident,
+            used,
         );
         let full = full_statistics();
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if logged(n, 1) {
+            let of = match own {
+                Some(own) => format!(
+                    "the title's own memory: reservations {} MiB, heap blocks {} MiB, physical \
+                     pages {} MiB",
+                    own.reservations >> 20,
+                    own.heap >> 20,
+                    own.physical >> 20
+                ),
+                None => "the process's resident size, NATIV64_XMEM_USED=process".into(),
+            };
             eprintln!(
                 "nativ64: XMemGetWorkingSetStatistics({which:#x}): {} of 120 bytes written, limit \
-                 {} MiB, used {} MiB ({n} calls)",
+                 {} MiB, used {} MiB ({of}) ({n} calls)",
                 if full { 120 } else { OLD_STATISTICS_SIZE },
                 w.title_limit >> 20,
                 w.title_used >> 20
@@ -1516,7 +1684,7 @@ nativ64::win32! {
     }
 
     Native fn XMemVirtualAlloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32) -> *mut c_void {
-        let a = virtual_alloc(base, size, kind, flags, protect);
+        let a = title_virtual_alloc(base, size, kind, flags, protect);
         note_virtual_alloc(base as usize, size, kind, flags, protect, a as usize);
         a
     }
@@ -2490,12 +2658,233 @@ mod tests {
             assert_eq!(XMemGetWorkingSetStatistics(0, std::ptr::null_mut()), 0);
             let mut w = WorkingSet::default();
             assert_eq!(XMemGetWorkingSetStatistics(0, &mut w), 1);
-            assert!(w.title_limit > w.gpu_optimal_limit && w.title_used > 0);
+            // (The use is the title's own memory, which tests running beside this one move:
+            // `title_used_*` check it alone in a process.)
+            assert!(w.title_limit > w.gpu_optimal_limit);
             assert_eq!(XMemTransferMemory(0, 0), 1);
             assert_eq!(XMemTransferMemory(1, 4096), 0);
             assert_eq!(XMemTransferMemory(0, usize::MAX), 0);
             assert_eq!(XMemTransferMemory(0, 4096), 1);
             assert_eq!(XMemTransferMemory(0, 16 << 30), 0);
+        }
+    }
+
+    /// `title_used` as `XMemGetWorkingSetStatistics` reports it, and the peak (written with
+    /// `NATIV64_XMEM_STATS_FULL=1`, as the title-use children run).
+    fn title_used() -> (usize, usize) {
+        let mut w = WorkingSet::default();
+        // SAFETY: a structure of the full size.
+        assert_eq!(unsafe { XMemGetWorkingSetStatistics(0, &mut w) }, 1);
+        (w.title_used, w.title_used_peak)
+    }
+
+    /// The scenario [`title_used_child`] runs.
+    const TITLE_USED_CHILD: &str = "NATIV64_TEST_TITLE_USED_CHILD";
+
+    /// Runs [`title_used_child`] with `scenario`, alone in a process of its own (no other test
+    /// moves the totals there), with `env` set; its standard error.
+    fn run_title_used_child(scenario: &str, env: &[(&str, &str)]) -> String {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "xmem::tests::title_used_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TITLE_USED_CHILD, scenario)
+            .env("NATIV64_XMEM_STATS_FULL", "1")
+            .env_remove("NATIV64_XMEM_USED")
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{scenario}: {stdout}{stderr}");
+        assert!(stdout.contains("1 passed"), "{scenario}: the child ran no test: {stdout}");
+        assert!(stderr.contains(&format!("title use scenario {scenario} done")), "{stderr}");
+        stderr.into_owned()
+    }
+
+    /// The title-use scenarios, each run alone by its test below (skipped in a run of all the
+    /// tests, where others would move the totals).
+    #[test]
+    #[ignore = "run alone in a child process by the title_used_* tests"]
+    fn title_used_child() {
+        let Ok(scenario) = std::env::var(TITLE_USED_CHILD) else {
+            return;
+        };
+        let (start, _) = title_used();
+        let used = || title_used().0 - start;
+        let api = |at: usize, len: usize, kind: u32| nativ64::api_ms_win_core_memory::free(at, len, kind);
+        const DECOMMIT: u32 = 0x4000;
+        // SAFETY: XMem calls on memory of this scenario's own.
+        unsafe {
+            match scenario.as_str() {
+                "reservations" => {
+                    // Reserved: nothing; committed: up; committed again: not twice.
+                    let p = XMemVirtualAlloc(std::ptr::null_mut(), 4 * MIB, MEM_RESERVE, 3, RW);
+                    assert!(!p.is_null());
+                    let b = p as usize;
+                    assert_eq!(used(), 0);
+                    assert_eq!(XMemVirtualAlloc(p, MIB, MEM_COMMIT, 3, RW), p);
+                    assert_eq!(used(), MIB);
+                    assert_eq!(XMemVirtualAlloc(p, 2 * MIB, MEM_COMMIT, 3, RW), p);
+                    assert_eq!(used(), 2 * MIB);
+                    // Decommitted (as the title's VirtualFree does), then released: down.
+                    api(b + MIB, MIB, DECOMMIT).unwrap();
+                    assert_eq!(used(), MIB);
+                    nativ64::api_ms_win_core_memory::release(b).unwrap();
+                    assert_eq!(used(), 0);
+                    // Committed whole, released, and the base taken again with 1 MiB committed:
+                    // the 1 MiB only, not the old reservation's 4 MiB too.
+                    let q = XMemVirtualAlloc(p, 4 * MIB, MEM_RESERVE | MEM_COMMIT, 3, RW);
+                    assert_eq!((q, used()), (p, 4 * MIB));
+                    nativ64::api_ms_win_core_memory::release(b).unwrap();
+                    assert_eq!(used(), 0);
+                    assert_eq!(XMemVirtualAlloc(p, 4 * MIB, MEM_RESERVE, 3, RW), p);
+                    assert_eq!(XMemVirtualAlloc(p, MIB, MEM_COMMIT, 3, RW), p);
+                    assert_eq!(used(), MIB);
+                    nativ64::api_ms_win_core_memory::release(b).unwrap();
+                    // Taken again by the host (kernel32 `VirtualAlloc`): not the title's.
+                    nativ64::api_ms_win_core_memory::alloc(b, 4 * MIB, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+                    assert_eq!(used(), 0);
+                    nativ64::api_ms_win_core_memory::release(b).unwrap();
+                    // Hook code's reservations are not the title's either.
+                    let h = virtual_alloc(std::ptr::null_mut(), MIB, MEM_RESERVE | MEM_COMMIT, 3, RW);
+                    assert!(!h.is_null());
+                    assert_eq!(used(), 0);
+                    nativ64::api_ms_win_core_memory::release(h as usize).unwrap();
+                    // The peak is the highest figure reported: the 4 MiB.
+                    assert_eq!(title_used(), (start, start + 4 * MIB));
+                }
+                "placeholders" => {
+                    // A placeholder reservation, replaced and committed: nothing.
+                    let p = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PHYSICAL_PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, 3, RW);
+                    assert!(!p.is_null());
+                    let b = p as usize;
+                    api(b, PHYSICAL_PAGE, 0x8002).unwrap();
+                    assert_eq!(XMemVirtualAlloc(p, PHYSICAL_PAGE, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER, 3, RW), p);
+                    assert_eq!(XMemVirtualAlloc(p, PHYSICAL_PAGE, MEM_COMMIT, 3, RW), p);
+                    assert_eq!(used(), 0);
+                    // A plain reservation committed whole, a placeholder split off it as the
+                    // title does: the placeholder's pages no longer count.
+                    let r = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PHYSICAL_PAGE, MEM_RESERVE | MEM_COMMIT, 3, RW);
+                    let rb = r as usize;
+                    assert_eq!(used(), 4 * PHYSICAL_PAGE);
+                    api(rb + PHYSICAL_PAGE, PHYSICAL_PAGE, 0x8002).unwrap();
+                    assert_eq!(used(), 3 * PHYSICAL_PAGE);
+                    // Physical pages count once, mapped or not; the reservation they are mapped
+                    // into no longer counts (its pages are theirs).
+                    let mut n = 2usize;
+                    let mut pages = [0usize; 2];
+                    assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+                    assert_eq!(used(), 5 * PHYSICAL_PAGE);
+                    let q = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PHYSICAL_PAGE, MEM_RESERVE, 3 | XMEM_MAPPABLE, RW);
+                    assert_eq!(XMemMapPhysicalPages(q, 2, pages.as_ptr()), q);
+                    let tail = (rb + 2 * PHYSICAL_PAGE) as *mut c_void;
+                    assert_eq!(XMemMapPhysicalPages(tail, 1, pages.as_ptr()), tail);
+                    assert_eq!(used(), 3 * PHYSICAL_PAGE, "the head and the pages");
+                    assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+                    assert_eq!(used(), PHYSICAL_PAGE, "the head");
+                    for at in [b, b + PHYSICAL_PAGE, rb, rb + PHYSICAL_PAGE, rb + 2 * PHYSICAL_PAGE, q as usize] {
+                        nativ64::api_ms_win_core_memory::release(at).unwrap();
+                    }
+                    assert_eq!(used(), 0);
+                }
+                "default" => {
+                    // A heap block: its size.
+                    let small = XMemAllocDefault(1000, 0);
+                    assert!(!small.is_null());
+                    assert_eq!(used(), 1000);
+                    XMemFreeDefault(small, 0);
+                    assert_eq!(used(), 0);
+                    // A block of its own reservation, 32-bit and 2 MiB-page blocks: their
+                    // reservations, committed whole.
+                    for (size, attributes) in [(MIB + 17, 0u64), (64 << 10, ALLOC_32BIT), (3 * MIB, PAGE_SIZE_2M | 21 << ALIGNMENT_SHIFT)] {
+                        let p = XMemAllocDefault(size, attributes);
+                        assert!(!p.is_null());
+                        let base = nativ64::api_ms_win_core_memory::query_table(p as usize).unwrap().allocation_base;
+                        let len = nativ64::api_ms_win_core_memory::allocation_size(base).unwrap();
+                        assert!(len >= size);
+                        assert_eq!(nativ64::api_ms_win_core_memory::counted_allocation(base), Some(len));
+                        assert_eq!(used(), len, "{attributes:#x}");
+                        XMemFreeDefault(p, attributes);
+                        assert_eq!(used(), 0, "{attributes:#x}");
+                    }
+                    // `XMemAlloc` without the title's hooks is the default allocator.
+                    let p = XMemAlloc(4096, 0);
+                    assert_eq!(used(), 4096);
+                    XMemFree(p, 0);
+                    assert_eq!(used(), 0);
+                }
+                "physical" => {
+                    // Three pages; two freed; one of them freed again with the third.
+                    let mut n = 3usize;
+                    let mut pages = [0usize; 3];
+                    assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+                    assert_eq!(used(), 3 * PHYSICAL_PAGE);
+                    assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+                    assert_eq!(used(), PHYSICAL_PAGE);
+                    assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr().add(1)), 1);
+                    assert_eq!(used(), 0);
+                    // A refused allocation takes nothing.
+                    let mut huge = MAX_PHYSICAL_PAGES + 1;
+                    assert_eq!(XMemAllocatePhysicalPages(0, &mut huge, pages.as_mut_ptr()), 0);
+                    assert_eq!(used(), 0);
+                }
+                "process" => {
+                    // The process's resident size, not the title's own memory.
+                    let before = process_resident();
+                    let (reported, _) = title_used();
+                    let after = process_resident();
+                    assert!(reported >= before.min(after) && reported <= before.max(after) + (16 << 20), "{reported} {before} {after}");
+                    let p = XMemAllocDefault(4096, 0);
+                    assert!(TitleMemory::now().total() < reported, "the title's own figure is a few KiB here");
+                    XMemFreeDefault(p, 0);
+                }
+                other => panic!("unknown scenario {other}"),
+            }
+        }
+        eprintln!("title use scenario {scenario} done");
+    }
+
+    /// The title's reservations count what is committed of them, as it is committed, decommitted
+    /// and released, and a base taken again is counted once; hook code's do not count.
+    #[test]
+    fn title_used_follows_the_titles_reservations() {
+        let err = run_title_used_child("reservations", &[]);
+        assert!(err.contains("used 0 MiB (the title's own memory: reservations 0 MiB, heap blocks 0 MiB, physical pages 0 MiB) (1 calls)"), "{err}");
+    }
+
+    /// Placeholders do not count, nor do the pages of a reservation physical pages are mapped
+    /// into; the physical pages count once.
+    #[test]
+    fn title_used_leaves_out_placeholders() {
+        run_title_used_child("placeholders", &[]);
+    }
+
+    /// `XMemAllocDefault` blocks count while they are held.
+    #[test]
+    fn title_used_counts_default_blocks() {
+        run_title_used_child("default", &[]);
+    }
+
+    /// Physical pages count while they are held, a page freed twice once.
+    #[test]
+    fn title_used_counts_physical_pages() {
+        run_title_used_child("physical", &[]);
+    }
+
+    /// `NATIV64_XMEM_USED=process` reports the process's resident size, and says so.
+    #[test]
+    fn title_used_is_the_process_with_the_switch() {
+        let err = run_title_used_child("process", &[("NATIV64_XMEM_USED", "process")]);
+        assert!(err.contains("nativ64: NATIV64_XMEM_USED=process: XMemGetWorkingSetStatistics reports"), "{err}");
+        assert!(err.contains("(the process's resident size, NATIV64_XMEM_USED=process) (1 calls)"), "{err}");
+        assert_eq!(used_figure_of(Some("process")), UsedFigure::Process);
+        assert_eq!(used_figure_of(Some(" process\n")), UsedFigure::Process);
+        for title in [None, Some("title"), Some(""), Some("rss")] {
+            assert_eq!(used_figure_of(title), UsedFigure::Title, "{title:?}");
         }
     }
 

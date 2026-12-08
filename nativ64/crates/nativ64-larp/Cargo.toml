@@ -3,9 +3,9 @@ name = "nativ64-larp"
 version = "0.1.0"
 edition = "2024"
 # Holds code from larp and VIctory (GPL-3.0-or-later); a nativ64-run built with the loader's
-# `larp` feature is GPL-3.0-or-later as a whole. The default build does not include it.
+# `larp` feature is GPL-3.0-or-later as a whole. The runner requires that feature.
 license = "GPL-3.0-or-later"
-description = "larp's renderer behind nativ64's Xbox Direct3D 12 and XG imports (opt-in, a second base)"
+description = "larp's renderer behind nativ64's Xbox Direct3D 12 and XG imports"
 publish = false
 
 [lib]
@@ -59,8 +59,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 libc = "0.2"
 
 [dev-dependencies]
+miniz_oxide = "0.9"
 # The loader's TEB for a thread in `loader`'s tests, and guest code in tests/faults.rs (the
-# loader without its `larp` feature: no cycle), as nativ64-victory takes it.
+# loader without its `larp` feature: no cycle).
 nativ64-loader = { path = "../nativ64-loader" }
 
 [features]

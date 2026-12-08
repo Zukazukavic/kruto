@@ -6,6 +6,8 @@
 //!   boundary. The table keeps, per 4 KiB page, `0` (reserved) or the committed Windows
 //!   protection. Committing is `mprotect`; decommitting maps fresh `PROT_NONE` pages over the
 //!   range (so a later commit reads zeros); releasing unmaps the whole allocation.
+//! * An allocation made by [`alloc_counted`] (XMem's title memory) has its committed pages
+//!   counted as they change ([`counted_committed`]).
 //! * Errors follow Windows: `ERROR_INVALID_PARAMETER` (87) for a bad size, type or protection,
 //!   `ERROR_INVALID_ADDRESS` (487) for an address outside the allocation it names, or free /
 //!   uncommitted memory where committed memory is required, `ERROR_NOT_ENOUGH_MEMORY` (8) when no
@@ -71,11 +73,54 @@ const DEFAULT_PLACEMENT: Placement = Placement {
     align: GRANULARITY,
 };
 
+mod tracked_range;
+pub use tracked_range::{replace_range_if, track_range, TrackedRange};
+/// Invalidate retained versions before replacing pages outside the reservation table.
+pub fn replacing_range(at: usize, len: usize) {
+    let mut t = table();
+    if let Some(b) = find(&t, at) {
+        tracked_range::invalidate(t.regions.get_mut(&b).unwrap(), at, len);
+    }
+}
+
 struct Region {
+    tracks: Vec<std::sync::Weak<tracked_range::Identity>>,
     size: usize,
     alloc_protect: u32,
     /// Per page: 0 reserved, else the committed Windows protection.
     pages: Vec<u16>,
+    /// Whether its committed pages are in [`COUNTED`] ([`alloc_counted`]).
+    counted: bool,
+}
+
+/// Bytes of the committed pages of the counted allocations ([`alloc_counted`]): kept as their
+/// pages change, under the table's lock, so reading it costs nothing.
+static COUNTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many of `pages` are committed.
+fn committed_pages(pages: &[u16]) -> usize {
+    pages.iter().filter(|&&p| p != 0).count()
+}
+
+/// Takes `pages` committed pages of a counted allocation off [`COUNTED`].
+fn uncount(pages: usize) {
+    COUNTED.fetch_sub(pages * PAGE, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bytes committed in the counted allocations ([`alloc_counted`]), whoever committed or
+/// decommitted them (`VirtualAlloc`/`VirtualFree` of the title included): what XMem reports as
+/// the title's own memory. A released allocation counts nothing from its release on, and an
+/// allocation made later at its base counts only if it is counted itself.
+pub fn counted_committed() -> usize {
+    COUNTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The committed bytes of the counted allocation that starts exactly at `base`; `None` when
+/// none starts there or it is not counted. Its cost follows the allocation's size.
+pub fn counted_allocation(base: usize) -> Option<usize> {
+    let t = table();
+    let r = t.regions.get(&base).filter(|r| r.counted)?;
+    Some(committed_pages(&r.pages) * PAGE)
 }
 
 struct Table {
@@ -297,6 +342,30 @@ pub fn alloc(
     protect: u32,
     placement: Option<Placement>,
 ) -> Result<usize, u32> {
+    alloc_with(base, size, kind, protect, placement, false)
+}
+
+/// [`alloc`], and a new allocation it makes is counted: its committed pages are in
+/// [`counted_committed`] for as long as it lives (XMem's title memory). A commit inside an
+/// existing allocation is counted if that allocation is.
+pub fn alloc_counted(
+    base: usize,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    placement: Option<Placement>,
+) -> Result<usize, u32> {
+    alloc_with(base, size, kind, protect, placement, true)
+}
+
+fn alloc_with(
+    base: usize,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    placement: Option<Placement>,
+    counted: bool,
+) -> Result<usize, u32> {
     let kind = kind & !MEM_TOP_DOWN;
     if kind & !(MEM_COMMIT | MEM_RESERVE) != 0 || kind == 0 || size == 0 {
         return Err(ERROR_INVALID_PARAMETER);
@@ -327,7 +396,13 @@ pub fn alloc(
         if unsafe { libc::mprotect(start as *mut c_void, end - start, host_prot(protect)) } != 0 {
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
-        region.pages[(start - r) / PAGE..(end - r) / PAGE].fill(protect as u16);
+        let pages = &mut region.pages[(start - r) / PAGE..(end - r) / PAGE];
+        if region.counted {
+            // Only the pages not committed yet are new.
+            let fresh = pages.len() - committed_pages(pages);
+            COUNTED.fetch_add(fresh * PAGE, std::sync::atomic::Ordering::Relaxed);
+        }
+        pages.fill(protect as u16);
         return Ok(start);
     }
     let (at, len) = if base != 0 {
@@ -350,9 +425,11 @@ pub fn alloc(
         }
     }
     let mut region = Region {
+        tracks: vec![],
         size: len,
         alloc_protect: protect,
         pages: vec![0; len / PAGE],
+        counted,
     };
     if kind & MEM_COMMIT != 0 {
         // SAFETY: the mapping was just made.
@@ -362,6 +439,9 @@ pub fn alloc(
             return Err(ERROR_NOT_ENOUGH_MEMORY);
         }
         region.pages.fill(protect as u16);
+        if counted {
+            COUNTED.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     t.regions.insert(at, region);
     Ok(at)
@@ -387,6 +467,12 @@ pub fn replace_placeholder(base: usize, size: usize, protect: u32) -> Result<usi
 
 /// Records that `addr..addr+len` (inside one allocation) now holds memory mapped over it by the
 /// caller (`protect` pages, as `MEM_COMMIT` would), so `VirtualQuery` reports it committed.
+///
+/// A counted allocation stops being counted ([`alloc_counted`]): the memory mapped is the
+/// caller's (XMem's physical pages, counted apart), and the table keeps no mark of which pages
+/// were mapped rather than committed.
+// shortcut: the private pages it had committed are no longer counted either; on the console a
+// title maps physical pages into placeholders and mappable reservations, which hold none.
 pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
     let mut t = table();
     let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
@@ -395,6 +481,11 @@ pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
     if !addr.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) || end > b + region.size {
         return Err(ERROR_INVALID_ADDRESS);
     }
+    if region.counted {
+        uncount(committed_pages(&region.pages));
+        region.counted = false;
+    }
+    tracked_range::invalidate(region, addr, len);
     region.pages[(addr - b) / PAGE..(end - b) / PAGE].fill(protect as u16);
     drop(t);
     note_change(addr, len);
@@ -409,7 +500,12 @@ pub fn allocation_size(base: usize) -> Option<usize> {
 /// `MEM_RELEASE`: unmaps the allocation that starts exactly at `base`.
 pub fn release(base: usize) -> Result<(), u32> {
     let mut t = table();
-    let r = t.regions.remove(&base).ok_or(ERROR_INVALID_ADDRESS)?;
+    let mut r = t.regions.remove(&base).ok_or(ERROR_INVALID_ADDRESS)?;
+    if r.counted {
+        uncount(committed_pages(&r.pages));
+    }
+    let len = r.size;
+    tracked_range::invalidate(&mut r, base, len);
     // SAFETY: the whole mapping `alloc` made.
     unsafe { libc::munmap(base as *mut c_void, r.size) };
     drop(t);
@@ -447,7 +543,12 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
             if !mmap_fixed_reserve(start, end - start, libc::MAP_FIXED) {
                 return Err(ERROR_NOT_ENOUGH_MEMORY);
             }
-            region.pages[(start - b) / PAGE..(end - b) / PAGE].fill(0);
+            let pages = &mut region.pages[(start - b) / PAGE..(end - b) / PAGE];
+            if region.counted {
+                uncount(committed_pages(pages));
+            }
+            pages.fill(0);
+            tracked_range::invalidate(region, start, end - start);
             drop(t);
             note_change(start, end - start);
             decommitted(start, end - start);
@@ -474,7 +575,23 @@ fn placeholder(addr: usize, size: usize) -> Result<(), u32> {
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     let mut head = t.regions.remove(&b).unwrap();
+    // The placeholder's pages are reserved again, and the placeholder is not counted; the head
+    // and tail stay as counted as the allocation was.
+    if head.counted {
+        uncount(committed_pages(&head.pages[(addr - b) / PAGE..(end - b) / PAGE]));
+    }
+    tracked_range::invalidate(&mut head, addr, size);
+    let mut tail_tracks = vec![];
+    head.tracks.retain(|w| {
+        if w.upgrade().is_some_and(|t| t.start >= end) {
+            tail_tracks.push(w.clone());
+            false
+        } else {
+            true
+        }
+    });
     let alloc_protect = head.alloc_protect;
+    let counted = head.counted;
     let mut tail = head.pages.split_off((end - b) / PAGE);
     head.pages.truncate((end - b) / PAGE);
     head.pages.truncate((addr - b) / PAGE);
@@ -485,18 +602,22 @@ fn placeholder(addr: usize, size: usize) -> Result<(), u32> {
     t.regions.insert(
         addr,
         Region {
+            tracks: Vec::new(),
             size,
             alloc_protect,
             pages: vec![0; size / PAGE],
+            counted: false,
         },
     );
     if !tail.is_empty() {
         t.regions.insert(
             end,
             Region {
+                tracks: tail_tracks,
                 size: tail.len() * PAGE,
                 alloc_protect,
                 pages: std::mem::take(&mut tail),
+                counted,
             },
         );
     }
@@ -1252,6 +1373,89 @@ mod tests {
         // the generic API frees it
         assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
         assert!(release(p).is_err());
+    }
+
+    /// The counted allocations' committed bytes follow commits, decommits, releases, the reuse of
+    /// a base, placeholder splits and mapped memory; uncounted allocations add nothing. (No other
+    /// test of this crate makes a counted allocation, so the total moves only with this one.)
+    #[test]
+    fn counted_allocations_count_their_committed_pages() {
+        const SIZE: usize = 16 * GRANULARITY;
+        let total = counted_committed;
+        let start = total();
+        // Reserved only: nothing.
+        let p = alloc_counted(0, SIZE, MEM_RESERVE, RW, None).unwrap();
+        assert_eq!((total() - start, counted_allocation(p)), (0, Some(0)));
+        // Committed: up by what was committed; committed again: not twice.
+        alloc(p + PAGE, 3 * PAGE, MEM_COMMIT, RW, None).unwrap();
+        assert_eq!(total() - start, 3 * PAGE);
+        alloc(p, 5 * PAGE, MEM_COMMIT, RW, None).unwrap();
+        assert_eq!((total() - start, counted_allocation(p)), (5 * PAGE, Some(5 * PAGE)));
+        // Through the title's VirtualAlloc too.
+        assert_eq!(unsafe { VirtualAlloc(p + GRANULARITY, GRANULARITY, MEM_COMMIT, RW) } as usize, p + GRANULARITY);
+        assert_eq!(total() - start, 5 * PAGE + GRANULARITY);
+        // Decommitted, in part (a range half committed) and through the title's VirtualFree.
+        free(p + 4 * PAGE, 2 * PAGE, MEM_DECOMMIT).unwrap();
+        assert_eq!(total() - start, 4 * PAGE + GRANULARITY);
+        assert_eq!(unsafe { VirtualFree(p + GRANULARITY, GRANULARITY, MEM_DECOMMIT) }, 1);
+        assert_eq!(total() - start, 4 * PAGE);
+        // Released: nothing left of it.
+        assert_eq!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 1);
+        assert_eq!((total() - start, counted_allocation(p)), (0, None));
+
+        // Its base taken again by an uncounted allocation: not counted, nor is its commit.
+        let q = alloc(p, SIZE, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        assert_eq!((q, total() - start, counted_allocation(q)), (p, 0, None));
+        release(q).unwrap();
+        // And by a counted one, committed whole at once: counted once.
+        let q = alloc_counted(p, SIZE, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        assert_eq!((q, total() - start), (p, SIZE));
+        decommit_whole_then_release(q);
+        assert_eq!(total() - start, 0);
+
+        // A placeholder split off a counted allocation: its committed pages are no longer
+        // counted, the placeholder is not counted, the head and tail still are.
+        let p = alloc_counted(0, SIZE, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        free(p + GRANULARITY, 2 * GRANULARITY, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER).unwrap();
+        assert_eq!(total() - start, SIZE - 2 * GRANULARITY);
+        assert_eq!(counted_allocation(p), Some(GRANULARITY));
+        assert_eq!(counted_allocation(p + GRANULARITY), None);
+        assert_eq!(counted_allocation(p + 3 * GRANULARITY), Some(SIZE - 3 * GRANULARITY));
+        // The placeholder committed (as a replaced one may be): still not counted.
+        replace_placeholder(p + GRANULARITY, 2 * GRANULARITY, RW).unwrap();
+        alloc(p + GRANULARITY, GRANULARITY, MEM_COMMIT, RW, None).unwrap();
+        assert_eq!(total() - start, SIZE - 2 * GRANULARITY);
+        // The tail decommitted, then released; the head released.
+        free(p + 3 * GRANULARITY, PAGE, MEM_DECOMMIT).unwrap();
+        assert_eq!(total() - start, SIZE - 2 * GRANULARITY - PAGE);
+        release(p + 3 * GRANULARITY).unwrap();
+        assert_eq!(total() - start, GRANULARITY);
+        release(p + GRANULARITY).unwrap();
+        release(p).unwrap();
+        assert_eq!(total() - start, 0);
+
+        // Memory mapped into a counted allocation: it is counted no more, committed pages and
+        // all, and its later decommit and release take nothing off again.
+        let p = alloc_counted(0, SIZE, MEM_RESERVE, RW, None).unwrap();
+        alloc(p, 2 * PAGE, MEM_COMMIT, RW, None).unwrap();
+        assert_eq!(total() - start, 2 * PAGE);
+        mark_mapped(p + GRANULARITY, GRANULARITY, RW).unwrap();
+        assert_eq!((total() - start, counted_allocation(p)), (0, None));
+        free(p, 0, MEM_DECOMMIT).unwrap();
+        release(p).unwrap();
+        assert_eq!(total() - start, 0);
+
+        // An uncounted allocation adds nothing.
+        let u = alloc(0, SIZE, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        assert_eq!((total() - start, counted_allocation(u)), (0, None));
+        release(u).unwrap();
+    }
+
+    /// `MEM_DECOMMIT` of a whole allocation (size 0), then its release.
+    fn decommit_whole_then_release(base: usize) {
+        free(base, 0, MEM_DECOMMIT).unwrap();
+        assert_eq!(counted_allocation(base), Some(0));
+        release(base).unwrap();
     }
 
     /// Timing of `query` in a 13 GiB reservation committed as one run (XMem's, all of it

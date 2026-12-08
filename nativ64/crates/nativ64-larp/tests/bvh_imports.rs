@@ -1,5 +1,5 @@
 //! The ray-tracing structure builder's imports through the loader's import hook
-//! (`nativ64_larp::imports`, seam spec 3.5), modelled on nativ64-victory's `tests/bvh_imports.rs`:
+//! (`nativ64_larp::imports`, seam spec 3.5), modelled on the earlier integration's `tests/bvh_imports.rs`:
 //! which imports get forwarders; unarmed, each forwarder calls the builder's own method with
 //! every argument intact and returns its answer; the provider's arming takes all four imports
 //! and the structure-memory detours, and refuses otherwise; armed, the calls go to
@@ -104,13 +104,12 @@ fn builder_imports_forward_until_armed_with_all_four_and_the_detours() {
         std::env::set_var("VKD3D_SHADER_CACHE_PATH", "0");
     }
     let fakes = [fake_prebuild as Prebuild as u64, fake_build as Build as u64, fake_rehydrate as Rehydrate as u64, fake_copy as Copy as u64];
-    let hook = nativ64::import_hook::Hook::new(|i| imports::bound(i, true));
+    let hook = imports::hook();
     assert_eq!(BUILDER_DLL, nativ64::normalize_module("XboxBvhBuilder.dll"));
 
-    // Left as resolved: not selected, not the package's, a package DLL's import, another
+    // Left as resolved: not the package's, a package DLL's import, another
     // library, another method, the upscaler while it is off.
     let name = decorated(1);
-    assert_eq!(imports::bound(&import("", "XboxBvhBuilder.dll", name, fakes[1], true), false), None);
     assert_eq!(hook.bind(&import("", "XboxBvhBuilder.dll", name, fakes[1], false)), fakes[1]);
     assert_eq!(hook.bind(&import("other.dll", "XboxBvhBuilder.dll", name, fakes[1], true)), fakes[1]);
     assert_eq!(hook.bind(&import("", "other.dll", name, fakes[1], true)), fakes[1]);

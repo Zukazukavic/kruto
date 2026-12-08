@@ -3,10 +3,11 @@
 import os
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from helpers import TempHome, wait_for  # noqa: E402
+from helpers import close_window, TempHome, wait_for  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402
 
 from nativ64_launcher import gui  # noqa: E402
@@ -37,29 +38,48 @@ class Window(TempHome):
         if rec and self.c.runner.running(rec):
             self.c.runner.stop(rec, kill=True)
             wait_for(lambda: not self.c.runner.running(rec))
-        self.w.timer.stop()
-        self.w.close()
-        self.w.deleteLater()
-        pump(timeout=0.1)
+        close_window(self.w)
         super().tearDown()
 
+    def test_window_title(self):
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.0.0")
+
+    def test_help_is_the_last_tab_with_no_menu_bar(self):
+        self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
+        tabs = self.w.tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["Settings", "Run", "Prepare", "History", "Saves", "Files", "Help"])
+        tabs.setCurrentIndex(tabs.count() - 1)
+        labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
+        text = "\n".join(label.text() for label in labels)
+        for part in (self.w.windowTitle(), "Xbox Series", "Linux without Wine or Proton",
+                     "MIT or Apache-2.0", "GPL-3.0-or-later"):
+            self.assertIn(part, text)
+        for forbidden in ("/home", "/mnt", "192.168", "@"):
+            self.assertNotIn(forbidden, text)
+        url = "README.md"
+        link = next(label for label in labels if f'href="{url}"' in label.text())
+        with patch.object(gui.QtGui.QDesktopServices, "openUrl") as open_url:
+            link.linkActivated.emit(url)
+            open_url.assert_called_once_with(gui.QtCore.QUrl.fromLocalFile(str(gui.README)))
+
     def test_a_combo_change_is_written_and_shown_in_the_diff(self):
-        combo = self.w.settings.combos["VICTORY_AMBIENT"]
-        self.assertEqual(combo.currentData(), "0.8")
+        combo = self.w.settings.combos["VICTORY_DSP_GAIN"]
+        self.assertEqual(combo.currentData(), "")
         self.assertIn("nothing", self.w.settings.diff.toPlainText())
         combo.setCurrentIndex([combo.itemData(i) for i in range(combo.count())].index("1"))
-        self.assertIn("VICTORY_AMBIENT=1", self.c.paths.victory_settings.read_text())
-        self.assertIn("VICTORY_AMBIENT=1", self.w.settings.diff.toPlainText())
+        self.assertIn("VICTORY_DSP_GAIN=1", self.c.paths.victory_settings.read_text())
+        self.assertIn("VICTORY_DSP_GAIN=1", self.w.settings.diff.toPlainText())
         self.w.settings.defaults_btn.click()
-        self.assertEqual(self.w.settings.combos["VICTORY_AMBIENT"].currentData(), "0.8")
+        self.assertEqual(self.w.settings.combos["VICTORY_DSP_GAIN"].currentData(), "")
         self.assertFalse(self.c.paths.victory_settings.read_text().strip())
 
     def test_an_outside_change_of_the_file_shows(self):
         self.c.paths.victory_settings.parent.mkdir(parents=True, exist_ok=True)
-        self.c.paths.victory_settings.write_text("VICTORY_PANEL=1\nVICTORY_AMBIENT=0.7\n")
+        self.c.paths.victory_settings.write_text("VICTORY_DSP_CONVOLVE=0\nVICTORY_DSP_GAIN=0.7\n")
         self.w.settings._poll_files()
-        self.assertEqual(self.w.settings.combos["VICTORY_PANEL"].currentData(), "1")
-        self.assertEqual(self.w.settings.combos["VICTORY_AMBIENT"].currentText(), "Other: 0.7")
+        self.assertEqual(self.w.settings.combos["VICTORY_DSP_CONVOLVE"].currentData(), "0")
+        self.assertEqual(self.w.settings.combos["VICTORY_DSP_GAIN"].currentText(), "Other: 0.7")
 
     def test_the_screen_is_typed_in(self):
         combo = self.w.settings.combos["NATIV64_OUTPUT"]

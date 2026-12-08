@@ -16,15 +16,15 @@ fn install_window_backend() {
 }
 
 fn main() -> ExitCode {
-    // Environment for the renderer's libraries, while this is the only thread.
-    #[cfg(feature = "victory")]
-    nativ64_victory::preinit();
-    #[cfg(feature = "larp")]
+    // Environment for the renderer before any worker thread starts.
+    if !supported_renderer(std::env::var_os("NATIV64_D3D12").as_deref()) {
+        eprintln!("nativ64-run: only NATIV64_D3D12=larp is supported; unset it or use larp");
+        return ExitCode::from(64);
+    }
     nativ64_larp::preinit();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `--prepare` on the larp base: the title's shaders translated into its shader cache, no
     // device. (The old base's prepare went with its Direct3D 12 engine.)
-    #[cfg(feature = "larp")]
     if let Some(code) = nativ64_larp::prepare::from_args(&args) {
         return ExitCode::from(code);
     }
@@ -70,12 +70,8 @@ fn main() -> ExitCode {
         return ExitCode::from(64);
     }
     // The console model it tells the title, and every place that follows it.
-    #[cfg(feature = "victory")]
-    let renderer = nativ64_victory::selected().then_some("nativ64-victory");
-    #[cfg(feature = "larp")]
-    let renderer = nativ64_larp::selected().then_some("nativ64-larp");
-    #[cfg(not(any(feature = "victory", feature = "larp")))]
-    let renderer = None;
+    let renderer = Some("nativ64-larp");
+
     let mode = nativ64::api_ms_win_core_registry::console_mode();
     for line in nativ64::console::start_lines(mode, renderer) {
         eprintln!("{line}");
@@ -108,18 +104,8 @@ fn main() -> ExitCode {
             trace_imports,
             search_dirs,
             native_modules,
-            // The title's image changed in memory, each change behind its switch (none set:
-            // nothing changes; `nativ64_victory::patches`).
-            #[cfg(feature = "victory")]
-            patches: Some(nativ64_victory::patches::provider()),
-            // larp's hook sets (`nativ64_larp::provider`; none yet).
-            #[cfg(feature = "larp")]
-            patches: Some(nativ64_larp::provider()),
-            // Imports of the title's own libraries bound to wrappers, each behind its switch
-            // (none set: every import binds as resolved; `nativ64_victory::imports`).
-            #[cfg(feature = "victory")]
-            imports: Some(nativ64_victory::imports::hook()),
-            #[cfg(feature = "larp")]
+            // Hash the same source PE we map, before relocation or any provider writes.
+            patches: Some(nativ64_larp::provider(&data, check)),
             imports: Some(nativ64_larp::import_hook()),
             ..LoadOptions::default()
         },
@@ -142,9 +128,6 @@ fn main() -> ExitCode {
         }
         nativ64_loader::fault::set_timeout(timeout);
         // After nativ64's fault handlers: the renderer's go on top and chain to them.
-        #[cfg(feature = "victory")]
-        nativ64_victory::install();
-        #[cfg(feature = "larp")]
         nativ64_larp::install();
         return match img.run_main() {
             Ok(code) => ExitCode::from(code as u8),
@@ -195,4 +178,21 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn supported_renderer(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "larp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_means_larp_and_other_renderers_are_rejected() {
+        assert!(supported_renderer(None));
+        assert!(supported_renderer(Some("larp".as_ref())));
+        assert!(!supported_renderer(Some("vulkan".as_ref())));
+        assert!(!supported_renderer(Some("".as_ref())));
+    }
 }

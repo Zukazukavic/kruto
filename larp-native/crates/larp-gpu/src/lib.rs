@@ -25,6 +25,10 @@ extern crate win32_linux;
 #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
 mod gputest;
 
+#[cfg(larp_linux_d3d12)]
+mod vk_interop;
+
+mod slow_frame;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -32,6 +36,8 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod hold;
+mod heaphold;
 mod barriers;
 mod byteviews;
 mod pix;
@@ -41,6 +47,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -93,6 +100,18 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+
+/// The RDNA 2 display controllers (PCI IDs of Navi 21–24, Van Gogh/Sephiroth,
+/// Rembrandt, Raphael and Mendocino). Linux DXGI exposes Vulkan's PCI IDs;
+/// offline translation gets the same IDs from the selected DRM render node.
+#[cfg(not(windows))]
+pub fn native_rdna2(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device,
+        0x73a0..=0x73a3 | 0x73a5 | 0x73ab | 0x73ae | 0x73af | 0x73bf |
+        0x73c0..=0x73c3 | 0x73ce | 0x73df | 0x73e0..=0x73e3 | 0x73ef | 0x73ff |
+        0x7420..=0x7424 | 0x743f | 0x1435 | 0x1506 | 0x163f | 0x164d | 0x164e | 0x1681)
+}
+
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -145,7 +164,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report,
+    alt_enter, ask_borderless, borderless_status, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report,
     set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

@@ -83,6 +83,9 @@ use std::sync::Mutex;
 
 use crate::mips::CallSite;
 
+mod speed;
+pub mod script;
+
 /// What an item of the page does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -96,6 +99,12 @@ pub enum Action {
     /// Gives the player this many dollars, as a money pickup does
     /// ([`Money`]).
     Money(u32),
+    /// Read pocket currency once on the title thread. No transaction.
+    ReadCash,
+    RepairVehicle,
+    SavePosition,
+    /// Enter opens an editor; only a confirmed ClockPick can run.
+    ClockPicker,
 }
 
 /// An item of the Cheats page.
@@ -192,7 +201,14 @@ pub const ITEMS: &[Item] = &[
         "The title's own cheat: the vehicle model named sanchez (a dirt bike in earlier titles) in front of the player.",
         Action::Title(15),
     ),
+    item("clock_picker", "Pick a clock time", "Choose an hour and minute, then confirm to move the clock forward.", Action::ClockPicker),
+    item("pocket_cash", "Display cash", "Read the cash item in the active player's inventory once.", Action::ReadCash),
+    item("repair_vehicle", "Instant repair", "Fix the current vehicle and restore its engine, body, tank and cleanliness.", Action::RepairVehicle),
+    item("bookmarks", "Bookmarks", "Save, visit or delete a bookmark. When driving, use the vehicle position.", Action::SavePosition),
 ];
+
+/// Keep the nativ64-only rows off the other host.
+pub const LARP_ITEMS: &[Item] = ITEMS.split_at(ITEMS.len() - 4).0;
 
 /// A cheat function of the title's table: its index, where it is and its
 /// first whole instructions (compared before it is ever called).
@@ -226,8 +242,14 @@ pub struct Table {
     /// cheat function reads the player there, and the vehicle spawn (title+0x3011D30) reads
     /// its position without testing it, so a title cheat runs only while it is set.
     pub player: usize,
+    /// Full handle in the active ped, and the instructions that identify the slot and field.
+    pub player_handle_at: usize,
+    pub player_evidence: &'static [(usize, &'static [u8])],
     /// Where the build gives the player money, if we know it.
     pub money: Option<Money>,
+    pub transition_evidence: &'static [(usize, &'static [u8])],
+    pub position_evidence: &'static [(usize, &'static [u8])],
+    pub speed_evidence: &'static [(usize, &'static [u8])],
 }
 
 /// A title function the page calls: where it is and its first whole
@@ -303,6 +325,40 @@ pub const TABLES: &[Table] = &[Table {
     clock_forward_entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x44, 0x89, 0xC6],
     clock: 0xAB5_CDD0,
     player: 0xAB5_6E38,
+    player_handle_at: 0x9C,
+    player_evidence: &[
+        (0x27FA0FC, &[0x48, 0xC7, 0x05, 0x31, 0xCD, 0x35, 0x08, 0, 0, 0, 0]), // clear player
+        (0x56FACDA, &[0x8B, 0x8E, 0x9C, 0, 0, 0]), // read ped handle after assignment
+        (0x56FAD08, &[0x48, 0x8D, 0x0D, 0x29, 0xC1, 0x45, 0x05, 0x48, 0x89, 0xF2, 0xE8, 0xA9, 0x80, 0xC0, 0xFF]), // assign(&player, ped)
+        // Entity handle constructor: append the pool-entry sequence in bits 22..31,
+        // then store the whole index/pool/sequence word in the entity's handle field.
+        (0x4F1535B, &[0xC1, 0xE2, 0x05, 0x81, 0xE2, 0, 0, 0xC0, 0xFF, 0x41, 0x09, 0xD2,
+                      0x44, 0x89, 0x96, 0x9C, 0, 0, 0]),
+    ],
+    transition_evidence: &[
+        // GET_IS_LOADING_SCREEN_ACTIVE; the normal path calls the following thunk.
+        (0x3CCE07E, &[0x48, 0xB9, 0xA7, 0x40, 0x2B, 0x8E, 0xF3, 0x64, 0x9A, 0x6F, 0x48, 0x89, 0x08, 0xEB, 0xC2]),
+        // Handler call.
+        (0x3CCE05E, &[0xE8, 0x5D, 0xC7, 0x29, 0xFE]),
+        // Jump to the loading-screen predicate.
+        (0x1F6A7C0, &[0xE9, 0x0B, 0xBB, 0x01, 0x03]),
+        // Nonzero dword at +0x7453ed0.
+        (0x4F862D0, &[0x83, 0x3D, 0xF9, 0xDB, 0x4C, 0x02, 0x00, 0x0F, 0x95, 0xC0, 0xC3]),
+        // IS_PLAYER_SWITCH_IN_PROGRESS.
+        (0x445FE3E, &[0x48, 0xB9, 0xE0, 0x34, 0xDF, 0x12, 0xE2, 0x86, 0x68, 0xAD, 0x48, 0x89, 0x08, 0xEB, 0xC2]),
+        // Handler call.
+        (0x445FE1E, &[0xE8, 0x0D, 0x34, 0xC9, 0xFD]),
+        // Jump to the character-switch predicate.
+        (0x20F3230, &[0xE9, 0x3B, 0x9E, 0x0F, 0x03]),
+        // State minus 3 indexes the offset table for states 3..5.
+        (0x51ED070, &[0x8B, 0x0D, 0xCA, 0x79, 0x4E, 0x02, 0xB8, 0x10, 0x00, 0x00, 0x00, 0x83, 0xC1, 0xFD, 0x83, 0xF9, 0x02, 0x77, 0x0D]),
+        // Otherwise use offset 0x10; return byte at state + offset + 0x38.
+        (0x51ED083, &[0x89, 0xC8, 0x48, 0x8D, 0x15, 0xA4, 0x14, 0x4E, 0x01, 0x48, 0x8B, 0x04, 0xC2, 0x48, 0x8D, 0x0D, 0xA9, 0x79, 0x4E, 0x02, 0x0F, 0xB6, 0x44, 0x08, 0x38, 0xC3]),
+        // Offsets for states 3, 4 and 5.
+        (0x66CE530, &[0x50, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    ],
+    position_evidence: speed::POSITION,
+    speed_evidence: speed::EVIDENCE,
     money: Some(Money {
         // and ecx, 0x1FFFF; cmp ecx, 0x1FFFF
         is_player: Call { rva: 0x4DA_28F0, entry: &[0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x81, 0xF9, 0xFF, 0xFF, 0x01, 0x00] },
@@ -370,7 +426,7 @@ pub fn call_target(rva: usize, bytes: [u8; 5]) -> Option<usize> {
 /// title's setter makes an earlier time the next day's).
 pub fn clock_after(now: (i32, i32, i32), action: Action) -> Option<(i32, i32, i32)> {
     match action {
-        Action::Title(_) | Action::Money(_) => None,
+        Action::Title(_) | Action::Money(_) | Action::ReadCash | Action::RepairVehicle | Action::SavePosition | Action::ClockPicker => None,
         Action::HoursForward(h) => {
             let hour = now.0.clamp(0, 23);
             Some(((hour + i32::from(h)) % 24, now.1.clamp(0, 59), now.2.clamp(0, 59)))
@@ -379,9 +435,43 @@ pub fn clock_after(now: (i32, i32, i32), action: Action) -> Option<(i32, i32, i3
     }
 }
 
+/// A confirmed time and the date change the user saw in the preview.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ClockPick {
+    minute: u16,
+    pub next_day: bool,
+}
+
+impl ClockPick {
+    pub fn preview(minute: u16, now: (i32, i32, i32)) -> Option<Self> {
+        let (h, m, s) = now;
+        if minute >= 1440 || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) {
+            return None;
+        }
+        Some(Self { minute, next_day: i32::from(minute) * 60 < h * 3600 + m * 60 + s })
+    }
+
+    pub fn time(self) -> (i32, i32, i32) {
+        (i32::from(self.minute / 60), i32::from(self.minute % 60), 0)
+    }
+
+    /// Don't advance the date if the preview didn't say we would (or vice versa).
+    pub fn still_matches(self, now: (i32, i32, i32)) -> bool {
+        Self::preview(self.minute, now) == Some(self)
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// Host world in which the user picked this row.
+    pub generation: u64,
+    pub item: usize,
+    pub clock: Option<ClockPick>,
+}
+
 /// Requests the menu made that the title thread has not run yet.
 pub struct Queue {
-    items: Mutex<VecDeque<usize>>,
+    items: Mutex<VecDeque<Request>>,
 }
 
 /// Why an item was not queued.
@@ -389,6 +479,7 @@ pub struct Queue {
 pub enum Refused {
     /// Not an item of [`ITEMS`].
     NoSuchItem,
+    WrongPayload,
     /// [`Queue::LIMIT`] requests wait already.
     Full,
 }
@@ -404,19 +495,31 @@ impl Queue {
 
     /// Item `item` (an index into [`ITEMS`]) to be run once.
     pub fn push(&self, item: usize) -> Result<(), Refused> {
-        if item >= ITEMS.len() {
+        self.push_for(0, item, None)
+    }
+
+    pub fn push_clock(&self, item: usize, pick: ClockPick) -> Result<(), Refused> {
+        self.push_for(0, item, Some(pick))
+    }
+
+    /// Bind the payload to the world that supplied its preview or selection.
+    pub fn push_for(&self, generation: u64, item: usize, clock: Option<ClockPick>) -> Result<(), Refused> {
+        let Some(row) = ITEMS.get(item) else {
             return Err(Refused::NoSuchItem);
+        };
+        if (row.action == Action::ClockPicker) != clock.is_some() {
+            return Err(Refused::WrongPayload);
         }
         let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= Self::LIMIT {
             return Err(Refused::Full);
         }
-        q.push_back(item);
+        q.push_back(Request { generation, item, clock });
         Ok(())
     }
 
     /// The oldest request, taken.
-    pub fn pop(&self) -> Option<usize> {
+    pub fn pop(&self) -> Option<Request> {
         self.items.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
 
@@ -448,6 +551,10 @@ mod tests {
                 Action::Title(n) => assert!(t.cheat(n).is_some(), "{}: cheat {n} not in the table", i.key),
                 Action::HoursForward(h) => assert!((1..24).contains(&h), "{}", i.key),
                 Action::ClockTo(h) => assert!(h < 24, "{}", i.key),
+                Action::ClockPicker => assert!(!t.clock_forward_entry.is_empty()),
+                Action::SavePosition => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::SetCoords)),
+                Action::RepairVehicle => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::Fixed)),
+                Action::ReadCash => assert!(script::HANDLERS.iter().any(|b| b.native == script::Native::Item)),
                 Action::Money(n) => {
                     assert!(t.money.is_some(), "{}", i.key);
                     assert!(n > 0 && n <= 1 << 24, "{}: exact as an f32", i.key);
@@ -460,6 +567,13 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), ITEMS.len(), "keys are unique");
+    }
+
+    #[test]
+    fn the_other_host_does_not_offer_native_only_rows() {
+        for (i, item) in ITEMS.iter().enumerate() {
+            assert_eq!(i >= LARP_ITEMS.len(), matches!(item.action, Action::ReadCash | Action::RepairVehicle | Action::SavePosition | Action::ClockPicker));
+        }
     }
 
     #[test]
@@ -477,6 +591,20 @@ mod tests {
         }
         assert!(table("0000").is_none());
         assert!(table(&crate::KNOWN_BUILDS[0].blake3.to_ascii_uppercase()).is_some());
+    }
+
+    #[test]
+    fn the_player_slot_and_full_handle_match_the_title_instructions() {
+        let t = table(crate::KNOWN_BUILDS[0].blake3).unwrap();
+        let evidence = |rva| t.player_evidence.iter().find(|e| e.0 == rva).unwrap().1;
+        for (rva, len) in [(0x27FA0FC, 11), (0x56FAD08, 7)] {
+            let disp = i32::from_le_bytes(evidence(rva)[3..7].try_into().unwrap());
+            assert_eq!((rva + len).checked_add_signed(disp as isize), Some(t.player));
+        }
+        let constructor = evidence(0x4F1535B);
+        assert_eq!(&constructor[5..9], &0xffc0_0000u32.to_le_bytes());
+        assert_eq!(&constructor[15..], &(t.player_handle_at as u32).to_le_bytes());
+        assert_eq!(&evidence(0x56FACDA)[2..6], &(t.player_handle_at as u32).to_le_bytes());
     }
 
     /// The title's money reward says each constant of the recipe: its calls
@@ -527,6 +655,29 @@ mod tests {
     }
 
     #[test]
+    fn clock_requests_require_a_time_and_the_same_rollover_at_execution() {
+        let i = ITEMS.iter().position(|i| i.action == Action::ClockPicker).unwrap();
+        let q = Queue::new();
+        let pick = ClockPick::preview(0, (0, 0, 1)).unwrap();
+        assert!(pick.next_day && !pick.still_matches((0, 0, 0)));
+        assert!(ClockPick::preview(1440, (0, 0, 0)).is_none());
+        assert!(ClockPick::preview(1439, (24, 0, 0)).is_none());
+        assert_eq!(q.push(i), Err(Refused::WrongPayload));
+        assert_eq!(q.push_clock(0, pick), Err(Refused::WrongPayload));
+        q.push_clock(i, pick).unwrap();
+        assert_eq!(q.pop().unwrap().clock, Some(pick));
+    }
+
+    #[test]
+    fn a_confirmed_pick_keeps_the_generation_of_its_preview() {
+        let i = ITEMS.iter().position(|i| i.action == Action::ClockPicker).unwrap();
+        let pick = ClockPick::preview(90, (1, 0, 0)).unwrap();
+        let q = Queue::new();
+        q.push_for(17, i, Some(pick)).unwrap();
+        assert_eq!(q.pop(), Some(Request { generation: 17, item: i, clock: Some(pick) }));
+    }
+
+    #[test]
     fn the_queue_takes_items_in_order_up_to_its_limit() {
         let q = Queue::new();
         assert!(q.is_empty());
@@ -536,9 +687,9 @@ mod tests {
         }
         assert_eq!(q.push(0), Err(Refused::Full));
         assert_eq!(q.len(), Queue::LIMIT);
-        assert_eq!(q.pop(), Some(0));
+        assert_eq!(q.pop().unwrap(), Request { generation: 0, item: 0, clock: None });
         assert_eq!(q.push(5), Ok(()));
-        let rest: Vec<_> = std::iter::from_fn(|| q.pop()).collect();
+        let rest: Vec<_> = std::iter::from_fn(|| q.pop()).map(|r| r.item).collect();
         assert_eq!(rest, [1, 2, 3, 5]);
         assert_eq!(q.pop(), None);
     }

@@ -352,6 +352,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`ONE_THREAD_LDS`].
     pub one_thread: bool,
+    /// Table view containing a scalar unsigned UAV: user-data index and table dword.
+    pub uint_buffer: Option<(u8, u32)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -370,6 +372,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         one_thread: ONE_THREAD_LDS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT.
+        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+            .then_some((4, 480)),
     }
 }
 
@@ -386,6 +391,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             one_thread: false,
+            uint_buffer: None,
         }) };
 }
 
@@ -518,6 +524,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             ordered_views,
             exchanged_adds,
             one_thread: _,
+            uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -532,6 +539,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if let Some((user_data, dword)) = uint_buffer {
+            f.u64(8);
+            f.u64(u64::from(user_data));
+            f.u32(dword);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -546,9 +558,49 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(8);
         any = true;
     }
+    any |= feed_water(h, &mut f);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+// CS_TemporalResolve2_Water uses two five-tap searches when its depth-guided
+// samples fail. Only these ten radiance loads omit the producers' ray-ID check.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+fn feed_water(hash: u64, f: &mut Feed) -> bool {
+    if hash != WATER_RESOLVE { return false; }
+    f.u64(9);
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::{WATER_RESOLVE, water_fallback_load};
+
+    #[test]
+    fn only_guard_the_fallback_taps() {
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12244)); // first search
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12594)); // second search
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc)); // depth-guided tap
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8)); // history input
+        assert!(!water_fallback_load(0, 0x12244));
+        let mut f = super::Feed(blake3::Hasher::new());
+        let empty = f.0.finalize();
+        assert!(!super::feed_water(0, &mut f));
+        assert_eq!(f.0.finalize(), empty);
+        assert!(super::feed_water(WATER_RESOLVE, &mut f));
+        assert_ne!(f.0.finalize(), empty);
+    }
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -594,6 +646,43 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+    /// twice only the first entry would be read, and a list that names one twice holds a copy
+    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+    /// depend on the order.
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 12] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
         }
     }
 }

@@ -28,8 +28,8 @@ class Play(TempHome):
 
     def test_a_run_writes_its_folder_and_exit_line(self):
         core, name = self.core()
-        core.store.set_many({}, extra="FAKE_EXIT=3 FAKE_SHOW=VICTORY_AMBIENT")
-        core.store.set("VICTORY_AMBIENT", "1")
+        core.store.set_many({}, extra="FAKE_EXIT=3 FAKE_SHOW=VICTORY_DSP_GAIN")
+        core.store.set("VICTORY_DSP_GAIN", "1")
         rec = core.play()
         d = rec.log.parent
         self.assertTrue(d.name.startswith("victory-world-") and len(d.name) == len("victory-world-") + 6)
@@ -37,12 +37,12 @@ class Play(TempHome):
         self.assertTrue((d / "frames").is_dir())
         self.assertTrue(self.ended(core, rec))
         log = rec.log.read_text()
-        self.assertIn("env VICTORY_AMBIENT=1", log)
+        self.assertIn("env VICTORY_DSP_GAIN=1", log)
         self.assertTrue(log.endswith("exit 3\n"))
         env = (d / "run.env").read_text()
-        self.assertIn("# differs: VICTORY_AMBIENT=1", env)
-        self.assertIn(f"VICTORY_CAPTURE={d}/frames", env)
-        self.assertEqual(history.parse_run_env(d / "run.env")[0], "VICTORY_AMBIENT=1    [settings file]")
+        self.assertIn("# differs: VICTORY_DSP_GAIN=1", env)
+        self.assertIn(f"LARP_CAPTURE={d}/frames", env)
+        self.assertEqual(history.parse_run_env(d / "run.env")[0], "VICTORY_DSP_GAIN=1    [settings file]")
         run = history.load_run(d, core.cache)
         self.assertEqual(run.exit, 3)
         self.assertEqual(run.summary["world"]["median"], 10.5)
@@ -144,15 +144,15 @@ class Check(TempHome):
         self.fake_game()
         script = self.root / "check.sh"
         script.write_text('#!/bin/sh\necho "args $*"\n'
-                          'echo "wl=${WAYLAND_DISPLAY:-none} d3d=$NATIV64_D3D12 run=$NATIV64_RUN host=$NATIV64_VICTORY_HOST"\n'
+                          'echo "wl=${WAYLAND_DISPLAY:-none} d3d=$NATIV64_D3D12 run=$NATIV64_RUN"\n'
                           'exit 4\n')
         script.chmod(0o755)
         r = Runner(self.paths, check_command=[str(script), "--check"])
-        engine = {"NATIV64_RUN": "/b/nativ64-run", "NATIV64_D3D12": "larp", "NATIV64_VICTORY_HOST": "larp"}
+        engine = {"NATIV64_RUN": "/b/nativ64-run", "NATIV64_D3D12": "larp"}
         code, out = r.check(engine, {"WAYLAND_DISPLAY": "wayland-0", "PATH": os.environ["PATH"]})
         self.assertEqual(code, 4)
         self.assertIn("args --check", out)
-        self.assertIn("wl=none d3d=larp run=/b/nativ64-run host=larp", out)
+        self.assertIn("wl=none d3d=larp run=/b/nativ64-run", out)
 
     def test_the_check_takes_the_chosen_engines_binary(self):
         """Core.check: the larp binary by default; a missing one is code -1 with the build command."""
@@ -164,10 +164,19 @@ class Check(TempHome):
         self.fake_repo()
         code, out = core.check({"PATH": os.environ["PATH"]})
         self.assertEqual(code, -1)
-        self.assertIn("--features larp", out)
+        self.assertIn("  ./build.sh", out.splitlines())
         binary = self.fake_larp_binary()
         code, out = core.check({"PATH": os.environ["PATH"]})
         self.assertEqual((code, out.strip()), (0, f"run={binary} d3d=larp"))
+
+    def test_check_honors_an_explicitly_unset_renderer(self):
+        self.fake_repo()
+        self.fake_larp_binary()
+        self.fake_game()
+        runner = Runner(self.paths, check_command=["/bin/sh", "-c", 'test -z "${NATIV64_D3D12+x}"'])
+        core = Core(self.paths, runner=runner)
+        core.store.set_many({}, extra="-u NATIV64_D3D12")
+        self.assertEqual(core.check({"NATIV64_D3D12": "victory"}), (0, ""))
 
     def test_default_check_command_is_run_native_check(self):
         r = Runner(self.paths)

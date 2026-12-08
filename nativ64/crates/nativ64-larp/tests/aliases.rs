@@ -1,4 +1,4 @@
-//! A copy of nativ64-victory's test, against this crate's glue.
+//! A copy of the earlier integration's test, against this crate's glue.
 //!
 //! `GetWriteWatch` of physical pages mapped at several addresses, with `glue`'s page observer
 //! and hooks in place as in a run (no title needed): a write through any view of a page is

@@ -23,6 +23,12 @@
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
 
+#ifdef __linux__
+#include <time.h>
+#else
+#include <chrono>
+#endif
+
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
@@ -97,9 +103,11 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, ID3D12Heap** heap, UINT64* offset) {
     *texture = nullptr;
     *how = 0;
+    *heap = nullptr;
+    *offset = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
@@ -122,8 +130,15 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     if (FAILED(hr)) return hr;
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    ID3D12Heap* const block = piece->GetHeap();
+    const UINT64 at = piece->GetOffset();
+    hr = device->CreatePlacedResource(block, at, desc, state, nullptr, IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    // Alive while the texture is (its piece holds the heap).
+    if (SUCCEEDED(hr)) {
+        *heap = block;
+        *offset = at;
+    }
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
     if (FAILED(hr) && *texture) {
@@ -138,10 +153,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
-// device said it places on 4 KiB and then does not is placed at the default alignment.
+// device said it places on 4 KiB and then does not is placed at the default alignment. `heap` is
+// the heap the texture is placed in, not counted: alive while the texture is; `offset` is where
+// in it.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           UINT64* bytes, UINT32* how, UINT64* saved, ID3D12Heap** heap,
+                                           UINT64* offset) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -151,7 +169,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, heap, offset))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -159,7 +177,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, heap, offset);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -182,4 +200,23 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// The references to `object` (`crate::heaphold`: a heap whose only one is the layer's own was let go
+// by the allocator). Called on an object the caller holds a reference to.
+extern "C" ULONG larp_d3d12ma_references(IUnknown* object) {
+    object->AddRef();
+    return object->Release();
+}
+
+// Match the native vkd3d VA tracker's CLOCK_MONOTONIC_RAW epoch and rate.
+extern "C" UINT64 larp_d3d12ma_monotonic_ns() {
+#ifdef __linux__
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &time) != 0) return 0;
+    return (UINT64)time.tv_sec * 1000000000 + time.tv_nsec;
+#else
+    return (UINT64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }

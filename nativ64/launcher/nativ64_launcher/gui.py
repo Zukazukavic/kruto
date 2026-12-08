@@ -13,11 +13,13 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import checksums, engine, history, saves
+from . import WINDOW_TITLE, checksums, history, saves
 from . import prepare as prep
 from .core import Core
 from .paths import mask_user
 from .runs import RunError, RunRecord
+
+README = Path(__file__).resolve().parents[3] / "README.md"
 
 TAIL_START = 512 << 10  # bytes of an existing log read when following it
 TAIL_MOST = 4 << 20  # most bytes read a tick; beyond, jump ahead
@@ -105,6 +107,7 @@ class SettingsPage(QtWidgets.QWidget):
                 if s.experiment:
                     name += ' <span style="color:#b25d00">experiment</span>'
                 title = Label(f"<b>{name}</b>")
+                title.setWordWrap(True)
                 text = s.description
                 if s.apply == "card":
                     text += " On this computer: " + ", ".join(
@@ -117,9 +120,8 @@ class SettingsPage(QtWidgets.QWidget):
                 combo.setMinimumWidth(200)
                 combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
                 where = "victory-settings.txt" if s.in_victory_file else "the launcher's settings"
-                tip = f"{s.var or s.id}: stored in {where}"
-                for w in (title, desc, combo):
-                    w.setToolTip(tip)
+                for widget in (title, desc, combo):
+                    widget.setToolTip(f"{s.var or s.id}: stored in {where}")
                 combo.currentIndexChanged.connect(lambda _i, sid=s.id: self._picked(sid))
                 if s.free:
                     # a value may be typed in; it is stored when the typing ends
@@ -180,7 +182,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.diff.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
         rv.addWidget(self.diff, 1)
         files = Label(
-            f"VICTORY_* choices: {core.paths.victory_settings}\n(the in-game F1 menu writes there too)\n"
+            f"VICTORY_* choices: {core.paths.victory_settings}\n"
             f"Other choices: {core.paths.own_settings}")
         files.setWordWrap(True)
         files.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
@@ -458,10 +460,7 @@ class RunPage(QtWidgets.QWidget):
 
 
 class PreparePage(QtWidgets.QWidget):
-    ABOUT = ("Prepare translates the game's shaders and makes the pipelines earlier runs used, "
-             "so that the first run of a new build stutters less. It does not start the game.")
-    CHOICES = (("used", "Those earlier runs used (default)"), ("all", "Every one the book holds (hours)"),
-               ("none", "None: shaders only"))
+    ABOUT = "Prepare translates shaders without starting the game. Pipelines are built during play."
 
     def __init__(self, core: Core):
         super().__init__()
@@ -470,14 +469,10 @@ class PreparePage(QtWidgets.QWidget):
         self.progress_state = prep.Progress()
         about = Label(self.ABOUT)
         about.setWordWrap(True)
-        self.pipelines = QtWidgets.QComboBox()
-        for value, label in self.CHOICES:
-            self.pipelines.addItem(label, value)
         self.last = Label("")
         self.last.setWordWrap(True)
         self.last.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form = QtWidgets.QFormLayout()
-        form.addRow("<b>Pipelines</b>", self.pipelines)
         form.addRow("<b>Last prepare</b>", self.last)
         self.why = Label("")
         self.why.setWordWrap(True)
@@ -530,8 +525,7 @@ class PreparePage(QtWidgets.QWidget):
         else:
             stale = ""
         self.last.setText(f"{at}{stale}: {st.get('shaders_translated', '0')} shaders translated, "
-                          f"{st.get('shaders_there', '0')} already there; {st.get('pipelines_made', '0')} pipelines made "
-                          f"({st.get('pipelines', '?')}), {st.get('seconds', '?')} s")
+                          f"{st.get('shaders_there', '0')} already there, {st.get('seconds', '?')} s")
 
     def follow(self) -> bool:
         """Reads the prepare's log again if it changed; whether it did."""
@@ -555,17 +549,15 @@ class PreparePage(QtWidgets.QWidget):
         self.status.setText(p.status())
         return True
 
-    def update_state(self, preparing: bool, run_up: bool, skipped: str | None = None) -> None:
-        """`skipped`: why the chosen engine has no prepare (Prepare is then off)."""
-        self.start_btn.setEnabled(not preparing and not run_up and not skipped)
+    def update_state(self, preparing: bool, run_up: bool) -> None:
+        self.start_btn.setEnabled(not preparing and not run_up)
         self.stop_btn.setEnabled(preparing)
-        self.pipelines.setEnabled(not preparing and not skipped)
         if run_up:
             self.why.setText("A run is up: Prepare is off until it ends.")
         elif preparing:
             self.why.setText("A prepare is running: Play is off until it ends.")
         else:
-            self.why.setText(skipped or "")
+            self.why.setText("")
 
 
 # History
@@ -903,6 +895,20 @@ class FilesPage(QtWidgets.QWidget):
 # The window
 
 
+class HelpPage(QtWidgets.QWidget):
+    def __init__(self):
+        super().__init__()
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(QtWidgets.QLabel(WINDOW_TITLE))
+        layout.addWidget(QtWidgets.QLabel("Runs an Xbox Series title natively on Linux without Wine or Proton."))
+        layout.addWidget(QtWidgets.QLabel("Host library and loader: MIT or Apache-2.0; larp: GPL-3.0-or-later."))
+        link = QtWidgets.QLabel('<a href="README.md">Read the guide</a>')
+        link.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        link.linkActivated.connect(lambda url: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(README))))
+        layout.addWidget(link)
+        layout.addStretch()
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, core: Core):
         super().__init__()
@@ -914,7 +920,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.term_sent = False
         self.checking = False
         self.message = "No run up."
-        self.setWindowTitle("nativ64 launcher")
+        self.setWindowTitle(WINDOW_TITLE)
         self.resize(1180, 820)
 
         self.settings = SettingsPage(core)
@@ -924,22 +930,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.prepare_page.start_btn.clicked.connect(self.prepare)
         self.prepare_page.stop_btn.clicked.connect(self.stop_prepare)
         self.history = HistoryPage(core, self.bridge, self.running_dir)
-        self.engine_lines: list[str] | None = None  # Native Vulkan, larp: what the Run page says about it
-        self.prepare_skip: str | None = None
-        self.settings.changed.connect(self.engine_changed)
-        self.engine_changed()
+        self.settings.changed.connect(self.settings_changed)
+        self.settings_changed()
         self.saves = SavesPage(core, self.run_up)
         self.files = FilesPage(core, self.bridge)
         self.tabs = QtWidgets.QTabWidget()
         for page, name in ((self.settings, "Settings"), (self.run_page, "Run"), (self.prepare_page, "Prepare"),
                            (self.history, "History"),
-                           (self.saves, "Saves"), (self.files, "Files")):
+                           (self.saves, "Saves"), (self.files, "Files"), (HelpPage(), "Help")):
             self.tabs.addTab(page, name)
 
         self.state = Label("")
         self.state.setWordWrap(True)
         self.check_btn = QtWidgets.QPushButton("Check")
-        self.check_btn.setToolTip("run-native.sh --check: the windowless import check, with the chosen engine's binary")
+        self.check_btn.setToolTip("run-native.sh --check: the windowless import check, with the larp binary")
         self.play_btn = QtWidgets.QPushButton("Play")
         self.stop_btn = QtWidgets.QPushButton("Stop")
         f = self.play_btn.font()
@@ -969,16 +973,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tick()
         self.history.reload()
 
-    def engine_changed(self) -> None:
-        """What the chosen engine changes on the Run and Prepare pages (read when a setting changes)."""
-        c = self.core.compose()
-        self.prepare_skip = engine.prepare_skipped(c)
-        if engine.vulkan(c):
-            self.engine_lines = (["Native Vulkan engine (experimental): it has not shown a frame of this title yet."]
-                                 + engine.warnings(c))
-        else:
-            self.engine_lines = engine.warnings(c) or None  # larp; the AMD card with any engine
-        self.prepare_page.show_stamp()  # the stamp of the chosen engine's cache
+    def settings_changed(self) -> None:
+        self.run_warnings = self.core.compose().warnings
+        self.prepare_page.show_stamp()
 
     def running_dir(self) -> str | None:
         return self.rec.dir if self.rec and self.core.runner.running(self.rec) else None
@@ -1032,9 +1029,9 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.state.setText(self.message)
         run_up = running or bool(others)
-        self.prepare_page.update_state(preparing, run_up, self.prepare_skip)
-        lines = list(self.engine_lines or [])
-        if not self.prepare_skip and not preparing and self.core.preparer.unprepared():
+        self.prepare_page.update_state(preparing, run_up)
+        lines = list(self.run_warnings)
+        if not preparing and self.core.preparer.unprepared():
             lines.append(prep.HINT_CARD if self.core.preparer.other_card() else prep.HINT)
         hint = "\n".join(lines)
         self.run_page.hint.setText(hint)
@@ -1066,10 +1063,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def prepare(self) -> None:
         self.settings._extra_done()
         try:
-            self.core.prepare(self.prepare_page.pipelines.currentData())
-        except prep.PrepareSkipped as e:
-            self.prepare_page.status.setText(str(e))
-            return
+            self.core.prepare()
         except prep.PrepareError as e:
             QtWidgets.QMessageBox.warning(self, "Not started", mask_user(str(e)))
             return

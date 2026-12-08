@@ -1,5 +1,5 @@
 //! The fault handler order of a `larp` run (see `glue`'s module text; a copy of
-//! nativ64-victory's test): nativ64's handlers first, then `glue::install` puts the win32-linux
+//! the earlier integration's test): nativ64's handlers first, then `glue::install` puts the win32-linux
 //! shim's on top. Each case runs in a child process (the outcomes end processes) and checks:
 //! - `guarded`: a write from guest code to a page a vectored handler guards (as larp-gpu's
 //!   write guards do) is resumed by that handler, and a write from host code too;

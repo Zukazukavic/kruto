@@ -52,9 +52,9 @@ class Summary(TempHome):
 
     def test_play_run_formats(self):
         d = self.run_dir(env="# play-run.sh A=1 B=2\n# extra: A=1 B=2\n# menu file /x/victory-settings.txt:"
-                             " VICTORY_AMBIENT=1 unset: -u VICTORY_DLSS_PRESET -u VICTORY_X\n")
+                             " VICTORY_DSP_GAIN=1 unset: -u VICTORY_DLSS_PRESET -u VICTORY_X\n")
         self.assertEqual(history.parse_run_env(d / "run.env"),
-                         ["A=1", "B=2", "VICTORY_AMBIENT=1    [settings file]",
+                         ["A=1", "B=2", "VICTORY_DSP_GAIN=1    [settings file]",
                           "-u VICTORY_DLSS_PRESET    [settings file]", "-u VICTORY_X    [settings file]"])
         d2 = self.run_dir("victory-world-b", env="# play-run.sh \n# extra: \n# menu file /x/s.txt: (no settings)\n")
         self.assertEqual(history.parse_run_env(d2 / "run.env"), [])
@@ -62,6 +62,14 @@ class Summary(TempHome):
         self.assertEqual(history.parse_run_env(d3 / "run.env"), [])
         d4 = self.run_dir("victory-world-d")
         self.assertIsNone(history.parse_run_env(d4 / "run.env"))
+
+    def test_retired_engine_run_keeps_its_recorded_settings(self):
+        setting = "RETIRED_SETTING=legacy    [launcher]"
+        folder = self.run_dir(env=f"# nativ64-launcher run\n# engine: Legacy renderer\n# differs: {setting}\n")
+        cache = history.Cache(self.root / "history.json")
+        runs = history.load_all(self.paths.state, cache)
+        self.assertEqual([r.dir for r in runs], [folder])
+        self.assertEqual(history.load_run(folder, cache).differs, [setting])
 
     def test_launcher_format(self):
         d = self.run_dir(env="# nativ64-launcher run\n# started x\n# differs: A=1    [extra]\n"

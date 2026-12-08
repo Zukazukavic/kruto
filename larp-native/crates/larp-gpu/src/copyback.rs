@@ -72,6 +72,62 @@ pub(crate) fn writes(state: u32) -> bool {
 /// sent in that frame: counted once the submission has run ([`ran`]).
 pub(crate) struct Back(Arc<buffers::Kept>, u64);
 
+/// Explicit CPU mirror of a size qword in otherwise GPU-owned staging: the bytes
+/// `[from, to)` of it that a submission's card writes changed. Keep the
+/// destination generation, not merely its guest address or the query that wrote it.
+pub(crate) type StagingPiece = (Arc<crate::shadow::Shadow>, u64, u64);
+
+pub(crate) struct StagingBack {
+    pieces: Vec<StagingPiece>,
+    buffer: ID3D12Resource,
+}
+
+impl StagingBack {
+    /// What the executions of `runs` hand back of staging memory
+    /// (`HostList::stage_outputs`), if anything. With something to hand
+    /// back and no buffer for it there is no going on: the title would read
+    /// what was there before.
+    fn new(host: &Host, runs: &[&HostList]) -> Option<Self> {
+        let mut pieces: Vec<_> = runs.iter().flat_map(|l| l.staged_pieces()).collect();
+        if pieces.is_empty() { return None; }
+        pieces.sort_unstable_by_key(|(shadow, from, to)| (Arc::as_ptr(shadow), *from, *to));
+        pieces.dedup_by(|(a, f, t), (b, from, to)| f == from && t == to && Arc::ptr_eq(a, b));
+        let bytes: u64 = pieces.iter().map(|(_, from, to)| to - from).sum();
+        let Some(buffer) = host.read_back_buffer(crate::hostmem::Pool::ReadBack, bytes) else {
+            crate::host::fail(format_args!("no read-back buffer for {bytes} bytes of staged sizes: they cannot land"));
+        };
+        Some(Self { pieces, buffer })
+    }
+
+    fn record(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: the submission holds both sides, each source range lies in its copy.
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            let mut at = 0;
+            for (shadow, from, to) in &self.pieces {
+                list.CopyBufferRegion(&self.buffer, at, &shadow.buffer, shadow.offset(*from), to - from);
+                at += to - from;
+            }
+        }
+    }
+
+    pub(crate) fn land(self) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: called after the submission fence, the pieces' bytes mapped in order.
+        unsafe {
+            if self.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                crate::host::fail(format_args!("the read-back buffer of staged sizes did not map: they cannot land"));
+            }
+            let mut at = 0;
+            for (shadow, from, to) in &self.pieces {
+                shadow.land_registered(*from, *to, data.cast::<u8>().add(at));
+                at += (to - from) as usize;
+            }
+            self.buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+    }
+}
+
 // ----- Counts -----
 
 /// Texture Maps seen ([`mapped`]): of a read lock of a texture the host
@@ -230,7 +286,8 @@ pub(crate) fn behind(
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    let staging = StagingBack::new(host, runs);
+    if staging.is_none() && kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
     let frame = crate::frame::current();
@@ -260,12 +317,17 @@ pub(crate) fn behind(
         buffers::record(list, &kept);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
+        if let Some(back) = &staging { back.record(list); }
     });
     let Some(list) = list else {
+        if staging.is_some() {
+            crate::host::fail(format_args!("no host list behind a submission for its staged sizes: they cannot land"));
+        }
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
+    last.defer_staging_back(staging);
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {

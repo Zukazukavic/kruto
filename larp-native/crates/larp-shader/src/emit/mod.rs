@@ -123,13 +123,15 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use lower::{nv_cbuffer_row, precise_rcp, set_host_nvidia, with_original_rows};
+pub use shader::USER_ZERO;
 pub use lower::{
-    bvh_fences_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_uses_wave32, set_host_amd,
+    adapter_limited_to_wave32, set_host_max_wave, set_host_wave_caps, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -539,34 +541,63 @@ enum NoLiveQuads {
     /// Not set, or not readable: every such program on an AMD host under Windows, none on another
     /// (nor under Wine, [`live_quads_host`]).
     ByHost,
-    /// `0`, `off`, `none`.
+    /// `0`, `off`, `none`, `false`, `no`.
     None,
-    /// `1`, `on`, `all`.
+    /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
     All,
-    /// A list of program hashes (16 hex digits each, by commas), in order.
+    /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
 }
 
+/// The words for every program and for none, as `LARP_NO_LIVE_QUADS` takes them (case aside).
+const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
+const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+#[cfg(test)]
 fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
-    let v = value.map(str::trim).unwrap_or_default().to_ascii_lowercase();
-    match v.as_str() {
-        "" => NoLiveQuads::ByHost,
-        "0" | "off" | "none" => NoLiveQuads::None,
-        "1" | "on" | "all" => NoLiveQuads::All,
-        list => {
-            let hash = |h: &str| (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten();
-            let named: Option<Vec<u64>> = list.split(',').map(str::trim).filter(|h| !h.is_empty()).map(hash).collect();
-            match named {
-                Some(mut named) if !named.is_empty() => {
-                    named.sort_unstable();
-                    named.dedup();
-                    NoLiveQuads::Named(named)
-                }
-                // One name that is no hash: as not set, so an AMD host keeps its default.
-                _ => NoLiveQuads::ByHost,
-            }
+    read_no_live_quads(value).0
+}
+
+/// [`NoLiveQuads`] of a `LARP_NO_LIVE_QUADS` value, and the entries of a list that are no
+/// program hash and no word for every program, as written (for the log, [`no_live_quads_unread`]).
+fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    let word = v.to_ascii_lowercase();
+    if word.is_empty() {
+        return (NoLiveQuads::ByHost, Vec::new());
+    }
+    if NO_LIVE_QUADS_NONE.contains(&word.as_str()) {
+        return (NoLiveQuads::None, Vec::new());
+    }
+    if NO_LIVE_QUADS_ALL.contains(&word.as_str()) {
+        return (NoLiveQuads::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if NO_LIVE_QUADS_ALL.contains(&entry.to_ascii_lowercase().as_str()) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
         }
     }
+    let asked = if all {
+        // Every program: the hashes beside it name some of them.
+        NoLiveQuads::All
+    } else if named.is_empty() || !unread.is_empty() {
+        // An entry that is no hash: as not set, so an AMD host keeps its default.
+        NoLiveQuads::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        NoLiveQuads::Named(named)
+    };
+    (asked, unread)
 }
 
 impl NoLiveQuads {
@@ -594,9 +625,19 @@ impl NoLiveQuads {
     }
 }
 
+fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(NoLiveQuads, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+}
+
 fn no_live_quads() -> &'static NoLiveQuads {
-    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
-    ASKED.get_or_init(|| parse_no_live_quads(std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref()))
+    &no_live_quads_read().0
+}
+
+/// The entries of `LARP_NO_LIVE_QUADS` that were not read (no program hash, no word for every
+/// program), as written: for the log, which this crate does not write.
+pub fn no_live_quads_unread() -> &'static [String] {
+    &no_live_quads_read().1
 }
 
 /// `LARP_NO_LIVE_QUADS` as it comes out on this host ([`NoLiveQuads`]), for the translation
@@ -977,16 +1018,25 @@ fn emit_forms(
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
-    // trace programs): right once the wave takes that skip together ([`widen`]; the
-    // lowering has named the skipped blocks).
+    // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
+    // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
+    // blocks).
     let original = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, false);
+            let initial_needs = lower::take_needs();
+            let initial_wide = if initial_needs.is_empty() {
+                Vec::new()
+            } else {
+                lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
+            };
+            let again = widen_with(c, native, p, false, initial_wide);
             match again {
                 Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
+                // rather than no translation)
+                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
             }
         }
         other => other,
@@ -1005,7 +1055,21 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    match emit_program(c, native, &p, &st, &io, &res) {
+        // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
+        // no translation)
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
+            lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
+        }
+        r => r,
+    }
+    .map(|(shader, _)| shader)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
+    pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1030,6 +1094,16 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, per_lane_resources, Vec::new())
+}
+
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    initial_wide: Vec<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -1040,7 +1114,7 @@ fn widen(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
     let per_lane = if per_lane_resources {
         let st = structure::structure(p)?;
         Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
@@ -1080,6 +1154,8 @@ fn widen(
                     });
                 }
             }
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
@@ -1088,6 +1164,8 @@ fn widen(
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
+            #[cfg(test)]
+            WIDENED.set(wide.len());
             return r;
         }
         wide.extend(more);
@@ -1314,9 +1392,18 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    let entries_len = count
+        .checked_mul(32)
+        .ok_or(ShaderError::Malformed("signature element range overflow"))?;
+    let end = base
+        .checked_add(entries_len)
+        .filter(|&end| end <= part.len())
+        .ok_or(ShaderError::Malformed("signature elements out of bounds"))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
+        // The checked range above makes this multiplication and addition safe.
         let at = base + 32 * i;
+        debug_assert!(at + 32 <= end);
         let name_at = u32_at(part, at + 4)? as usize;
         let name = part
             .get(name_at..)
@@ -1402,8 +1489,69 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 }
 
 #[cfg(test)]
+mod signature_tests {
+    use super::signature;
+    use crate::ShaderError;
+
+    #[test]
+    fn accepts_position_and_32_packed_texcoords() {
+        use super::container::{self, SigElement};
+        let position = SigElement {
+            name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 0,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        };
+        let mut elements = vec![position];
+        for i in 0..32 {
+            elements.push(SigElement {
+                name: "TEXCOORD".into(), index: i, kind: 0, comp: 9, interp: 0,
+                row: Some(1 + i / 4), col: (i % 4) as u8, cols: 1, usage: 1, half: false,
+            });
+        }
+        let osg1 = container::signature(&elements, false);
+        let parsed = signature(&osg1).expect("33 elements fit in nine output registers");
+        assert_eq!(parsed.len(), elements.len());
+        for (row, want) in parsed.iter().zip(elements) {
+            assert_eq!((&row.name, row.index, row.row, row.col, row.cols),
+                       (&want.name, want.index, want.row, want.col, want.cols));
+        }
+    }
+
+    #[test]
+    fn rejects_signature_entries_outside_the_part() {
+        let mut part = [0u8; 8];
+        part[0..4].copy_from_slice(&1u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+
+        assert!(matches!(
+            signature(&part),
+            Err(ShaderError::Malformed(
+                "signature elements out of bounds"
+            ))
+        ));
+    }
+
+    #[test]
+    fn parses_a_well_formed_signature_element() {
+        let mut part = [0u8; 49];
+        part[0..4].copy_from_slice(&1u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        part[12..16].copy_from_slice(&40u32.to_le_bytes());
+        part[16..20].copy_from_slice(&0u32.to_le_bytes());
+        part[20..24].copy_from_slice(&0u32.to_le_bytes());
+        part[24..28].copy_from_slice(&1u32.to_le_bytes());
+        part[32] = 1;
+        part[40..49].copy_from_slice(b"TEXCOORD\0");
+
+        let parsed = signature(&part).expect("valid signature");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "TEXCOORD");
+        assert_eq!(parsed[0].cols, 1);
+    }
+}
+
+#[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads};
+    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
@@ -1420,12 +1568,12 @@ mod no_live_quads_tests {
 
     #[test]
     fn off_takes_none_and_all_takes_every_program_whatever_the_host() {
-        for off in ["0", "off", "none", " OFF "] {
+        for off in ["0", "off", "none", " OFF ", "false", "No"] {
             let asked = parse_no_live_quads(Some(off));
             assert_eq!(asked, NoLiveQuads::None, "{off:?}");
             assert!(!asked.takes(true, A) && !asked.takes(false, A));
         }
-        for all in ["1", "on", "all", "All"] {
+        for all in ["1", "on", "all", "All", "true", " YES "] {
             let asked = parse_no_live_quads(Some(all));
             assert_eq!(asked, NoLiveQuads::All, "{all:?}");
             assert!(asked.takes(true, A) && asked.takes(false, A));
@@ -1444,9 +1592,41 @@ mod no_live_quads_tests {
 
     #[test]
     fn a_value_that_is_no_list_of_hashes_is_as_unset() {
-        for bad in ["yes", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ","] {
+        for bad in ["maybe", "c10e7d95", "c10e7d95d8266d2a,xyz", "c10e7d95d8266d2a;43fc2af1f70920f1", ",", "0,c10e7d95d8266d2a"] {
             assert_eq!(parse_no_live_quads(Some(bad)), NoLiveQuads::ByHost, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn hashes_may_be_written_with_0x() {
+        let asked = parse_no_live_quads(Some("0xc10e7d95d8266d2a, 0X43FC2AF1F70920F1"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![B, A]));
+        assert_eq!(parse_no_live_quads(Some("0XC10E7D95D8266D2A")), NoLiveQuads::Named(vec![A]));
+        // Still 16 digits after the prefix.
+        assert_eq!(parse_no_live_quads(Some("0xc10e7d95")), NoLiveQuads::ByHost);
+        assert_eq!(parse_no_live_quads(Some("0x0c10e7d95d8266d2a")), NoLiveQuads::ByHost);
+    }
+
+    #[test]
+    fn all_in_a_list_takes_every_program() {
+        for all in ["all,c10e7d95d8266d2a", "c10e7d95d8266d2a, ALL", "yes,0x43fc2af1f70920f1", "all,xyz"] {
+            let asked = parse_no_live_quads(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B));
+        }
+    }
+
+    #[test]
+    fn the_entries_not_read_are_named_as_written() {
+        let read = |value: &str| read_no_live_quads(Some(value)).1;
+        assert_eq!(read("c10e7d95d8266d2a, XYZ ,c10e7d95"), ["XYZ", "c10e7d95"]);
+        assert_eq!(read("all,Junk"), ["Junk"]);
+        assert_eq!(read("0,c10e7d95d8266d2a"), ["0"]);
+        // A word, a list of hashes or nothing leaves nothing unread.
+        for read_all in ["", "0", "true", "all,c10e7d95d8266d2a", "0xc10e7d95d8266d2a,", ","] {
+            assert!(read(read_all).is_empty(), "{read_all:?}");
+        }
+        assert!(read_no_live_quads(None).1.is_empty());
     }
 
     /// The cache's key holds the switch only where it takes a program, and one spelling of
@@ -1463,10 +1643,13 @@ mod no_live_quads_tests {
         assert_eq!(key(None, true).as_deref(), Some("all"));
         assert_eq!(key(Some("ALL"), false), key(None, true));
         assert_eq!(key(Some("1"), true), key(None, true));
+        assert_eq!(key(Some("yes"), false), key(None, true));
+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
         // A list is keyed by its programs, however it is written.
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
         assert_eq!(key(Some(" 43FC2AF1F70920F1 ,c10e7d95d8266d2a, 43fc2af1f70920f1"), false), list);
+        assert_eq!(key(Some("0x43fc2af1f70920f1,0XC10E7D95D8266D2A"), false), list);
         assert_ne!(list, key(Some("all"), true));
         assert_ne!(key(Some("c10e7d95d8266d2a"), true), list);
         // What is keyed takes programs, and what is not keyed takes none.

@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
 use super::{Shader, Translated};
+use super::wait_diag::{self as diag, Bucket};
 use crate::host::host;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -303,7 +304,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -314,6 +317,22 @@ impl GraphicsState {
             .collect()
     }
 }
+
+#[test]
+fn appended_vertex_element_offset_saturates() {
+    for (first, expected) in [(16, 20), (u32::MAX - 1, u32::MAX)] {
+        let mut state = GraphicsState::default();
+        for offset in [first, D3D12_APPEND_ALIGNED_ELEMENT] {
+            state.inputs.push(D3D12_INPUT_ELEMENT_DESC {
+                Format: DXGI_FORMAT_R32_FLOAT,
+                AlignedByteOffset: offset,
+                ..Default::default()
+            });
+        }
+        assert_eq!(state.elements()[1].offset, expected);
+    }
+}
+
 
 /// One input element: vertex buffer slot, byte offset, format.
 #[derive(Debug, Clone, Copy)]
@@ -551,6 +570,17 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+pub(super) static ROW_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> u64 {
+    params.iter().map(|p| match p.ParameterType {
+        // SAFETY: the parameter type selects this union member.
+        D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => u64::from(unsafe { p.Anonymous.Constants.Num32BitValues }),
+        D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+        _ => 2, // root CBV/SRV/UAV
+    }).sum()
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -604,18 +634,24 @@ impl HostPipeline {
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
+        {
+            let _acquire = diag::scope(Bucket::ShaderAcquire);
+            for &(s, _, quad) in &stages {
+                translation(s, quad)?;
+            }
         }
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
+        let plan = diag::scope(Bucket::PlanParams);
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -723,6 +759,7 @@ impl HostPipeline {
                     });
                 }
             }
+            places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
@@ -742,13 +779,25 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        drop(plan);
+        if compute.is_none() && !shaders[0].original_rows && larp_shader::emit::nv_cbuffer_row() == Some(true)
+            && root_cost(&params) > 64 && bound.iter().any(|s| s.translated().host.user_data.iter()
+                .any(|u| u.root == larp_shader::RootType::Other(larp_shader::emit::USER_ZERO)))
+        {
+            ROW_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let original: Vec<_> = shaders.iter().map(|s| s.original()).collect();
+            return Self::new(&original, g, quad);
+        }
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        // Only names the cached blobs from here on.
+        let state_name = diag::scope(Bucket::StateName);
+        root_blob.extend(places);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -766,6 +815,7 @@ impl HostPipeline {
                 ..Default::default()
             };
             let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            drop(state_name);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -775,7 +825,8 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    let desc = with_cached(&desc, cached, |d, c| d.CachedPSO = c);
+                    diag::driver(cached.is_some(), || host.device.CreateComputePipelineState(&*desc))
                 },
             );
             let pso = match made {
@@ -836,6 +887,7 @@ impl HostPipeline {
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
             );
+            drop(state_name);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -940,14 +992,17 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    let desc = with_cached(desc, cached, |d, c| d.CachedPSO = c);
+                    diag::driver(cached.is_some(), || host.device.CreateGraphicsPipelineState(&*desc))
                 },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let blob_name = name(rect_gs.as_ref());
+        drop(state_name);
+        let mut made = make(&desc, &blob_name);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
@@ -958,7 +1013,10 @@ impl HostPipeline {
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            let timer = diag::scope(Bucket::StateName);
+            let blob_name = name(None);
+            drop(timer);
+            made = make(&desc, &blob_name);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1057,7 +1115,7 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
-    kind: &str,
+    kind: &'static str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1077,7 +1135,7 @@ fn stream_pipeline<S>(
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => diag::driver(false, || unsafe { device.CreatePipelineState(&desc) }),
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1090,7 +1148,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                diag::driver(true, || unsafe { device.CreatePipelineState(&desc) })
             }
         },
     )
@@ -1128,6 +1186,7 @@ fn graphics_depth_bounds_pipeline(
         base: Stream,
         gs: Sub<D3D12_SHADER_BYTECODE>,
     }
+    let description = diag::scope(Bucket::StateName);
     let targets = D3D12_RT_FORMAT_ARRAY {
         RTFormats: d.RTVFormats,
         NumRenderTargets: d.NumRenderTargets,
@@ -1149,12 +1208,14 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
+        drop(description);
         stream_pipeline(device, &mut stream, name, "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
+        drop(description);
         stream_pipeline(device, &mut stream, name, "graphics")
     }
 }
@@ -1192,6 +1253,7 @@ fn mesh_pipeline(
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
     }
     let build = |depth: Sub<_>| {
+        let description = diag::scope(Bucket::StateName);
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
@@ -1208,9 +1270,11 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
+        drop(description);
         stream_pipeline(device, &mut stream, name, "mesh")
     };
     if depth_bounds {
+        let description = diag::scope(Bucket::StateName);
         let mut stream = Stream {
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
@@ -1227,6 +1291,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
+        drop(description);
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
@@ -1272,7 +1337,10 @@ fn root_signature(
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+        let timer = diag::scope(Bucket::SerializeRoot);
+        let serialized = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error));
+        drop(timer);
+        if let Err(e) = serialized {
             if let Some(error) = error {
                 let text = std::slice::from_raw_parts(
                     error.GetBufferPointer().cast::<u8>(),
@@ -1285,6 +1353,26 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        diag::root(device, bytes);
+        let timer = diag::scope(Bucket::CreateRoot);
+        let root = device.CreateRootSignature(0, bytes)?;
+        drop(timer);
+        Ok((root, bytes.to_vec()))
     }
+}
+
+#[test]
+fn extra_rounded_row_can_cross_the_graphics_root_budget() {
+    let constants = |n| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: n, ..Default::default() } },
+        ..Default::default()
+    };
+    let mut params = vec![constants(56), constants(4)];
+    for kind in [D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE] {
+        params.push(D3D12_ROOT_PARAMETER1 { ParameterType: kind, ..Default::default() });
+    }
+    assert_eq!(root_cost(&params), 64);
+    params[1] = constants(8);
+    assert_eq!(root_cost(&params), 68);
 }

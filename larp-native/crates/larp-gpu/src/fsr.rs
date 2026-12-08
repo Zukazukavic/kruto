@@ -27,6 +27,9 @@
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
+#[cfg(larp_vk_fsr)]
+mod vulkan;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -101,48 +104,38 @@ const REQUIRED: [usize; 3] = [0, 1, 2];
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-/// `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` (0x20).
+/// FSR's optional automatic exposure adjustment (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
-/// `LARP_FSR_AUTO_EXPOSURE=0`: strips `AUTO_EXPOSURE` when creating the FSR
-/// upscaler context (port of `lobomfz/VIctory-xmem` PR #442: fixes FSR 4 INT8
-/// dark/half-brightness shadows on RDNA 3/4).
-fn without_auto_exposure() -> bool {
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| {
-        let set = std::env::var("LARP_FSR_AUTO_EXPOSURE").unwrap_or_default();
-        match set.trim() {
-            "0" => {
-                tracing::info!("FSR: upscaler auto-exposure disabled (LARP_FSR_AUTO_EXPOSURE=0)");
-                true
-            }
-            "" | "1" => false,
-            other => {
-                tracing::warn!(value = other, "LARP_FSR_AUTO_EXPOSURE ignored: only 0 turns auto-exposure off");
-                false
-            }
-        }
+static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
+static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
     })
 }
 
-/// `LARP_FSR_PRE_EXPOSURE=<value>`: overrides `DispatchUpscale::pre_exposure`
-/// (e.g. `0.25` with `LARP_FSR_AUTO_EXPOSURE=0` for FSR 4 dark-shadow recovery;
-/// port of `lobomfz/VIctory-xmem` PR #442).
-fn pre_exposure_override() -> Option<f32> {
-    static PRE: OnceLock<Option<f32>> = OnceLock::new();
-    *PRE.get_or_init(|| {
-        let set = std::env::var("LARP_FSR_PRE_EXPOSURE").unwrap_or_default();
-        let set = set.trim();
-        if set.is_empty() {
-            return None;
-        }
-        let pre = set.parse::<f32>().ok().filter(|p| p.is_finite() && *p > 0.0);
-        match pre {
-            Some(p) => tracing::info!(pre = p, "FSR: pre-exposure override set (LARP_FSR_PRE_EXPOSURE)"),
-            None => tracing::warn!(value = set, "LARP_FSR_PRE_EXPOSURE ignored: expected finite number > 0"),
-        }
-        pre
+fn without_auto_exposure() -> bool {
+    *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
+        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
     })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn pre_exposure_override() -> Option<f32> {
+    *PRE_EXPOSURE
+        .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
@@ -152,6 +145,16 @@ static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new(
 /// offers an upscaler on the host device. Ok: the line to print; Err: why
 /// it is not used.
 pub fn prepare(library: ffx::Library) -> Result<String, String> {
+    #[cfg(larp_linux_d3d12)]
+    if library == ffx::Library::Amd {
+        if !crate::dlss::wants_native_fsr() {
+            return Err("FSR not requested".into());
+        }
+        #[cfg(larp_vk_fsr)]
+        return vulkan::prepare();
+        #[cfg(not(larp_vk_fsr))]
+        return Err("native FSR not built (set LARP_FSR_SDK and DXC and rebuild)".into());
+    }
     PREPARED[library as usize]
         .get_or_init(|| {
             let line = ffx::prepare(library)?;
@@ -165,6 +168,10 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
 
 /// The runtime can answer: [`prepare`] found it and an upscaler.
 pub fn ready(library: ffx::Library) -> bool {
+    #[cfg(larp_vk_fsr)]
+    if library == ffx::Library::Amd {
+        return vulkan::ready();
+    }
     PREPARED[library as usize].get().is_some_and(Result::is_ok)
 }
 
@@ -174,7 +181,14 @@ static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 /// The version that answers: the one the last context made runs, else the
 /// newest the runtime offers (the one it picks).
 pub fn version(library: ffx::Library) -> Option<String> {
-    let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
+    #[cfg(larp_vk_fsr)]
+    if library == ffx::Library::Amd {
+        return vulkan::ready().then(|| "3.1.6 (Vulkan)".into());
+    }
+    let running = RUNNING[library as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     running.or_else(|| {
         if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
     })
@@ -185,6 +199,8 @@ pub fn version(library: ffx::Library) -> Option<String> {
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
 /// releases its resources at once.
 struct Runtime {
+    #[cfg(larp_vk_fsr)]
+    native: Option<Box<dyn vulkan::ContextBackend>>,
     /// The runtime that made it.
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
@@ -198,7 +214,14 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
+        #[cfg(larp_vk_fsr)]
+        if self.native.is_some() {
+            DESTROYED.fetch_add(1, Relaxed);
+            return;
+        }
+        let Some(api) = ffx::api(self.library) else {
+            return;
+        };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         let result = unsafe { (api.destroy)(context, std::ptr::null()) };
@@ -281,6 +304,32 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
+    #[cfg(larp_vk_fsr)]
+    if library == ffx::Library::Amd {
+        let mut init = title;
+        if without_auto_exposure() {
+            init.flags &= !AUTO_EXPOSURE;
+        }
+        return match vulkan::create(&init) {
+            Ok(feature) => {
+                CREATED.fetch_add(1, Relaxed);
+                (
+                    Context {
+                        runtime: Some(Arc::new(Runtime {
+                            library,
+                            native: Some(feature),
+                            context: Mutex::new(std::ptr::null_mut()),
+                        })),
+                    },
+                    ffx::OK,
+                )
+            }
+            Err(why) => {
+                vulkan::disable(&why);
+                refused(&why, ffx::ERROR)
+            }
+        };
+    }
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
@@ -301,10 +350,6 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                     }
                 })
         });
-    let mut flags = title.flags;
-    if without_auto_exposure() {
-        flags &= !AUTO_EXPOSURE;
-    }
     if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
@@ -315,7 +360,11 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
-        flags,
+        flags: if library == ffx::Library::Amd && without_auto_exposure() {
+            title.flags & !AUTO_EXPOSURE
+        } else {
+            title.flags
+        },
         max_render: title.max_render,
         max_upscale: title.max_upscale,
         message: Some(message as Message),
@@ -339,15 +388,34 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     CREATED.fetch_add(1, Relaxed);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
-        flags = format_args!("{:#x}", title.flags),
+        flags = format_args!("{:#x}", create.flags),
+        title_flags = format_args!("{:#x}", title.flags),
+        auto_exposure = create.flags & AUTO_EXPOSURE != 0,
+        pre_exposure = if library == ffx::Library::Amd {
+            pre_exposure_override()
+        } else {
+            None
+        },
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
         "{name}: the title's upscaler context made"
     );
-    *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    *RUNNING[library as usize]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = running;
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime {
+                library,
+                context: Mutex::new(context),
+                #[cfg(larp_vk_fsr)]
+                native: None,
+            })),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -357,6 +425,10 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let runtime = ctx.runtime.as_ref()?;
+    #[cfg(larp_vk_fsr)]
+    if let Some(native) = &runtime.native {
+        return native.query(desc);
+    }
     let api = ffx::api(runtime.library)?;
     // SAFETY: the title's description, its header first.
     let kind = unsafe { desc.cast::<Header>().read_unaligned() }.kind;
@@ -404,6 +476,15 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// What the card's time in a dispatch of `library`'s upscaler goes under
+/// (`crate::cardzones`).
+pub(crate) fn card_name(library: ffx::Library) -> &'static str {
+    match library {
+        ffx::Library::Amd => "layer: FSR upscaling",
+        ffx::Library::Ditto => "layer: DittoSR upscaling",
+    }
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -417,11 +498,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
+        crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
@@ -441,28 +524,72 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        #[cfg(larp_vk_fsr)]
+        let mut native_inputs = Ok(());
+        #[cfg(larp_vk_fsr)]
+        if runtime.native.is_some() {
+            for i in 0..OUTPUT {
+                if named[i].is_null() {
+                    continue;
+                }
+                if let Some((copy, _)) = crate::resource::host_side(named[i]) {
+                    list.brackets_layout(&copy);
+                }
+                let dxgi = crate::resource::declared_format(named[i]);
+                if crate::vk_interop::requires_srgb_decode(
+                    title.resources[i].description.format,
+                    dxgi,
+                ) {
+                    native_inputs = Err(format!(
+                        "FSR input {i} needs an sRGB sampled view (DXGI {dxgi})"
+                    ));
+                }
+            }
+        }
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
-                };
-            }
+            crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if let Some(pre) = pre_exposure_override() {
-                d.pre_exposure = pre;
+            if runtime.library == ffx::Library::Amd {
+                if let Some(pre_exposure) = pre_exposure_override() {
+                    d.pre_exposure = pre_exposure;
+                }
             }
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            #[cfg(larp_vk_fsr)]
+            if let Some(native) = &runtime.native {
+                result = Some(
+                    match native_inputs.and_then(|()| native.evaluate(list, &host, &mut d)) {
+                        Ok(()) => ffx::OK,
+                        Err(why) => {
+                            vulkan::disable(&why);
+                            ffx::ERROR
+                        }
+                    },
+                );
+            }
+            if result.is_none() {
+                let Some(api) = ffx::api(runtime.library) else {
+                    return;
+                };
+                d.header.next = std::ptr::null_mut();
+                d.command_list = list.list.as_raw();
+                for (i, resource) in d.resources.iter_mut().enumerate() {
+                    let stated = if moved.iter().any(|m| m.0 == i) {
+                        needs(i)
+                    } else {
+                        title.resources[i].state
+                    };
+                    *resource = match host[i] {
+                        Some(h) => ffx::resource(h, stated),
+                        None => ffx::Resource::NONE,
+                    };
+                }
+                let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -484,6 +611,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
             once_failed("dispatching", result);
+            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
         EVALUATED.fetch_add(1, Relaxed);
@@ -508,7 +636,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
+        crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
+    #[cfg(larp_vk_fsr)]
+    if code != ffx::OK && runtime.native.is_some() {
+        vulkan::disable("FSR dispatch recorded no output");
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
     }
@@ -529,4 +662,75 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_pre_exposure, parse_without_auto_exposure};
+
+    #[cfg(larp_linux_d3d12)]
+    #[test]
+    fn masked_native_fsr_reports_unavailable() {
+        // Never open a physical adapter. Isolate the process-lifetime host and
+        // provider state from tests that mock or probe a different provider.
+        const CASE: &str = "LARP_TEST_FSR_MASKED";
+        if std::env::var_os(CASE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fsr::tests::masked_native_fsr_reports_unavailable",
+                ])
+                .env(CASE, "1")
+                .env("VK_DRIVER_FILES", "/dev/null")
+                .env("VKD3D_SHADER_CACHE_PATH", "0")
+                .env("LARP_UPSCALER", "fsr")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let lib = crate::ffx::Library::Amd;
+        let why = super::prepare(lib).unwrap_err();
+        #[cfg(not(larp_vk_fsr))]
+        assert!(why.contains("native FSR not built"), "{why}");
+        #[cfg(all(larp_vk_fsr, not(larp_vk_ngx)))]
+        assert!(
+            why.contains("native FSR unavailable in this build without NGX"),
+            "{why}"
+        );
+        #[cfg(all(larp_vk_fsr, larp_vk_ngx))]
+        assert!(why.contains("no host D3D12 device"), "{why}");
+        assert!(!super::ready(lib));
+        assert_eq!(super::version(lib), None);
+    }
+
+    #[test]
+    fn auto_exposure_override_only_disables_explicitly() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(!parse_without_auto_exposure(Some(" true ")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" off ")));
+        assert!(parse_without_auto_exposure(Some("FALSE")));
+        assert!(parse_without_auto_exposure(Some("no")));
+    }
+
+    #[test]
+    fn pre_exposure_override_accepts_only_positive_finite_floats() {
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0.25")), Some(0.25));
+        assert_eq!(parse_pre_exposure(Some(" 1.0 ")), Some(1.0));
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-0.25")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
 }

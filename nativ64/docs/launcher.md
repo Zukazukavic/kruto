@@ -1,8 +1,7 @@
 # Launcher
 
 The launcher is a small window for picking the title's settings and starting a play run,
-so you do not have to change a setting in game and restart. It has two graphics engines:
-the larp base, the default, and Native Vulkan (see "Graphics engine").
+so you do not have to change a setting in game and restart. It runs larp over vkd3d-proton.
 
 ## Starting it
 
@@ -16,9 +15,7 @@ It needs Python 3.11 or later and PySide6 (Qt 6). It takes the folder that holds
 
 ```toml
 game_dir = "/path/to/game"
-tree = "vk"                   # nativ64/target/<tree>/release/nativ64-run, a Native Vulkan candidate
 # vkd3d_root = "~/.local/state/nativ64-launcher/vkd3d-native"
-# vulkan_run = "/path/to/public-linux-native/vulkan-engine/nativ64/target/vk/release/nativ64-run"
 # card_nvidia = "RTX 5090"    # part of each card's name (see "Graphics card")
 # card_amd = "RX 9070"
 # card_amd_pci = "0000:05:00.0"  # the AMD card's address, if the launcher does not find it
@@ -28,41 +25,39 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `nativ64-launcher.desktop` into `~/.local/share/applications` (or
 `$XDG_DATA_HOME/applications`).
 
+The launcher and game windows both show `nativ64 launcher 1.0.0`. To rename only the game
+window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
+
+The Help tab after Files shows the launcher version, licences and project link.
+
 The same actions work without the window:
 
 | Option | What it does |
 | --- | --- |
+| `--version` | Prints the launcher name and version |
 | `--print-env` | Prints the environment the next run gets (`-u VAR` lines are unset) |
 | `--play` | Starts a run with the current settings and prints its folder |
-| `--prepare` | Runs a prepare with the current settings, prints its lines and returns its exit code (`--pipelines used\|all\|none`, default `used`) |
+| `--prepare` | Runs a prepare with the current settings, prints its lines and returns its exit code |
 | `--stop` | Sends SIGTERM to a prepare if one is up, else to the title of the run the launcher started (`--stop --kill`: SIGKILL) |
 | `--history` | Lists past runs |
 | `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, and `victory-settings.txt` into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
-| `--check` | Runs `run-native.sh --check`, the import check, with the chosen engine's binary. It opens no window |
-| `--engine larp\|vulkan` | Saves the graphics engine, as the Settings page does. Alone it only saves; with another option it saves first |
-| `--card nvidia\|amd` | Saves the graphics card, in the same way |
+| `--check` | Runs `run-native.sh --check`, the import check, with the larp binary. It opens no window |
+| `--card nvidia\|amd` | Saves the card for runs and prepares |
 | `--presets` | Lists the presets, yours and the built-in profiles. Each built-in is marked, with whether it has been played |
-| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. It comes before `--engine` and `--card`, so `--load-preset "larp NVIDIA" --card amd` works |
+| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. It comes before `--card`, so `--load-preset "larp NVIDIA" --card amd` works |
 
 ## Settings page
 
-Each setting has a short description and a list of values. The default value is marked
+Each setting has a description and a list of values. The default value is marked
 "(default)". Settings marked "experiment" have not been tried in the world yet, or are
 being measured one run at a time. You can also type into "Screen" the connector name of a
 screen. The launcher saves it when you press Enter or leave the box.
 
-Seven settings were added on 2026-11-30 after runs showed each of them acting with no fault.
-Three are for sound: XMA voices, Opus decoding on its own thread, and thread priorities. Four
-are for the picture: a view's first level, the texture queue served in turns, a descriptor
-slot read again under its lock, and tables made again after a list is cut. All seven are off
-by default. Each description names the run figure it rests on.
-
 A change is saved as soon as you make it:
 
-- `VICTORY_*` settings go into `~/.local/state/nativ64-launcher/victory-settings.txt`. The
-  in-game F1 menu writes to the same file, so a change made in game shows in the launcher
-  and the other way round. The launcher changes only the line of the setting you changed.
-  Every other line stays as it is, including the F1 menu's `VICTORY_MENU_*` lines.
+- The launcher keeps the DSP and refresh-check settings in
+  `~/.local/state/nativ64-launcher/victory-settings.txt`. It reads those settings and
+  the Win32 shim's library overrides. It leaves retired keys on disk without applying them.
 - Other settings (window mode, the glue's `NATIV64_*` switches, the vkd3d-proton build,
   captures, the hang watcher, the extra line) go into
   `~/.config/nativ64-launcher/settings.json`.
@@ -74,103 +69,87 @@ takes manual input only.
 The box on the right lists what the next run will do differently from the defaults, and
 where each difference comes from. "Back to defaults" resets every setting the launcher
 knows and empties the extra line. It leaves lines it does not know in
-`victory-settings.txt`, and those still show in the box.
+`victory-settings.txt`.
 
 Presets save the current settings under a name. "Load" puts them back. "Delete" removes
 the preset. The launcher keeps presets in `~/.config/nativ64-launcher/presets.json`. The
 list also holds the built-in profiles (see "Built-in profiles").
 
-To add a setting, add one `[[switch]]` entry to `launcher/nativ64_launcher/switches.toml`.
+To add a setting, add one `[[switch]]` entry to `launcher/nativ64_launcher/switches.toml`
+and record its reader in [the settings index](setting-readers.tsv). The index also covers
+the launcher and runner CLI, runtime variables read by the host crates, and the settings
+passed to larp in the built-in profiles. External source locations use `larp-native` at `a2c29b2d` and vkd3d-proton at `71cae09`.
 
 ## Graphics engine
 
-"Graphics engine" is the first setting on the Settings page. It decides how the title's
-Direct3D 12 calls reach the card. There are two choices.
+The launcher sets `NATIV64_D3D12=larp`. Saved settings and presets still load: the launcher
+uses the settings it recognizes and ignores the rest. The runner accepts `larp` or an
+unset `NATIV64_D3D12`. The launcher warns and ignores other assignments in the extra line,
+including an empty value. Passing one directly to the runner exits with status 64. History
+shows old runs as recorded.
 
-- The larp base is the default. It is a later generation of the renderer, over
-  vkd3d-proton. Its choice reads "Direct3D 12 over vkd3d-proton, larp base (experimental)".
-  It sets `NATIV64_VICTORY_HOST=larp`, and the run gets `NATIV64_D3D12=larp`. It was first
-  played on 2026-12-06. See "The larp base" below.
-- Native Vulkan turns the calls into Vulkan directly, without vkd3d-proton. It sets
-  `NATIV64_VICTORY_HOST=vulkan`, and the run gets `NATIV64_D3D12=victory`. It is
-  experimental and has not yet shown a frame of this title.
-
-The old base's Direct3D 12 engine, the default until 2026-12-06, has been removed. A saved
-setting or a preset that still holds it now runs the larp base, and the box of differences
-says so. An extra line that sets `NATIV64_VICTORY_HOST` to anything else stops the run with
-an error.
-
-From the command line, `--engine larp` or `--engine vulkan` saves the choice. The engine is
-saved in presets and shows in the list of differences, like any other setting.
-
-Only a `nativ64-run` built with the `direct-vulkan` feature has the native Vulkan engine.
-Before a Native Vulkan run, the launcher runs `nativ64-run --renderer-hosts` on each place
-below, in order, and uses the first binary that lists `vulkan`:
-
-1. `vulkan_run` in `~/.config/nativ64-launcher/config.toml`
-2. `nativ64/target/<tree>/release/nativ64-run`, with `tree` from `config.toml`
-3. `nativ64/target/vk/release/nativ64-run`
-4. `vk/nativ64/target/vk/release/nativ64-run`, beside the `nativ64` checkout
-
-A `NATIV64_RUN` in the extra line replaces this list, and the launcher checks only that binary.
-If no binary lists `vulkan`, the run does not start. The message names each place and why
-it did not qualify. To build one, run this in `vk/nativ64`:
+The larp binary is `nativ64/target/larp/release/nativ64-run`.
+Build it from the repository root with this command:
 
 ```
-cargo --config crates/nativ64-victory/linux-direct-vulkan.toml build --offline --locked --release \
-  -p nativ64-loader --bin nativ64-run --features victory-diagnostics,direct-vulkan --target-dir target/vk
-```
-
-The run's `run.env` names the engine and the binary in its header. The History page then
-shows `NATIV64_VICTORY_HOST=vulkan` and the binary among the differences.
-
-Native Vulkan has no prepare step. With it chosen, the Prepare button is off and a line on
-the Prepare page says why. `--prepare` prints the same line and exits with 0.
-
-Native Vulkan ignores some settings that only the removed engine honoured: hardware ray
-tracing (`VICTORY_NATIVE_RT`), the ray tracing builder's size answers
-(`VICTORY_BVH_SIZE_ANSWER`), and the two descriptor patches (`VICTORY_PORT_DESCRIPTORS`,
-`VICTORY_PORT_COPIES`). The Settings page no longer offers them, but an older
-`victory-settings.txt` can still set them. The title's own ray tracing (`VICTORY_BVH_BUILDER`)
-has not been tried with this engine. When one of these is on, the box of differences and the
-Run page show a warning, and `--play` prints one on standard error. The run still starts and
-the setting stays as it is.
-
-### The larp base
-
-This engine is experimental. It runs its own binary,
-`nativ64/target/larp/release/nativ64-run`, because the two bases cannot be in one binary.
-Build it in the `nativ64` checkout with this command:
-
-```
-cargo --config crates/nativ64-larp/linux-native-larp.toml build --locked --offline --release \
-  -p nativ64-loader --bin nativ64-run --features larp --target-dir target/larp
+./build.sh
 ```
 
 If the binary is missing, neither the run, the prepare nor the check starts, and the message
-gives this command. A `NATIV64_RUN` in the extra line replaces the binary, as with Native
-Vulkan.
+gives this command. A `NATIV64_RUN` in the extra line overrides the binary for that run.
 
-It keeps its caches apart from the old base's, in
+Its caches are in
 `~/.local/state/nativ64-launcher/larp-cache/`. The translated shaders, the pipelines,
 vkd3d-proton's cache and the driver's cache (`nvidia-glcache`, or `mesa-cache` with the
-AMD card) all go there. Prepare works with this engine (see "Prepare page").
+AMD card) all go there. See "Prepare page" below.
 
 The shader cache's key holds the card (`NATIV64_GPU`) and the translator's `LARP_*`
 switches. The prepare gets the same values as the run. If you change one of them after a
 prepare, the next run translates its shaders again.
 
-The old base's `VICTORY_*` switches do not apply to this base, and none of its title
-patches run. The larp base has hooks of its own in place of seven of them. It still reads a
-few old names, from code it shares with the old base. These are the write watch's
-`NATIV64_VICTORY_*` switches, `VICTORY_REFRESH_CHECK`, `VICTORY_DSP_CONVOLVE` and
-`VICTORY_DSP_GAIN`. The launcher always unsets `VICTORY_XG_CONSOLE_DEFAULTS` for this base.
-The box of differences and the Run page name each switch you set that the larp base
-ignores, and `--play` prints the same lines on standard error. One more line counts the
-switches of the played set and the defaults.
+The launcher unsets `VICTORY_XG_CONSOLE_DEFAULTS` for larp so XG and the renderer use the same texture layout.
 
-The larp base has switches of its own, named `LARP_*`. Examples are `LARP_UPSCALER` (off
-unless set), `LARP_RESOLUTION` and `LARP_LOG`. Set them in the extra line. It keeps its own
+In the Engine group, Upscaler defaults to Off in every built-in profile. Off leaves
+`LARP_UPSCALER` alone. Without an override the game uses its own upscaler. DLSS sets
+`LARP_UPSCALER=dlss` for NVIDIA Super Resolution. FSR 3.1 sets `LARP_UPSCALER=fsr` for
+FidelityFX Super Resolution on either card. Both are experimental. Neither enables frame
+generation. When the run selects DLSS or FSR, the launcher adds `no_descriptor_heap` to
+`VKD3D_CONFIG` and keeps the other flags. This also applies to an inherited upscaler choice.
+
+**Resolution**, just below Upscaler, sets the size the game draws at. Choose 1920x1080,
+2560x1440 or 3840x2160. A smaller size does not shrink every menu or HUD image. Game
+default leaves `LARP_RESOLUTION` alone. Without an override the game picks 3840x2160.
+Window size is separate: it sizes the Wayland window, not the scene.
+
+The Engine settings below Resolution apply only to DLSS and FSR. Default leaves the
+variable alone in every built-in profile. Render scale sets the input size as a fraction
+of the output. At 3840x2160, Performance renders at half size on each side before rounding
+to the 16-pixel grid. Native keeps the output size on that grid. You can also type a scale
+from 0.33 to 1. Sharpening takes a strength from 0 to 1. Without a saved larp setting or
+an environment override, the scale is 0.5 and sharpening is off.
+
+DLSS accepts model presets A through O. Larp asks for M unless you choose another preset.
+NGX default lets the driver pick. DLSS jitter can reverse the game's sampling offsets.
+To use other model folders, type their paths separated by colons in DLSS model search path.
+
+FSR uses the game's exposure settings unless you change them. You can turn off automatic
+exposure or set pre-exposure to a positive number. The Vulkan log records graphics commands
+and resources for either upscaler. Leave it off unless you need to diagnose a rendering problem.
+
+For frame generation on Linux, select DLSS or FSR, choose MVFG under Frame generator,
+and pick a multiplier. At 2x, larp generates one picture between game frames. At 6x it
+generates five. The game still handles input at its own rate. MVFG needs camera data and
+motion vectors from the upscaler. Neither NVIDIA DLSS Frame Generation nor AMD FSR Frame
+Generation is available in this build. NVIDIA Smooth Motion is a separate driver setting
+in Window and overlays.
+
+With MVFG active, you can turn off the copy larp makes before the HUD is drawn. MVFG
+uses the picture with the HUD either way. Generated frame timing normally starts when
+the first generated frame is ready. Choose When the game presents to time from the game's
+frame instead. Leave MVFG rule overrides at Default unless you are comparing how MVFG
+handles motion. To combine flags, type their names with commas, for example `noedge,mvflip`.
+
+Use the extra line for other larp switches such as `LARP_LOG`. The engine keeps its own
 settings in `~/.local/state/nativ64-launcher/larp-settings.ini` and writes that file with
 its defaults at its first run. The launcher does not change that file.
 
@@ -182,8 +161,11 @@ menu. It restores health, moves the wanted level up or down, changes the weather
 clock forward, spawns five vehicles and adds $10,000 or $1,000,000. Each row runs once when
 you press Enter on it. With Cheats off there is no such page and the game's code stays as it is.
 The menu does not mark the save as cheated. The money rows add real cash to the player's
-inventory, and a save keeps it. Only the larp engine reads this setting. With Native Vulkan
-the Run page says that it is ignored.
+inventory, and a save keeps it.
+
+With Cheats on, **Vehicle speed** adds a speedometer to both sizes of larp's F9 panel.
+Choose km/h or mph in Gameplay; the default is Off. A dash means there is no checked
+reading, including on foot or when the vehicle's motion disagrees with its velocity.
 
 The larp base loads the vkd3d-proton build chosen on the Settings page, `prefix-diag2` by
 default. The run's `run.env` names the engine and the binary in its header, and the run
@@ -191,13 +173,8 @@ folder keeps its `victory-world-` name.
 
 ## Graphics card
 
-"Graphics card" comes right after the graphics engine. It decides which card runs the
-title, for the run and for the prepare. NVIDIA is the default, and the card the play runs
-have used. AMD, the Radeon with Mesa's radv driver, was played on 2026-12-01 with the
-Direct3D 12 engine, since removed, and ray tracing off, on an older branch build. It has
-never run with the Vulkan engine or the larp base. With AMD chosen, the box of
-differences, the Run page and `run.env` say what has been played on it, and `--play`
-prints the same line on standard error.
+"Graphics card" decides which card runs the
+title, for the run and for the prepare. NVIDIA is the default. Both cards have been used with larp.
 
 The launcher picks the card by giving `NATIV64_GPU` a part of the card's name. These parts
 are "RTX 5090" for NVIDIA and "RX 9070" for AMD. On another computer, write the names in
@@ -206,8 +183,7 @@ Vulkan name and its name in `pci.ids`. "RX 9070" is, but "RX 9070 XT" is not, be
 `pci.ids` writes "RX 9070/9070 XT". The setting's description shows the names in use. A
 `NATIV64_GPU` in the extra line still wins.
 
-Each card's driver keeps its shader cache in a folder of the title's own, inside the
-engine's cache folder, `larp-cache` for the larp base and `victory-cache` for Native Vulkan.
+Each card's driver keeps its shader cache in a folder of the title's own, inside `larp-cache`.
 NVIDIA's driver uses `nvidia-glcache`. The launcher names it in `__GL_SHADER_DISK_CACHE_PATH`, sets
 `__GL_SHADER_DISK_CACHE_SIZE` to 16 GiB and `__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1`. Mesa's
 driver uses `mesa-cache`. The launcher names it in `MESA_SHADER_CACHE_DIR` and sets
@@ -215,9 +191,9 @@ driver uses `mesa-cache`. The launcher names it in `MESA_SHADER_CACHE_DIR` and s
 title already holds 1.2 GB.
 
 With NVIDIA chosen, the run's environment is the same as before this setting existed. With
-AMD the run gets what the runs of 2026-12-01 used, with both engines:
+AMD the run gets what the runs of 2026-12-01 used:
 
-- `NATIV64_GPU` and `VICTORY_ADAPTER` name the card.
+- `NATIV64_GPU` names the card.
 - `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` name Mesa's radv manifest in
   `/usr/share/vulkan/icd.d`, so the run sees no other Vulkan driver.
 - `VK_LOADER_LAYERS_DISABLE` turns NVIDIA's Vulkan layers off.
@@ -248,32 +224,18 @@ older descriptor path. On radv, the newer path deforms the characters' mouths (r
 and on NVIDIA it drew red lines where floor and wing textures meet (runs oD0HWn, IbIdJt). Both
 larp profiles set it. On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
-`prefix-v32-bigheap` take 2^22 views. They were made for the removed Direct3D 12 engine,
-whose AMD runs faulted after about 50 seconds on the stock builds.
+`prefix-v32-bigheap` take 2^22 views.
 
 ## Built-in profiles
 
-The launcher comes with four named profiles, one for each engine and card: "larp NVIDIA",
-"larp AMD", "Vulkan NVIDIA" and "Vulkan AMD". They are in the preset list, marked
-"(built-in)", and `--presets` lists them too. "Load" works on them as on any preset, and
-what they change shows in the box of differences. Each one's tooltip says what has run with
-it.
-
-- "Vulkan NVIDIA" and "Vulkan AMD" start from the "No ray tracing" values that the removed
-  Direct3D 12 engine played with. Nothing in them is tuned for this engine, which has never
-  drawn a title frame.
-- "larp NVIDIA" and "larp AMD" keep every renderer switch at its default and carry only
-  the console, window, sound, Smooth Motion and capture settings, plus a 60 fps cap
-  (`LARP_FRAME_RATE=60`; the title's own cap on Series X is 30) and every pipeline kept in
-  RAM (`LARP_KEEP_ALL=1`, about 11 GB), so a first draw does not remake its pipeline. Both
-  show larp's frame-rate panel from the start (`LARP_PERF_OVERLAY=1`; F9 hides it) and turn
-  vkd3d-proton's descriptor heap off. "larp AMD" leaves Smooth Motion off. "larp NVIDIA"
-  played 13 minutes on 2026-12-06 at the 30 cap, with a dark picture, red lines where
-  surfaces meet and hitches. "larp AMD" has not been played.
-
-So only "larp NVIDIA" has been played. The two profiles of the removed Direct3D 12 engine,
-"D3D12 NVIDIA" and "D3D12 AMD", went with it. A preset of yours with one of those names
-stays in the list as yours.
+The two play profiles use the same window, audio and renderer settings, including a
+60 fps cap. "larp AMD" selects Mesa and the AMD shader cache. "larp NVIDIA" selects
+the NVIDIA driver cache and enables Smooth Motion. Both disable the vkd3d-proton
+descriptor heap. The "diagnostics" profile starts from the defaults and enables larp
+debug logs and vkd3d-proton fault breadcrumbs. Select the card after loading it. The
+profile changes settings, not binaries. To use diagnostics compiled into larp, build
+with `--features larp-diagnostics --target-dir target/larp-diag` and set `NATIV64_RUN`
+in the extra line to that runner's full path.
 
 A built-in profile cannot be deleted or changed from the launcher. If you save a preset
 under a built-in's name, your preset takes its place in the list. Delete yours and the
@@ -300,18 +262,14 @@ the run again.
 
 The **Run** page shows the state, the time since the start, the latest frame-rate line and
 the last lines of the log. When the run ends it shows the exit code and a one-line summary.
-With the larp base, when its binary has not been prepared since it was built, the page says
-so at the top, under the engine's warnings. With Native Vulkan chosen, the top of the page
-names that engine and its warnings instead. With the AMD card it says that no engine has
-been played on that card.
+The page also says when the larp binary needs a new prepare.
 
 **Stop** sends SIGTERM to the `nativ64-run` of that run only. After that, the button reads
 "Kill (SIGKILL)", and a second click kills the run. The launcher never signals a process it
 did not start.
 
-**Check** runs `run-native.sh --check` without a display, with the chosen engine's binary,
-and shows the result on the Run page. With Native Vulkan it first finds the binary as a run
-does.
+**Check** runs `run-native.sh --check` without a display, with the larp binary,
+and shows the result on the Run page.
 
 The hang watcher waits until loading has begun. If the log then shows no progress for
 20 seconds while the title is up, it writes every thread's stack (with `gdb`) to
@@ -350,11 +308,8 @@ To run it by hand from the game folder, give it a run's environment, for example
 `--print-env` prints:
 
 ```
-NATIV64_D3D12=larp NATIV64_GPU="RTX 5090" nativ64/target/larp/release/nativ64-run --prepare --pipelines none
+NATIV64_D3D12=larp NATIV64_GPU="RTX 5090" nativ64/target/larp/release/nativ64-run --prepare
 ```
-
-Native Vulkan has no prepare. The old base's Direct3D 12 engine had one that also made its
-host pipelines; it went with that engine.
 
 ## History page
 
@@ -364,8 +319,7 @@ minimum and quartiles, whether a save was written, and what differed from the de
 
 A world frame is a frame-rate line with more than 500 draws. The front end is every
 frame-rate line before the first world frame. "unknown" in the last column means the folder
-has no `run.env`. Runs started by the old `play-run.sh` script, removed with the Direct3D 12
-engine, have that script's older `run.env` format, which the page also reads.
+has no `run.env`. Runs started by the old `play-run.sh` script have that script's older `run.env` format, which the page also reads.
 
 The launcher reads the logs in the background. It caches each run's summary in
 `~/.local/state/nativ64-launcher/launcher/history-cache.json` and reads a log again only
@@ -413,14 +367,13 @@ read those. Mask a log file yourself before you send it, for example with
 
 | Path | What it holds |
 | --- | --- |
-| `~/.local/state/nativ64-launcher/victory-settings.txt` | `VICTORY_*` settings, shared with the F1 menu |
+| `~/.local/state/nativ64-launcher/victory-settings.txt` | DSP and refresh-check settings, plus lines kept from older installs |
 | `~/.config/nativ64-launcher/settings.json` | The launcher's other settings |
 | `~/.config/nativ64-launcher/presets.json` | Presets |
-| `~/.config/nativ64-launcher/config.toml` | Optional: game folder, a host build for Native Vulkan, vkd3d-proton folder, Native Vulkan binary, card names, the AMD card's address |
+| `~/.config/nativ64-launcher/config.toml` | Optional: game folder, vkd3d-proton folder, card names, the AMD card's address |
 | `~/.local/state/nativ64-launcher/victory-world-*/` | One folder per run |
 | `~/.local/state/nativ64-launcher/launcher/` | The current run, the current prepare and its log (`prepare.log`, the one before in `prepare.log.1`), and the history cache |
 | `~/.local/state/nativ64-launcher/larp-cache/` | The larp base's caches, the driver's cache (`nvidia-glcache` or `mesa-cache`); `prepare.lock`, `prepare-stamp.txt` and `prepare-card.txt` |
-| `~/.local/state/nativ64-launcher/victory-cache/` | The same for Native Vulkan, which has no prepare |
 | `~/.local/state/nativ64-launcher/larp-settings.ini` | The larp base's own settings |
 | `~/.local/share/nativ64/backups/` | Save backups |
 

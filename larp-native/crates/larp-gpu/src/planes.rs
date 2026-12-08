@@ -11,15 +11,19 @@
 //! console's display lays them over each other.
 //!
 //! Here the window's back buffer is the screen: every plane is drawn over
-//! all of it, stretched if it is of another size, in the order the title
-//! gives them, the first as it is and each later one blended over what is
-//! there by its alpha. The blend takes the plane's colours as already
+//! all of it, stretched if it is of another size, the base plane as it is
+//! and each other one, in the order the title gives them, blended over what
+//! is there by its alpha. The blend takes the plane's colours as already
 //! weighted by its alpha (one, one minus alpha): that is what blending
 //! interface elements into a cleared target leaves in it.
 //!
+//! The base is the first plane, except under an HDR output mode with two
+//! planes: there `frame_end` gives the interface first (sRGB, 8 bits) and
+//! the scene second (HDR10 colour space, 10 bits), and the scene is the
+//! base, the interface blended over it (`queue::base_plane`).
+//!
 //! Not read in the title: the blend its own one-plane path uses for the
-//! same picture, and the order under an HDR output mode, where `frame_end`
-//! gives the interface first (the layer reports no such mode).
+//! same picture.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -57,27 +61,36 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 to709(float3 n) {
+    return float3(1.660491*n.r - 0.587641*n.g - 0.072850*n.b,
+                 -0.124550*n.r + 1.132900*n.g - 0.008350*n.b,
+                 -0.018151*n.r - 0.100579*n.g + 1.118730*n.b);
+}
+float3 to2020(float3 n) {
+    return float3(0.6274039*n.r + 0.3292830*n.g + 0.0433131*n.b,
+                  0.0690973*n.r + 0.9195404*n.g + 0.0113623*n.b,
+                  0.0163914*n.r + 0.0880133*n.g + 0.8955953*n.b);
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
-    if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
+    uint src = flags & 3u, dst = (flags >> 2u) & 3u;
+    if (src == 3u || (src == dst && exposure_mul == 1.0)) return col;
+    // Convert straight colour, then restore coverage for ONE/INV_SRC_ALPHA.
+    bool premultiplied = (flags & 16u) != 0u;
+    if (premultiplied) {
+        if (col.a <= 0.0) return float4(0, 0, 0, 0);
+        col.rgb /= col.a;
     }
-    if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
-        } else {
-            float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
-            col.rgb = pow(saturate(lin), 1.0 / 2.2);
-        }
-    }
+    // Work in nits. Only change primaries at a 709/2020 boundary. scRGB
+    // preserves negative and above-white channels and defines 1.0 as 80 nits.
+    float3 n = src == 1u ? pq_to_linear(col.rgb) : src == 2u ? col.rgb * 80.0
+                         : pow(saturate(col.rgb), 2.2) * paper_white_nits;
+    n *= exposure_mul;
+    if (src == 1u && dst != 1u) n = to709(n);
+    if (src != 1u && dst == 1u) n = to2020(n);
+    col.rgb = dst == 1u ? linear_to_pq(n) : dst == 2u ? n / 80.0
+                        : pow(saturate(n / paper_white_nits), 1.0 / 2.2);
+    if (premultiplied) col.rgb *= col.a;
     return col;
 }
 "#;
@@ -117,6 +130,55 @@ pub fn exposure_status() -> String {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
+// A slot is reserved before writing its descriptor. Until the caller supplies
+// completion proof, even another recording on the same thread cannot take it.
+#[derive(Clone)]
+enum Slot { Recording, Flight(u64), Fence(ID3D12Fence, u64) }
+static SLOTS: Mutex<[Slot; VIEWS as usize]> = Mutex::new([const { Slot::Flight(0) }; VIEWS as usize]);
+
+#[derive(Clone, Copy)]
+pub(crate) struct ViewSlot(u32);
+
+#[derive(Default)]
+pub(crate) struct Views(u64);
+impl Views {
+    pub(crate) fn reserve(&mut self) -> Option<ViewSlot> {
+        let finished = crate::host::finished();
+        let mut slots = SLOTS.lock().unwrap();
+        let Some(i) = slots.iter().position(|slot| match slot {
+            Slot::Recording => false,
+            Slot::Flight(n) => *n <= finished,
+            Slot::Fence(f, n) => unsafe { f.GetCompletedValue() >= *n },
+        }) else {
+            static MISSED: AtomicU32 = AtomicU32::new(0);
+            let n = MISSED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if n.is_power_of_two() { tracing::warn!(skipped = n, "present: all plane descriptors in use; skipping draw"); }
+            return None;
+        };
+        slots[i] = Slot::Recording;
+        self.0 |= 1 << i;
+        Some(ViewSlot(i as u32))
+    }
+
+    /// Preparation failed before the descriptor was ever named by a draw.
+    pub(crate) fn cancel(&mut self, slot: ViewSlot) {
+        self.0 &= !(1 << slot.0);
+        SLOTS.lock().unwrap()[slot.0 as usize] = Slot::Flight(0);
+    }
+
+    fn stamp(self, proof: Slot) {
+        if self.0 == 0 { return; }
+        let mut slots = SLOTS.lock().unwrap();
+        let mut used = self.0;
+        while used != 0 {
+            slots[used.trailing_zeros() as usize] = proof.clone();
+            used &= used - 1;
+        }
+    }
+    pub(crate) fn flight(self, number: u64) { self.stamp(Slot::Flight(number)); }
+    pub(crate) fn fenced(self, fence: &ID3D12Fence, value: u64) { self.stamp(Slot::Fence(fence.clone(), value)); }
+}
+
 /// What the planes are drawn with: the heap of their views, the root
 /// signature, and a pipeline for each back buffer format, blending or not
 /// (`None`: the host refused).
@@ -125,7 +187,6 @@ struct Pass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
 }
@@ -216,7 +277,6 @@ impl Pass {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
                 root,
                 made: Mutex::default(),
             })
@@ -335,6 +395,25 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// The shader receives the actual source and destination encodings, including
+/// for unscaled draws on matching formats. Code 3 means pass the samples through.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Transfer(u32);
+
+impl Transfer {
+    pub(crate) fn for_plane(space: u32, target: crate::hdr::Encoding) -> Self {
+        let Some(source) = crate::hdr::Encoding::from_dxgi(DXGI_COLOR_SPACE_TYPE(space as i32)) else {
+            static UNKNOWN: AtomicU32 = AtomicU32::new(0);
+            let count = UNKNOWN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            if count.is_power_of_two() { tracing::warn!(space, count, "present: unknown plane colour space; passing samples through"); }
+            return Self(15);
+        };
+        Self(source as u32 | ((target as u32) << 2))
+    }
+
+    pub(crate) fn converts(self) -> bool { self.0 & 3 != self.0 >> 2 }
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -344,10 +423,12 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    transfer: Transfer,
+    slot: Option<ViewSlot>,
 ) -> bool {
+    let Some(ViewSlot(slot)) = slot else { return false };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -368,17 +449,9 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), transfer.0 | (u32::from(blend) << 4)];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {

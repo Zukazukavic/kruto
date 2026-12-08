@@ -432,7 +432,7 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    made: once_cell::sync::OnceCell<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -512,7 +512,7 @@ impl Hosted {
         Some(Hosted {
             desc,
             title: shape.desc,
-            made: OnceLock::new(),
+            made: Default::default(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -573,42 +573,64 @@ impl Hosted {
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
-            .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
-                };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
-                Some((texture, bytes))
-            })
+            .get_or_init(|| self.allocate_on_demand(by))
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Speculation may happen earlier under different memory pressure. Share
+    /// successful initialization with all demand paths; unlike `texture`,
+    /// leave the cell empty on failure so a later demand can still succeed.
+    pub(crate) fn try_precreate(&self) {
+        let _ = crate::texheap::prepare(&self.made, || {
+            crate::mips::creation::measure(Maker::Thread, || {
+                let host = crate::host::host()?;
+                crate::texheap::prepare_allocator(host)?;
+                self.allocate(Maker::Thread)
+            })
+        });
+    }
+
+    fn allocate_on_demand(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+        if self.kind != MIP_HANDLE {
+            return self.allocate(by);
+        }
+        crate::mips::creation::measure(by, || self.allocate(by))
+    }
+
+    fn allocate(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let host = crate::host::host()?;
+        let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+            NOT_MADE.fetch_add(1, Relaxed);
+            return None;
+        };
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
+        Some((texture, bytes))
     }
 
     /// The texture if it was made.
@@ -672,6 +694,10 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
+        // Held a while longer by a reference of its own (`crate::hold`, larp
+        // #1181), which keeps its piece of the streamed textures' heap (the
+        // texture's private data) and so the heap.
+        crate::hold::release(&texture, bytes, true);
         // A running submission may still read it.
         crate::host::retire(texture);
     }
@@ -2561,7 +2587,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
-pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
+pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>, last_io: Option<std::time::Instant>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
         let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { return false };
@@ -2585,6 +2611,9 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         true
     });
     if made {
+        if let Some(io) = last_io && hosted.made().is_some() {
+            crate::mips::creation::visible(io);
+        }
         told(handle);
     }
 }

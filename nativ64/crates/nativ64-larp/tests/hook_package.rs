@@ -1,6 +1,6 @@
 //! The whole hook package through the provider (seam spec WP15 (a)): an image shaped as the
 //! title's build where only the bytes larp's tables expect are written, loaded with
-//! `nativ64_larp::provider()`. Every set says it is placed, with the counts its table gives;
+//! `nativ64_larp::provider`. Eligible sets report the counts their tables give;
 //! every site holds its jump, call or new bytes; no other byte of the image changed. With an
 //! output size asked for, the two sets that depend on it too; with a fatal set's entry
 //! changed, the load ends there. Then, `#[ignore]`d, every expected byte against the title's
@@ -21,8 +21,11 @@ const CHILD_TEST: &str = "package_in_a_child_process";
 /// The scenarios that place every set: the settings' default (no output size, cheats off),
 /// output sizes asked for through `LARP_RESOLUTION` on either console model
 /// (`NATIV64_CONSOLE_MODE`), and the cheats on (`NATIV64_CHEATS=1`).
-const PLACED: [(&str, &[(&str, &str)]); 4] = [
-    ("default", &[]),
+const PLACED: [(&str, &[(&str, &str)]); 7] = [
+    ("default", &[("NATIV64_SPEEDOMETER", "1")]),
+    ("cheats zero", &[("NATIV64_CHEATS", "0"), ("NATIV64_SPEEDOMETER", "1")]),
+    ("cheats true", &[("NATIV64_CHEATS", "true"), ("NATIV64_SPEEDOMETER", "mph")]),
+    ("cheats padded", &[("NATIV64_CHEATS", "1 ")]),
     ("cheats on", &[("NATIV64_CHEATS", "1")]),
     ("2560x1080", &[("LARP_RESOLUTION", "2560x1080")]),
     ("series s 2560x1440", &[("LARP_RESOLUTION", "2560x1440"), ("NATIV64_CONSOLE_MODE", "series-s")]),
@@ -34,6 +37,7 @@ fn config(scenario: &str) -> Config {
     match scenario {
         "2560x1080" => Config { resolution: Some((2560, 1080)), ..build },
         "series s 2560x1440" => Config { resolution: Some((2560, 1440)), series_s: true, ..build },
+        "retail source" => Config { range_allocator: true, ..build },
         "cheats on" => Config { cheats: true, ..build },
         _ => build,
     }
@@ -50,6 +54,7 @@ fn expected(config: &Config) -> Vec<(&'static str, Option<[usize; 3]>)> {
         ("bvh_builder", Some([2, 0, 0])),
         ("constant_uploads", Some([0, 0, 6])),
         ("capacities", Some([2, 0, 8])),
+        ("range_allocator", config.range_allocator.then_some([1, 0, 1])),
         ("pieces", Some([0, 6, 13])),
         ("stream_pager", Some([0, 5, 0])),
         ("mips", Some([0, 23, 2])),
@@ -143,18 +148,35 @@ fn every_table_applies_where_only_its_expected_bytes_are() {
     }
 }
 
+/// The real installer (not the fake provider seam): no fourth import, so the sole extra
+/// detour observes the pick. No provider probe or FG setup is allowed in this CPU test.
+#[test]
+fn opt_in_with_an_incomplete_binder_only_observes_the_pick() {
+    let out = common::in_child(CHILD_TEST, "missing ffxQuery", &[("LARP_UPSCALER", "dlss")]);
+    assert!(out.status.success(), "{}", said(&out));
+    let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+    let sr = lines.iter().find(|l| l.name == "upscaler").unwrap();
+    assert_eq!(sr.placed, Some([1, 0, 0]));
+    assert!(sr.line.contains("no bound import ffxQuery"), "{}", sr.line);
+}
+
 /// The child's part of [`every_table_applies_where_only_its_expected_bytes_are`]: nothing when
 /// this test runs alone.
 #[test]
 fn package_in_a_child_process() {
     let Some(scenario) = common::scenario() else { return };
     let config = config(&scenario);
-    let sites = common::sites(&config);
+    let mut sites = common::sites(&config);
     let mut seeded: Vec<Site> = sites.clone();
+    // A synthetic PE has the right stamp and site bytes, but a different digest.
+    if !config.range_allocator {
+        seeded.extend(common::range_sites());
+    }
     // the cheats off: their site has the title's bytes too, and must keep them
     if !config.cheats {
         seeded.push(common::cheats_site());
     }
+    seeded.push(common::script_site()); // synthetic source digest never qualifies
     // the fatal scenarios: one byte of one entry of the set is another
     let broken = match scenario.as_str() {
         "fatal pieces" => Some(("pieces", "tex_lock")),
@@ -166,6 +188,18 @@ fn package_in_a_child_process() {
         *s.expect.last_mut().unwrap() ^= 0xff;
     }
 
+    // A usable upscaler table alone must not change a single extra byte by default.
+    let sr_sites = common::of_set(&common::sites(&Config { upscaler: true, ..config }), "upscaler");
+    if scenario == "missing ffxQuery" {
+        sites.push(sr_sites.iter().find(|s| s.name == "frame_upscaler_pick_mode").unwrap().clone());
+        for name in &nativ64_larp::imports::UPSCALER[..3] {
+            let import = nativ64::import_hook::Import { importer: "", module: nativ64_larp::imports::UPSCALER_DLL,
+                name, address: 0x7000_0100, from_package: true };
+            assert!(nativ64_larp::imports::bound(&import).is_some());
+        }
+    }
+    seeded.extend(sr_sites);
+
     // the builder's four imports, bound by the loader's import hook before the provider runs
     for (i, name) in nativ64_larp::imports::BUILDER.iter().enumerate() {
         let import = nativ64::import_hook::Import {
@@ -175,15 +209,17 @@ fn package_in_a_child_process() {
             address: 0x7000_0000 + i as u64 * 0x10,
             from_package: true,
         };
-        assert!(nativ64_larp::imports::bound(&import, true).is_some());
+        assert!(nativ64_larp::imports::bound(&import).is_some());
     }
 
     let snapshot: Arc<Mutex<Option<Snapshot>>> = Arc::default();
     let kept = snapshot.clone();
     let seeds = common::seeds(&seeded);
-    let larp = nativ64_larp::provider();
+    let fixture = common::title_shaped();
+    let source = config.range_allocator.then(|| title_exe().expect("retail source PE"));
+    let larp = nativ64_larp::provider(source.as_deref().unwrap_or(&fixture), false);
     let img = common::load(
-        &common::title_shaped(),
+        &fixture,
         Provider::new(move |p| {
             p.apply(&seeds).unwrap();
             *kept.lock().unwrap() = Some(Snapshot::of(p.bytes(0, p.size()).unwrap()));
@@ -192,6 +228,7 @@ fn package_in_a_child_process() {
     );
     let (base, size) = (img.base(), img.size());
     assert!(nativ64_larp::imports::builder_armed());
+    assert!(!nativ64_larp::imports::upscaler_armed());
 
     // every site placed as its kind says
     for s in &sites {
@@ -224,6 +261,13 @@ fn package_in_a_child_process() {
         assert_ne!(img.bytes_at(s.rva, s.expect.len()).unwrap(), s.expect.as_slice(), "{} {}", s.set, s.name);
     }
     if !config.cheats {
+        use nativ64_larp::hle::cheats;
+        for i in 0..larp_game::cheats::ITEMS.len() {
+            assert_eq!(cheats::request(i), Err(cheats::Refusal::NotHooked));
+        }
+        cheats::tick();
+        assert_eq!(larp_gpu::overlay::perf::vehicle_speed_text(), None);
+        assert_eq!(cheats::runs(), 0);
         let s = common::cheats_site();
         assert_eq!(img.bytes_at(s.rva, 5).unwrap(), s.expect.as_slice(), "the cheats' call is the title's");
     }
@@ -243,6 +287,28 @@ fn package_in_a_child_process() {
     eprintln!("hook package test: {} sites placed and checked", sites.len());
 }
 
+/// A matching stamp/digest alone does not authorize stale mapped instructions. Spoil
+/// the last byte of each span in turn; upstream refuses just that site, not its sibling.
+#[test]
+fn range_allocator_checks_both_mapped_spans_independently() {
+    use nativ64_larp::{hooks::range_allocator, loader};
+    for bad in 0..2 {
+        let mut sites = common::range_sites();
+        *sites[bad].expect.last_mut().unwrap() ^= 1;
+        let seeds = common::seeds(&sites);
+        let img = common::load(&common::title_shaped(), Provider::new(move |p| {
+            p.apply(&seeds).unwrap();
+            let base = p.base() as usize;
+            loader::take_tally();
+            loader::with_patcher(p, || unsafe { range_allocator::place(base) });
+            assert_eq!(loader::take_tally().refused, 1);
+        }));
+        let stale = &sites[bad];
+        assert_eq!(img.bytes_at(stale.rva, stale.expect.len()), Some(stale.expect.as_slice()));
+        common::check_placed(img.base(), img.size(), &sites[1 - bad]);
+    }
+}
+
 /// The title's executable: `NATIV64_TITLE_EXE`, else where this machine keeps it.
 fn title_exe() -> Option<Vec<u8>> {
     let path = std::env::var_os("NATIV64_TITLE_EXE")
@@ -252,15 +318,11 @@ fn title_exe() -> Option<Vec<u8>> {
 
 /// Every expected byte of every set (the diagnostics and profiler sets, the upscaler's, both
 /// consoles' pool sizes and both ultrawide modes too) against the title's executable (version
-/// 1.0.2.1), and only that: nothing is written, nothing of the file is kept. Passes without
-/// the file.
+/// 1.0.2.1). Requires that file. No title code is run and no file bytes are written.
 #[test]
 #[ignore = "reads the title's executable: cargo test -- --ignored"]
 fn every_expected_byte_is_the_titles() {
-    let Some(data) = title_exe() else {
-        eprintln!("no title executable: nothing compared");
-        return;
-    };
+    let data = title_exe().expect("real-image hook-package test needs the title executable");
     let pe = nativ64_loader::Pe::parse(&data).unwrap();
     assert_eq!(pe.size_of_image, common::BUILD.1);
     let at = |rva: u32, len: usize| -> Option<&[u8]> {
@@ -269,6 +331,9 @@ fn every_expected_byte_is_the_titles() {
         data.get(o..o + len)
     };
     let sites = Config::everything();
+    for binding in larp_game::cheats::script::HANDLERS {
+        assert!(binding.matches(|r, bytes| at(r as u32, bytes.len()) == Some(bytes)), "{:?}", binding.native);
+    }
     let mut differ = Vec::new();
     for s in &sites {
         if at(s.rva, s.expect.len()) != Some(s.expect.as_slice()) {
@@ -280,7 +345,17 @@ fn every_expected_byte_is_the_titles() {
     sets.sort_unstable();
     sets.dedup();
     eprintln!("{} sites of {} sets compared, every byte the title's", sites.len(), sets.len());
-    // the default build's 123, 16 more of the diagnostics, the profiler's 1, the upscaler's 3,
-    // both consoles' pool sizes, the pool check and both display modes, and the cheats' call
-    assert_eq!(sites.len(), 123 + 16 + 1 + 3 + 2 + 3 + 1);
+    // The verified retail build's 125, 16 more of the diagnostics, the profiler's 1, the upscaler's 3,
+    // both consoles' pool sizes, the pool check and both display modes, and both cheats sites.
+    assert_eq!(sites.len(), 125 + 16 + 1 + 3 + 2 + 3 + 2);
+    assert_eq!(sets.len(), 28);
+
+    // Exercise the production digest gate and both mapped writes without running title code.
+    let path = std::env::var("NATIV64_TITLE_EXE").ok();
+    let env = path.as_deref().map(|p| ("NATIV64_TITLE_EXE", p));
+    let out = common::in_child(CHILD_TEST, "retail source", env.as_slice());
+    assert!(out.status.success(), "{}", said(&out));
+    let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+    let range = lines.iter().find(|l| l.name == "range_allocator").unwrap();
+    assert_eq!(range.placed, Some([1, 0, 1]), "{}", said(&out));
 }

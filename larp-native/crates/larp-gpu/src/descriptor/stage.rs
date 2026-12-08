@@ -6,10 +6,7 @@
 //! the record's host view depends on the draw: here a record's host view is
 //! made once, in a slot of the staged region of the shader-visible view
 //! heap made first ([`use_region`]), and a list names that slot itself.
-//! The staged slot holds its host resource. A list takes no hold of the
-//! staged views it names: a view that ends waits, its slot and its host
-//! resource kept, until every list that could have named it has ended (the
-//! order of lists, below).
+//! A recording leases each staged slot it names, including the host resource.
 //!
 //! A staged view is the view [`super::host::make`] makes for its record
 //! until one of these, which are all there is:
@@ -34,7 +31,7 @@
 //!
 //! **The order of lists.** A draw state that names staged slots is *live*
 //! ([`Live`]) from its first bind of tables through lists, with a serial of
-//! a count that only grows, until its submission has run or it is reset or
+//! a count that only grows, until the list is closed, reset or
 //! dropped (`crate::draw`'s `State`: the title's list, with every host list
 //! it was cut into). A staged view ends in one of these ways, which are all
 //! there are: a kept view of a table's entry let go or replaced in its
@@ -45,16 +42,16 @@
 //! makes the view answer no more (the entry's word cleared or replaced and
 //! its place in the entry with it, the map's entry removed, the set's slots'
 //! owners cleared), and only then reads the count as its stamp and waits
-//! ([`retire`]); its slots go back and its host resources are let go when no
+//! ([`retire`]); the retiring owner can be dropped when no
 //! live list has a serial at or below the stamp. The serial is given and the
 //! stamp read under one lock ([`ORDER`]): a list made live after the stamp
 //! sees the view answer no more at its first look, and every list that may
 //! have looked before is live with a serial at or below the stamp. So what a
 //! live list found stands until it ends: a slot it named shows the same
 //! view, and the view (its record, its resolved copy or texture) is read
-//! through a plain reference, with no lock and no reference count taken for
-//! the list ([`take`], [`find`]). A list that stays live holds back every view that
-//! ends after it was made live (the report gives the age of the oldest).
+//! through a plain reference during the bind. First use takes a strong
+//! reference before publishing the slot in the list. At Close only these
+//! references follow the recording and its replays; the read epoch ends.
 //!
 //! A view the title made of no resource (its own null views, shown where a
 //! pass binds nothing) is staged as the host's null view of its kind.
@@ -163,8 +160,6 @@ impl<T> std::ops::Deref for Apart<T> {
 }
 
 struct Heap {
-    /// Held for its slots.
-    _heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -187,14 +182,10 @@ struct Heap {
     /// Null once the slot went back.
     framed: Box<[AtomicPtr<Framed>]>,
 }
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Heap {}
-// SAFETY: as above.
-unsafe impl Sync for Heap {}
 
 /// The region of the shader-visible view heap made first
 /// (`super::host::HostHeap::new`).
-static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
+static REGION: Apart<OnceLock<(Heap, ID3D12DescriptorHeap)>> = Apart(OnceLock::new());
 
 /// Staging slots `base..base + slots` of the
 /// shader-visible view heap `heap` (its slot 0 at `cpu`, `step` bytes
@@ -209,8 +200,7 @@ pub(crate) fn use_region(
     slots: u32,
     shifts: Option<Arc<super::host::Shifts>>,
 ) {
-    let made = REGION.set(Heap {
-        _heap: heap.clone(),
+    let region = Heap {
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
@@ -220,7 +210,8 @@ pub(crate) fn use_region(
         slots,
         owner: (0..slots).map(|_| AtomicU64::new(0)).collect(),
         framed: (0..slots).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect(),
-    });
+    };
+    let made = REGION.set((region, heap.clone()));
     if made.is_err() {
         tracing::warn!("staged views: a second shader-visible view heap, the lists of its tables name single slots, not staged views");
     }
@@ -228,11 +219,15 @@ pub(crate) fn use_region(
 
 /// Whether `heap` is the view heap that holds the staged views.
 pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+    REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r.1) == windows::core::Interface::as_raw(heap))
 }
 
 fn heap() -> Option<&'static Heap> {
-    REGION.get()
+    #[cfg(test)]
+    if let Some(heap) = replay_pool::LOCAL.get() {
+        return Some(heap);
+    }
+    REGION.get().map(|r| &r.0)
 }
 
 /// The staging slot heap slot `index` is, numbered from 0 (`crate::draw`'s
@@ -248,13 +243,18 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
-/// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
+/// slot is made null, given back and its resource let go when its kept view
+/// loses its last lookup, retirement or recording reference.
 pub(crate) struct Staged {
+    heap: &'static Heap,
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
     resource: Option<ID3D12Resource>,
+    /// The null the slot is made when it is given back: of the descriptor
+    /// made there, found at its making (the title may have released the
+    /// resource object the view names by the time it is dropped).
+    null: super::host::NullShape,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -267,14 +267,57 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if let Some(heap) = heap() {
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
-        }
+        give_back(self.heap, std::iter::once((self.slot, self.null)), super::host::NULLED_STAGED);
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
             crate::host::retire_release(0, resource);
         }
     }
+}
+
+/// Gives `slots` (staging slots, each with the null of the view made there)
+/// back to the region's free slots, each made null first unless
+/// `LARP_NULL_RETURNED_SLOTS=0` or it holds that null already (counted, once
+/// for them all, under `counter` of `super::host::NULLED_RETURNED`).
+///
+/// A slot given back still showed its view, and its host resource is let
+/// go right after: a shader that reads the slot by a stale number (a list
+/// word left in a recycled scratch chunk, larp #1181) read memory the host
+/// had freed. Nothing else writes the slot here: its view ended and every
+/// list that could name it has ended, and no other taker has it until it
+/// is in the free list.
+fn give_back(heap: &Heap, slots: impl Iterator<Item = (u32, super::host::NullShape)> + Clone, counter: usize) {
+    let nulled = returned(&heap.free, slots, super::host::null_returned_slots(), |slot, null| {
+        null.write(cpu(heap, slot));
+        super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+    });
+    if nulled > 0 {
+        super::host::NULLED_RETURNED[counter].fetch_add(nulled, Relaxed);
+    }
+}
+
+/// [`give_back`]'s order: with `null` on, `write` makes each slot that does
+/// not hold its null already null before the slots are put in `free`, where
+/// another taker finds them; how many it wrote. (`slots` is gone through
+/// twice, so that nothing is collected for one slot.)
+fn returned(
+    free: &Mutex<Vec<u32>>,
+    slots: impl Iterator<Item = (u32, super::host::NullShape)> + Clone,
+    null: bool,
+    mut write: impl FnMut(u32, super::host::NullShape),
+) -> u64 {
+    let mut written = 0;
+    if null {
+        for (slot, shape) in slots.clone().filter(|(_, shape)| shape.to_write()) {
+            write(slot, shape);
+            written += 1;
+        }
+    }
+    let mut slots = slots.map(|(slot, _)| slot).peekable();
+    if slots.peek().is_some() {
+        free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+    }
+    written
 }
 
 /// The staging slots of the views one thread made of per-frame memory
@@ -297,8 +340,7 @@ unsafe impl Sync for FrameSet {}
 
 #[derive(Default)]
 struct SetInner {
-    slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<Arc<ID3D12Resource>>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -330,8 +372,9 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
+    fn add(&self, mut framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
         use windows::core::Interface;
+        let heap = framed.heap;
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
@@ -344,16 +387,18 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        framed.resource = resource.map(|r| {
+            if let Some(shared) = inner.resources.iter().find(|shared| shared.as_raw() == r.as_raw()) {
+                return shared.clone();
+            }
+            let shared = Arc::new(r);
+            inner.resources.push(shared.clone());
+            shared
+        });
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.slots.push(slot);
-        if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
-        {
-            inner.resources.push(resource);
-        }
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -361,7 +406,7 @@ impl FrameSet {
     /// The slots it has.
     #[cfg(feature = "diagnostics")]
     fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).slots.len()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).framed.len()
     }
 }
 
@@ -371,10 +416,8 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
-        if let Some(heap) = heap() {
-            for &slot in &inner.slots {
-                heap.owner[slot as usize].store(0, Release);
-            }
+        for f in &inner.framed {
+            f.heap.owner[f.slot as usize].store(0, Release);
         }
         retire(Ended::Set(inner));
     }
@@ -382,10 +425,14 @@ impl Drop for FrameSet {
 
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
+    heap: &'static Heap,
+    resource: Option<Arc<ID3D12Resource>>,
     view: View,
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
+    /// The null written on final return, as for [`Staged::null`].
+    null: super::host::NullShape,
     /// The view's memory: a change told that meets it makes the view again.
     range: (u64, u64),
     /// [`SEQ`] when its making began.
@@ -397,17 +444,25 @@ pub(crate) struct Framed {
     why: u8,
 }
 
+impl Drop for Framed {
+    fn drop(&mut self) {
+        self.heap.framed[self.slot as usize].store(std::ptr::null_mut(), Relaxed);
+        give_back(self.heap, std::iter::once((self.slot, self.null)), super::host::NULLED_FRAMED);
+        SETS[3].fetch_add(1, Relaxed);
+    }
+}
+
 /// The count of lists made live, the live lists, and what ended and waits
 /// for them ([`Live`], [`retire`]; the module notes, "The order of lists").
 /// The serial is given and the stamp read under this lock, which is what
 /// orders a list made live against a view that ended: whichever took the
 /// lock first, the other sees what it did. It is taken once per live list
-/// at each end of its life, and once per staged view or set that ends;
-/// what is given back is dropped after it is let go.
+/// at each end of its life and once per staged
+/// view or set that ends; what is given back is dropped after it is let go.
 struct Order {
     /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
+    /// The serials of open read epochs.
     live: BTreeSet<u64>,
     /// What ended, with its stamp (`serial` when it ended), in the order of
     /// the stamps.
@@ -417,6 +472,17 @@ struct Order {
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
 impl Order {
+    fn begin(&mut self) -> u64 {
+        self.serial += 1;
+        self.live.insert(self.serial);
+        self.serial
+    }
+
+    fn oldest_description(&self) -> String {
+        let Some(&serial) = self.live.first() else { return "none".into() };
+        format!("{serial} (open list, age_lists={})", self.serial - serial)
+    }
+
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
@@ -434,8 +500,7 @@ impl Order {
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
 /// resource go when it is dropped, [`Staged`]), or a set of views of
 /// per-frame memory with its slots and resources. Dropped when the last
-/// list that may name it has ended: the slots are given back and the
-/// resources let go then.
+/// read epoch that may have found it ends. Recording leases can outlive it.
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
@@ -446,21 +511,11 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { resources, framed } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
-        SETS[3].fetch_add(slots.len() as u64, Relaxed);
-        if let Some(heap) = heap()
-            && !slots.is_empty()
-        {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
-            }
-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
-        }
-        drop(framed);
-        // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
+        drop(framed); // individual slots may still belong to closed recordings
+        if !resources.is_empty() {
+            crate::host::retire_release(0, resources);
         }
     }
 }
@@ -527,8 +582,7 @@ const WAITING_MOST: usize = 1 << 16;
 /// A draw state's place in the order of lists (the module notes, "The
 /// order of lists"): its serial while it is live, 0 otherwise. Made live
 /// at its first bind of tables through lists ([`Live::begin`], before any
-/// look at a staged view), it ends when its submission has run or it is
-/// reset or dropped ([`Live::end`]). While it is live, what [`take`] and
+/// look at a staged view), it ends at Close or abandonment ([`Live::end`]). While it is live, what [`take`] and
 /// [`find`] gave it stands: the slots stay with their views, and the
 /// views' records may be read.
 #[derive(Default)]
@@ -540,10 +594,7 @@ impl Live {
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.serial += 1;
-            self.0 = order.serial;
-            let serial = self.0;
-            order.live.insert(serial);
+            self.0 = order.begin();
         }
         self.0
     }
@@ -1224,7 +1275,7 @@ fn carried(r: &Record) -> Option<Carried> {
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
 /// ended and which still waits with its view (its owner cleared by
-/// [`FrameSet`]'s drop, its view not yet let go by [`Ended`]'s): it waits
+/// [`FrameSet`]'s drop, its view not yet let go): it waits
 /// until no list live at the end is live ([`retire`]), so a list live
 /// since before reads the same view at it.
 #[cfg(feature = "diagnostics")]
@@ -1273,7 +1324,41 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
     unsafe { &*p }
 }
 
+/// Strong ownership of both the descriptor and what it shows. FrameSet teardown
+/// invalidates lookups but no longer returns a leased Framed slot.
+#[allow(dead_code)] // the references are held for their destructors
+pub(crate) enum Lease {
+    Kept(Arc<Kept>),
+    Framed(Arc<Framed>),
+}
+
 impl Taken {
+    /// Promote the borrowed answer before the recording's read epoch ends.
+    pub(crate) fn lease(&self, live: &Live) -> Lease {
+        assert_ne!(live.serial(), 0);
+        // SAFETY: both pointers come from Arc::as_ptr. The active bind's
+        // epoch prevents retire() from dropping the lookup's strong owner.
+        unsafe {
+            match self.shows {
+                Shows::Kept(p) => {
+                    Arc::increment_strong_count(p);
+                    Lease::Kept(Arc::from_raw(p))
+                }
+                Shows::Framed(p) => {
+                    Arc::increment_strong_count(p);
+                    Lease::Framed(Arc::from_raw(p))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn slot(&self) -> usize {
+        match self.shows {
+            Shows::Kept(k) => live_ref(k).staged.slot as usize,
+            Shows::Framed(f) => live_ref(f).slot as usize,
+        }
+    }
+
     fn kept(kept: &Arc<Kept>, found: Found, made: bool) -> Self {
         Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made }
     }
@@ -1348,6 +1433,27 @@ pub(crate) enum Got {
     /// A view the list makes itself: a constant buffer view (its memory is
     /// the draw's own), or a sampler.
     Other(View),
+}
+
+static FULL_DIRECT: AtomicU64 = AtomicU64::new(0);
+
+/// Failing to stage at record write time just leaves the record without a
+/// carried slot. Only count exhaustion when a bind actually falls back.
+enum StageMiss {
+    Full(View),
+    Refused(View),
+}
+
+impl StageMiss {
+    fn at_bind(self, full_direct: &AtomicU64) -> Got {
+        match self {
+            Self::Full(view) => {
+                full_direct.fetch_add(1, Relaxed);
+                Got::Direct(view)
+            }
+            Self::Refused(view) => Got::Refused(view),
+        }
+    }
 }
 
 /// The entry of a table's list for record `r` (no constant buffer view:
@@ -1654,7 +1760,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 m.fallback.insert(key, framed);
                 Got::Staged(taken)
             }
-            Err(got) => got,
+            Err(miss) => miss.at_bind(&FULL_DIRECT),
         })
     });
     if let Some(got) = framed {
@@ -1730,7 +1836,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let Some(slot) = with_mine(|m| m.slot(heap)) else {
         count(N::Direct);
-        return Err(Got::Direct(view));
+        return Err(StageMiss::Full(view).at_bind(&FULL_DIRECT));
     };
     let at = cpu(heap, slot);
     // Before the making: a change it does not see comes after.
@@ -1743,21 +1849,23 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    // With the null of what was written there, made null as it goes back.
+    let (resource, returned) = match super::host::make_view(&view, at) {
+        Some((resource, shift, returned)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, returned)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
-            super::host::null_for(&view, at);
+            let returned = super::host::NullShape::of(&view);
+            returned.write(at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, returned.already())
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1811,9 +1919,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
     let staged = Staged {
+        heap,
         slot,
         index: heap.base + slot,
         resource,
+        null: returned,
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
@@ -1976,10 +2086,10 @@ impl Mine {
     /// Makes `view`, a placed buffer view of per-frame memory `range`, in a
     /// slot of the thread's set: it and its place in the set; what the
     /// list's entry is instead if it cannot.
-    fn frame(&mut self, heap: &Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), Got> {
+    fn frame(&mut self, heap: &'static Heap, view: View, range: (u64, u64)) -> Result<(Arc<Framed>, u32), StageMiss> {
         let Some(slot) = self.slot(heap) else {
             count(N::Direct);
-            return Err(Got::Direct(view));
+            return Err(StageMiss::Full(view));
         };
         // Before the making: a change it does not see comes after.
         let stamp = SEQ.load(SeqCst);
@@ -1988,10 +2098,10 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, null)) = super::host::make_view(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
-            return Err(Got::Refused(view));
+            return Err(StageMiss::Refused(view));
         };
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         #[cfg(feature = "diagnostics")]
@@ -2008,6 +2118,9 @@ impl Mine {
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
+            heap,
+            resource: None,
+            null,
             view,
             slot,
             index: heap.base + slot,
@@ -2017,7 +2130,7 @@ impl Mine {
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
-        let (framed, position) = self.set.add(heap, framed, resource);
+        let (framed, position) = self.set.add(framed, resource);
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
         // its set's. (A change told after this look finds it in its set.)
@@ -2032,31 +2145,37 @@ impl Mine {
 
     /// A staging slot: one of the thread's, or of a block newly taken.
     fn slot(&mut self, heap: &Heap) -> Option<u32> {
-        if let Some(slot) = self.slots.pop() {
+        heap.take_slot(&mut self.slots)
+    }
+}
+
+impl Heap {
+    fn take_slot(&self, cache: &mut Vec<u32>) -> Option<u32> {
+        if let Some(slot) = cache.pop() {
             return Some(slot);
         }
         {
-            let mut free = heap.free.lock().unwrap_or_else(|e| e.into_inner());
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
             let n = free.len().min(BLOCK as usize);
             let at = free.len() - n;
-            self.slots.extend(free.drain(at..));
+            cache.extend(free.drain(at..));
         }
-        if self.slots.is_empty() {
-            let first = heap.next.fetch_add(BLOCK, Relaxed);
-            if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
-                heap.next.fetch_sub(BLOCK, Relaxed);
+        if cache.is_empty() {
+            let first = self.next.fetch_add(BLOCK, Relaxed);
+            if first.checked_add(BLOCK).is_none_or(|end| end > self.slots) {
+                self.next.fetch_sub(BLOCK, Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(
-                        slots = heap.slots,
+                        slots = self.slots,
                         "staged views: the staged region is full; views are made at single slots of their lists"
                     )
                 });
                 return None;
             }
-            self.slots.extend(first..first + BLOCK);
+            cache.extend(first..first + BLOCK);
         }
-        self.slots.pop()
+        cache.pop()
     }
 }
 
@@ -2402,6 +2521,22 @@ impl std::ops::Add<usize> for N {
     }
 }
 
+/// The staging part of every build's minute memory report.
+pub(crate) fn memory_line() {
+    tracing::info!("{}", pressure_line());
+}
+
+fn pressure_line() -> String {
+    let (waiting, oldest) = {
+        let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        (order.ended.len(), order.oldest_description())
+    };
+    format!(
+        "  descriptor staging: oldest live serial {oldest}; ended queue {waiting}; staging-full fallbacks to Direct {} so far",
+        FULL_DIRECT.load(Relaxed),
+    )
+}
+
 /// The report's lines (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
@@ -2531,7 +2666,7 @@ pub(crate) fn line(frames: f64) {
          the transient pool {:.0}, elsewhere in the graphics heap {:.0}); {:.0} made at a bind (no slot carried, or one \
          a change met) and {:.0} found again so; placed buffer views kept by address, by where their memory lies: \
          transient pool {:.0}, elsewhere in the graphics heap {:.0}, anywhere else {:.0}; {:.1} sets begun; now \
-         {alive} sets not ended with {held} slots; since the start {given_back} sets given back with {given} slots",
+         {alive} sets not ended with {held} slots; since the start {given_back} sets given back and {given} slots given back",
         per(N::Carried.into()),
         per(N::CarriedClass + 0),
         per(N::CarriedClass + 1),
@@ -2544,9 +2679,8 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live.len(), order.oldest_description(), order.serial)
     };
-    let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
     let made_live = serial - SERIAL_SEEN.swap(serial, Relaxed);
     tracing::debug!(
@@ -2558,4 +2692,76 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+pub(crate) mod replay_pool;
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::NullShape;
+    use super::*;
+
+    #[test]
+    fn staging_pressure_attributes_the_oldest_and_counts_only_full_binds() {
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        assert_eq!(order.oldest_description(), "none");
+        let first = order.begin();
+        order.begin();
+        assert_eq!(order.oldest_description(), "1 (open list, age_lists=1)");
+        order.live.remove(&first);
+        assert_eq!(order.oldest_description(), "2 (open list, age_lists=0)");
+
+        let count = AtomicU64::new(0);
+        let view = || View::Shader(0, None);
+        let _record_write_miss = StageMiss::Full(view());
+        assert!(matches!(StageMiss::Refused(view()).at_bind(&count), Got::Refused(_)));
+        assert_eq!(count.load(Relaxed), 0);
+        for expected in 1..=2 {
+            assert!(matches!(StageMiss::Full(view()).at_bind(&count), Got::Direct(_)));
+            assert_eq!(count.load(Relaxed), expected);
+        }
+    }
+
+    /// A staged slot or a set's slots given back are made null, each of its
+    /// own view's kind, before they are in the free list where another
+    /// view's making takes them (larp #1181: a slot given back still showed
+    /// a texture the host freed right after).
+    #[test]
+    fn slots_given_back_are_made_null_before_they_are_free() {
+        let free = Mutex::new(vec![1]);
+        let mut written = Vec::new();
+        let shapes = [(7, NullShape::RAW_BUFFER), (9, NullShape::UNKNOWN), (8, NullShape::RAW_UNORDERED_BUFFER)];
+        let n = returned(&free, shapes.into_iter(), true, |slot, shape| {
+            assert!(!free.lock().unwrap().contains(&slot), "slot {slot} made null after it was free");
+            written.push((slot, shape));
+        });
+        assert_eq!((written.as_slice(), n), (shapes.as_slice(), 3));
+        assert_eq!(*free.lock().unwrap(), [1, 7, 9, 8]);
+    }
+
+    /// A slot that holds its null already (a staged view of the title's
+    /// own null view) is given back without a write; the others are made
+    /// null, and all go back.
+    #[test]
+    fn a_slot_holding_its_null_goes_back_unwritten() {
+        let free = Mutex::new(Vec::new());
+        let shapes = [(3, NullShape::RAW_BUFFER.already()), (4, NullShape::RAW_BUFFER), (5, NullShape::CLEAN)];
+        let mut written = Vec::new();
+        let n = returned(&free, shapes.into_iter(), true, |slot, _| written.push(slot));
+        assert_eq!((written, n), (vec![4], 1));
+        assert_eq!(*free.lock().unwrap(), [3, 4, 5]);
+    }
+
+    /// `LARP_NULL_RETURNED_SLOTS=0`: the slots go back as before, with
+    /// their views in them.
+    #[test]
+    fn with_the_switch_off_slots_go_back_unwritten() {
+        let free = Mutex::new(Vec::new());
+        let n = returned(&free, [(3, NullShape::UNKNOWN), (4, NullShape::RAW_BUFFER)].into_iter(), false, |slot, _| {
+            panic!("slot {slot} written with the switch off")
+        });
+        assert_eq!(n, 0);
+        assert_eq!(*free.lock().unwrap(), [3, 4]);
+    }
 }

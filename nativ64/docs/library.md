@@ -1,8 +1,8 @@
 # nativ64: the host API library
 
 `crates/nativ64` reimplements, natively on Linux x86_64, the Windows host APIs the title's
-binaries import (kernel32, `api-ms-win-core-*`, `api-ms-win-crt-*`, ...). It does not depend on
-the compatibility layer ("base") that loads the game: VIctory today, possibly others later.
+binaries import (kernel32, `api-ms-win-core-*`, `api-ms-win-crt-*`, ...). The host library does not depend
+on the renderer. The runner links it alongside larp.
 
 ## Layout
 
@@ -37,8 +37,7 @@ function. Then check the new tab of the map.
 
 ## COM objects (`src/com.rs`)
 
-Host objects the title calls through vtables (GameInput, the game runtime, D3D12) share one
-toolkit. `Guid` is the Windows layout; `ComObject<V, T>` is `#[repr(C)]`: vtable pointer first,
+GameInput and the game runtime use the host COM toolkit. Larp supplies the D3D12 interfaces. `Guid` is the Windows layout; `ComObject<V, T>` is `#[repr(C)]`: vtable pointer first,
 then an atomic reference count, the IIDs it answers to and the payload `T`
 (`ComObject::create(&VTBL, &IIDS, data)` returns a raw pointer with count 1). `IUnknownVtbl<V, T>`
 provides `QueryInterface` (IUnknown and the listed IIDs; `E_NOINTERFACE`, `E_POINTER` for NULL

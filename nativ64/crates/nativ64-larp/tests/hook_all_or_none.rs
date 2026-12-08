@@ -75,3 +75,22 @@ fn mips_is_placed_whole_or_not_at_all() {
 fn copyback_is_placed_whole_or_not_at_all() {
     refused_whole("copyback", nativ64_larp::hooks::copyback::install);
 }
+
+/// Unlike the fatal sets, the upscaler may leave passive detours behind. Refusing even
+/// the last one (reset) must return failure to the installer, not arm the imports.
+#[test]
+fn a_refused_reset_detour_refuses_the_upscaler_set() {
+    let mode = larp_game::hooks::hooks(HASH).unwrap().upscaler_mode.unwrap();
+    let sites = common::sites(&Config { upscaler: true, ..Config::this_build() });
+    let mut seeded = common::of_set(&sites, "upscaler");
+    seeded.iter_mut().find(|s| s.rva as usize == mode.reset_sizes.rva).unwrap().expect[0] ^= 1;
+    let seeds = common::seeds(&seeded);
+    let _image = common::load(&common::title_shaped(), Provider::new(move |p| {
+        p.apply(&seeds).unwrap();
+        let base = p.base() as usize;
+        loader::take_tally();
+        assert!(!loader::with_patcher(p, || hooks::upscaler_mode(base, &mode)));
+        let tally = loader::take_tally();
+        assert_eq!((tally.detours, tally.refused), (2, 1));
+    }));
+}

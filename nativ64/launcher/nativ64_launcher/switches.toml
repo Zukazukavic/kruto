@@ -17,16 +17,11 @@
 #   choices      the values offered; aliases are other values that mean the same
 #   free         true: any value may also be typed in; the choices are the list offered
 #
-# A VICTORY_* choice is stored in victory-settings.txt (the file the in-game F1 menu
-# writes); every other choice is stored in the launcher's own settings file.
+# A VICTORY_* choice stays in victory-settings.txt. Other choices use settings.json.
 
 [[group]]
 id = "engine"
 label = "Engine"
-
-[[group]]
-id = "light"
-label = "Light"
 
 [[group]]
 id = "window"
@@ -45,32 +40,14 @@ id = "speed"
 label = "Speed experiments"
 
 [[group]]
-id = "picture"
-label = "Picture experiments"
-
-[[group]]
 id = "diagnostics"
 label = "Diagnostics"
-
-# Engine (the launcher picks the binary of each engine: engine.py, compose.py)
-
-[[switch]]
-var = "NATIV64_VICTORY_HOST"
-group = "engine"
-label = "Graphics engine"
-description = "How the title's Direct3D 12 calls reach the card. The larp base, the default, is a later generation of the renderer over vkd3d-proton. It runs its own nativ64-run (target/larp), keeps its own caches, and ignores the old base's VICTORY_* switches and title patches, except the write watch's. It is experimental and was first played on 2026-12-06. Native Vulkan turns the calls into Vulkan directly, without vkd3d-proton. It is experimental and has not yet shown a frame of this title. It needs a nativ64-run built with direct-vulkan, skips Prepare and ignores ray tracing. The old base's Direct3D 12 engine was removed on 2026-12-06; a saved choice of it now runs the larp base."
-default = "larp"
-# "": the removed Direct3D 12 engine, still in older settings and presets (compose.py).
-choices = [
-  { value = "larp", label = "Direct3D 12 over vkd3d-proton, larp base (experimental)", aliases = [""] },
-  { value = "vulkan", label = "Native Vulkan (experimental)" },
-]
 
 [[switch]]
 id = "card"
 group = "engine"
 label = "Graphics card"
-description = "Which card runs the title, for the run and the prepare. NVIDIA, with its own driver, is the card the play runs have used. AMD is the Radeon with Mesa's radv driver. It was played on 2026-12-01 with the Direct3D 12 engine (since removed) and ray tracing off, on an older branch build, and never with the Vulkan engine or the larp base. With AMD the run sees only that card's Vulkan driver. Each card's driver keeps its shader cache in a folder of the title's own, and each card needs its own prepare. The part of the card's name the launcher looks for is set in config.toml (card_nvidia, card_amd)."
+description = "Which card runs the title, for the run and the prepare. NVIDIA is the default. Both cards have been used with larp. With AMD the run sees only that card's Vulkan driver. Each card's driver keeps its shader cache in a folder of the title's own, and each card needs its own prepare. The part of the card's name the launcher looks for is set in config.toml (card_nvidia, card_amd)."
 default = "nvidia"
 apply = "card"
 choices = [
@@ -78,142 +55,226 @@ choices = [
   { value = "amd", label = "AMD" },
 ]
 
-# Light
-
 [[switch]]
-var = "VICTORY_AMBIENT"
-group = "light"
-label = "Light estimate"
-description = "Adds indirect light estimated from what is on screen, as a share of it. Dark scenes stay dark."
-default = "0.8"
+var = "LARP_UPSCALER"
+group = "engine"
+label = "Upscaler"
+description = "Off uses the game's upscaler. DLSS asks for NVIDIA Super Resolution and works only on NVIDIA cards. FSR asks for AMD FidelityFX Super Resolution 3.1 and works on any card."
+default = "off"
 choices = [
-  { value = "0.8", label = "0.8" },
-  { value = "1", label = "1" },
-  { value = "0.5", label = "0.5" },
-  { value = "", label = "Off" },
+  { value = "off", label = "Off" },
+  { value = "dlss", label = "DLSS (experimental, NVIDIA only)" },
+  { value = "fsr", label = "FSR 3.1 (experimental)" },
 ]
 
 [[switch]]
-var = "VICTORY_AMBIENT_AIR"
-group = "light"
-label = "Fog limit"
-description = "Most light the air may scatter, as a multiple of the light around it. None: as the title draws it."
-default = "1.5"
-choices = [
-  { value = "1.5", label = "1.5" },
-  { value = "1", label = "1" },
-  { value = "2", label = "2" },
-  { value = "", label = "None" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_SPECULAR"
-group = "light"
-label = "Reflection estimate"
-description = "Reflections that find nothing take the light estimate instead of the sky."
-default = "1"
-choices = [
-  { value = "1", label = "On" },
-  { value = "", label = "Off (the sky)" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_SHADE"
-group = "light"
-label = "Crease shade"
-description = "Strength and radius in metres of the shade the light estimate puts in creases. The fork uses 1.8 and 1.2."
+var = "LARP_RESOLUTION"
+group = "engine"
+label = "Resolution"
+description = "The size the game draws its picture at. The game picks 3840x2160 on its own. A smaller size makes the game draw its scene and effects smaller; some menu and HUD pictures stay at 3840x2160. Not tried with larp yet."
 default = ""
-experiment = true
 choices = [
-  { value = "", label = "1, 0.6 m", aliases = ["1,0.6"] },
-  { value = "1.8,1.2", label = "1.8, 1.2 m" },
+  { value = "", label = "Game default (3840x2160)" },
+  { value = "1920x1080", label = "1920x1080" },
+  { value = "2560x1440", label = "2560x1440" },
+  { value = "3840x2160", label = "3840x2160" },
 ]
 
 [[switch]]
-var = "VICTORY_RAYS_MISS"
-group = "light"
-label = "Rays miss while ray tracing is off"
-description = "With the structure builder off, every ray finds nothing and the game's own fallback light fills the pixel. The first start with it translates about 59 shaders again. No effect with the builder on."
+var = "LARP_UPSCALER_SCALE"
+group = "engine"
+label = "Upscaler render scale"
+description = "With DLSS or FSR, this sets the fraction of each output dimension to render. Choose a mode or type a number from 0.33 to 1. Larp rounds each dimension to its 16-pixel grid."
 default = ""
-experiment = true
+free = true
 choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
+  { value = "", label = "Default" },
+  { value = "1", label = "Native (1)" },
+  { value = "0.77", label = "Ultra quality (0.77)" },
+  { value = "0.6666667", label = "Quality (2/3)" },
+  { value = "0.58", label = "Balanced (0.58)" },
+  { value = "0.5", label = "Performance (0.5)" },
+  { value = "0.33333334", label = "Ultra performance (1/3)" },
 ]
 
 [[switch]]
-var = "VICTORY_AMBIENT_FLOOR"
-group = "light"
-label = "Light estimate floor"
-description = "Every point gets at least this share of the room's average light, so rooms lit by lamps do not go black. Needs the light estimate."
+var = "LARP_SHARPENING"
+group = "engine"
+label = "Upscaler sharpening"
+description = "With DLSS or FSR, sharpen the upscaled picture. Choose or type a strength from 0 to 1. Zero turns sharpening off."
 default = ""
-experiment = true
+free = true
 choices = [
-  { value = "", label = "None" },
+  { value = "", label = "Default" },
+  { value = "0", label = "Off" },
+  { value = "0.1", label = "0.1" },
+  { value = "0.2", label = "0.2" },
   { value = "0.3", label = "0.3" },
+  { value = "0.4", label = "0.4" },
   { value = "0.5", label = "0.5" },
+  { value = "0.6", label = "0.6" },
+  { value = "0.7", label = "0.7" },
+  { value = "0.8", label = "0.8" },
+  { value = "0.9", label = "0.9" },
+  { value = "1", label = "1" },
 ]
 
 [[switch]]
-var = "VICTORY_AMBIENT_SETTLE"
-group = "light"
-label = "Light estimate settling"
-description = "How fast the room's average light follows a change. Not set: 0.04 of the way each frame, about 6 seconds at 10 frames a second. 250: by the clock, about 0.6 seconds."
+var = "LARP_DLSS_PRESET"
+group = "engine"
+label = "DLSS model preset"
+description = "DLSS only. Larp asks for M by default. Choose NGX default to let the driver pick the model."
 default = ""
-experiment = true
 choices = [
-  { value = "", label = "By frame" },
-  { value = "250", label = "250 ms" },
+  { value = "", label = "Default" },
+  { value = "0", label = "NGX default" },
+  { value = "A", label = "A" },
+  { value = "B", label = "B" },
+  { value = "C", label = "C" },
+  { value = "D", label = "D" },
+  { value = "E", label = "E" },
+  { value = "F", label = "F" },
+  { value = "G", label = "G" },
+  { value = "H", label = "H" },
+  { value = "I", label = "I" },
+  { value = "J", label = "J" },
+  { value = "K", label = "K" },
+  { value = "L", label = "L" },
+  { value = "M", label = "M" },
+  { value = "N", label = "N" },
+  { value = "O", label = "O" },
 ]
 
 [[switch]]
-var = "VICTORY_AMBIENT_RT"
-group = "light"
-label = "Traced light kept near the estimate"
-description = "With ray tracing on, keeps the game's traced light between these multiples of the estimate. Not tried with the builder running."
+var = "LARP_DLSS_JITTER"
+group = "engine"
+label = "DLSS jitter"
+description = "DLSS only. Use the sampling offsets from the game or reverse their sign before DLSS reconstructs the picture."
 default = ""
-experiment = true
 choices = [
-  { value = "", label = "Off" },
-  { value = "0.5,1.5", label = "0.5 to 1.5" },
+  { value = "", label = "Default" },
+  { value = "normal", label = "Use game offsets" },
+  { value = "negate", label = "Reverse offsets" },
 ]
 
 [[switch]]
-var = "VICTORY_BVH_BUILDER"
-group = "light"
-label = "Ray tracing"
-description = "The title's own ray tracing. Upstream reports about half the frame rate and artifacts. Never run here yet. For a first run also turn on: Wait for free descriptor slots, Ray tracing: sizes after the list, First-lane reads of their own. Prepare with the same settings first."
+var = "LARP_DLSS_PATH"
+group = "engine"
+label = "DLSS model search path"
+description = "DLSS only. Type the folders NGX should search for models, separated by colons. Default uses the system model folders."
 default = ""
-experiment = true
+free = true
 choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
+  { value = "", label = "Default" },
 ]
 
 [[switch]]
-var = "VICTORY_WATER_LIGHT"
-group = "light"
-label = "Light inside water"
-description = "The water's own volume light. This renderer runs it unless set to 0, so 1 and not set are the same."
+var = "LARP_FSR_AUTO_EXPOSURE"
+group = "engine"
+label = "FSR automatic exposure"
+description = "FSR only. Follow the game's automatic exposure setting or turn it off."
 default = ""
 choices = [
-  { value = "", label = "On", aliases = ["1"] },
+  { value = "", label = "Default" },
+  { value = "1", label = "Follow game" },
   { value = "0", label = "Off" },
 ]
 
 [[switch]]
-var = "VICTORY_DYNAMIC_WAIT"
-group = "light"
-label = "Wait for free descriptor slots"
-description = "A draw with no free dynamic descriptor slot waits for one. Alternate: on and off every 20 seconds."
+var = "LARP_FSR_PRE_EXPOSURE"
+group = "engine"
+label = "FSR pre-exposure"
+description = "FSR only. Override the game's pre-exposure value for each frame. Choose a value or type a positive number."
 default = ""
+free = true
 choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-  { value = "alt", label = "Alternate" },
+  { value = "", label = "Default" },
+  { value = "0.5", label = "0.5" },
+  { value = "1", label = "1" },
+  { value = "2", label = "2" },
 ]
 
-# Window and overlays
+[[switch]]
+var = "LARP_DLSS_VK_TRACE"
+group = "engine"
+label = "Upscaler Vulkan log"
+description = "With DLSS or FSR, write Vulkan resource and command details to the run log. With DLSS this also enables the NGX log."
+default = ""
+choices = [
+  { value = "", label = "Default" },
+  { value = "0", label = "Off" },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "LARP_FRAME_GENERATOR"
+group = "engine"
+label = "Frame generator"
+description = "With DLSS or FSR upscaling, MVFG uses the game's motion vectors to generate extra frames. Choose MVFG and a frame multiplier to enable it. This is separate from NVIDIA Smooth Motion."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "Default" },
+  { value = "mvfg", label = "MVFG" },
+]
+
+[[switch]]
+var = "LARP_FRAME_GENERATION"
+group = "engine"
+label = "Frame multiplier"
+description = "With DLSS or FSR upscaling and MVFG selected, 2x adds one frame per game frame and 6x adds five. The game itself runs at the same rate."
+default = ""
+choices = [
+  { value = "", label = "Default" },
+  { value = "off", label = "Off" },
+  { value = "2x", label = "2x" },
+  { value = "3x", label = "3x" },
+  { value = "4x", label = "4x" },
+  { value = "5x", label = "5x" },
+  { value = "6x", label = "6x" },
+]
+
+[[switch]]
+var = "LARP_FG_HUDLESS"
+group = "engine"
+label = "Frame generator HUD capture"
+description = "While frame generation runs with DLSS or FSR upscaling, larp can copy the picture before the HUD is drawn. Turn this off to skip that copy. MVFG does not use it to remove the HUD."
+default = ""
+choices = [
+  { value = "", label = "Default" },
+  { value = "1", label = "Capture before HUD" },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "LARP_FG_PACE_MADE"
+group = "engine"
+label = "Generated frame timing"
+description = "With DLSS or FSR upscaling and MVFG active, choose when larp starts spacing out the frames it shows."
+default = ""
+choices = [
+  { value = "", label = "Default" },
+  { value = "1", label = "When the first generated frame is ready" },
+  { value = "0", label = "When the game presents" },
+]
+
+[[switch]]
+var = "LARP_MVFG_OFF"
+group = "engine"
+label = "MVFG rule overrides"
+description = "With DLSS or FSR upscaling and MVFG active, disable individual interpolation rules or flip motion vectors. Pick one flag or type several names separated by commas."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Default" },
+  { value = "nogap", label = "nogap" },
+  { value = "noedge", label = "noedge" },
+  { value = "noshade", label = "noshade" },
+  { value = "nocore", label = "nocore" },
+  { value = "noboth", label = "noboth" },
+  { value = "nofringe", label = "nofringe" },
+  { value = "mvflip", label = "mvflip" },
+]
 
 [[switch]]
 var = "NATIV64_WINDOW"
@@ -269,36 +330,12 @@ choices = [
 var = "NVPRESENT_ENABLE_SMOOTH_MOTION"
 group = "window"
 label = "Frame generation (NVIDIA Smooth Motion)"
-description = "The NVIDIA driver puts one made-up frame between every two the game draws, so the screen gets twice the frames. The game itself runs no faster and input feels the same. RTX 40 series and newer. From a low frame rate the made-up frames smear on fast motion. The renderer's own frame generation (DLSS) is Windows-only. The driver's log of a run of 2026-11-30 says it is on for the title; if nothing changes, add NVPRESENT_LOG_LEVEL=4 and NVPRESENT_LOG_FILE=<a file> to the extra line and that file says why."
+description = "The NVIDIA driver puts one made-up frame between every two the game draws, so the screen gets twice the frames. The game itself runs no faster and input feels the same. RTX 40 series and newer. From a low frame rate the made-up frames smear on fast motion. This driver setting does not use the frame generator in the Engine group. The driver's log of a run of 2026-11-30 says it is on for the title; if nothing changes, add NVPRESENT_LOG_LEVEL=4 and NVPRESENT_LOG_FILE=<a file> to the extra line and that file says why."
 default = ""
 choices = [
   { value = "", label = "Off" },
   { value = "1", label = "On" },
 ]
-
-[[switch]]
-var = "VICTORY_PANEL"
-group = "window"
-label = "Stats panel"
-description = "The statistics panel at start. F3 shows and hides it in game."
-default = ""
-choices = [
-  { value = "", label = "Hidden", aliases = ["0"] },
-  { value = "1", label = "Shown" },
-]
-
-[[switch]]
-var = "VICTORY_FPS_LINE"
-group = "window"
-label = "Frame rate line"
-description = "The frame rate in the top left corner while the stats panel is hidden."
-default = ""
-choices = [
-  { value = "", label = "Shown", aliases = ["1"] },
-  { value = "0", label = "Hidden" },
-]
-
-# Speed experiments
 
 [[switch]]
 var = "NATIV64_VICTORY_ALIAS_SPLIT"
@@ -337,22 +374,10 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_WC_NO_BACK"
-group = "speed"
-label = "Skip big copy-backs"
-description = "Shader writes into big write-combined copies are not copied back to title memory."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
 var = "VKD3D_PREFIX"
 group = "speed"
 label = "vkd3d-proton build"
-description = "Which local vkd3d-proton build the larp base loads (LD_PRELOAD). Picks a folder, not passed to the title. prefix-bigheap is prefix-diag2 whose older descriptor path takes 2^22 views. It was made for the removed Direct3D 12 engine on the AMD card with that path (vkd3d-proton fault report at no descriptor heap): the stock builds cap a view heap at 1,000,000 there, and the card faulted with that engine (runs rfOnxK, 7fbQTn, 2026-12-01). The larp base asks for 1,000,000 views, which the stock builds serve. The v32 builds carry the same patches on vkd3d-proton 3.2 (16ff748b, 2026-12-04) and are built by nativ64-amd-target's scripts/build-vkd3d-prefix.sh."
+description = "Which local vkd3d-proton build the larp base loads (LD_PRELOAD). Picks a folder, not passed to the title. prefix-bigheap is prefix-diag2 whose older descriptor path takes 2^22 views. The larp base asks for 1,000,000 views, which the stock builds serve. The v32 builds carry the same patches on vkd3d-proton 3.2 (16ff748b, 2026-12-04) and are built by nativ64-amd-target's scripts/build-vkd3d-prefix.sh."
 default = "prefix-diag2"
 experiment = true
 apply = "vkd3d-prefix"
@@ -365,224 +390,10 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_CARD_WINDOWS_MB"
-group = "speed"
-label = "Card room for windows"
-description = "MiB of card memory for mapped windows. Not set: a share of the card's budget, at most 4096."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "From the card's budget" },
-  { value = "8192", label = "8192 MiB" },
-]
-
-[[switch]]
-var = "VICTORY_SUBMIT_FRAMES"
-group = "speed"
-label = "Frames waiting to be sent"
-description = "How many presents may wait in the submit line when the title's present call returns. The fork uses 2."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "1", aliases = ["1"] },
-  { value = "2", label = "2" },
-]
-
-[[switch]]
-var = "VICTORY_SUBMIT_DEPTH"
-group = "speed"
-label = "Submissions waiting to be sent"
-description = "How many submissions may wait in the submit line before the title's submit call waits; 64 is about two frames. The fork uses 128."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "64", aliases = ["64"] },
-  { value = "128", label = "128" },
-]
-
-[[switch]]
-var = "VICTORY_REAPER"
-group = "speed"
-label = "Free objects on their own thread"
-description = "Textures and buffers the title is done with are freed by a thread of their own, not by the thread that finished the frame."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TABLE_BATCH"
-group = "speed"
-label = "Descriptor copies of a table in one call"
-description = "The copies made for one fresh descriptor table wait and go to the host in one call. Measured slower on this stack (31 ns a slot against 17.6); kept to try on other cards."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TABLE_RETIRE"
-group = "speed"
-label = "Resources of a table let go together"
-description = "The resources that the slots of one fresh descriptor table held are let go with one take of the lock at the table's end. Measured gain: about 10 ns per slot that changes its resource."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-# Picture experiments
-
-[[switch]]
-var = "VICTORY_TEXTURE_NO_WAIT"
-group = "picture"
-label = "Draw before textures arrive"
-description = "Draws do not wait for a texture upload still under way."
-default = "1"
-experiment = true
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
-]
-
-[[switch]]
-var = "VICTORY_KEEP_SHOWN"
-group = "picture"
-label = "Keep the old texture shown"
-description = "What a slot shows while its new texture is made. Checked: only when the title moved the same texture."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Same kind elsewhere", aliases = ["1"] },
-  { value = "checked", label = "Checked" },
-  { value = "0", label = "Never" },
-  { value = "2", label = "Any of the same dimension" },
-]
-
-[[switch]]
-var = "VICTORY_RT_RESOLVE"
-group = "picture"
-label = "Ray-tracing resolve programs"
-description = "Runs the ray-tracing resolve programs even without ray tracing. Not set: left out."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Left out", aliases = ["0"] },
-  { value = "1", label = "Run" },
-]
-
-[[switch]]
-var = "VICTORY_SKIP_PIPELINES"
-group = "picture"
-label = "Skip list"
-description = "Eight compute programs left out since run 12, when a tester's list of driver hangs was taken over: five ray-tracing resolves, the laser light's traced shadow, a dummy resolve, and the batch of props drawn without culling (CS_Prop_BatchNoCull). With that last one left out its props are not drawn. Upstream runs all eight. The fault that made us add the list was later traced elsewhere, so the props may be safe to draw again; untried since run 11, where the card faulted in that program."
-default = "32ed072b9f845048,3b9d6c2ddaae83d8,3e7e04c03727b40c,479975ca9ff7e370,569d5818db7555f3,9fb1ebea2c1a32d4,a9c43aa1a29e7b32,fdd56d97a806bcca"
-experiment = true
-choices = [
-  { value = "32ed072b9f845048,3b9d6c2ddaae83d8,3e7e04c03727b40c,479975ca9ff7e370,569d5818db7555f3,9fb1ebea2c1a32d4,a9c43aa1a29e7b32,fdd56d97a806bcca", label = "On" },
-  { value = "32ed072b9f845048,3b9d6c2ddaae83d8,3e7e04c03727b40c,479975ca9ff7e370,569d5818db7555f3,9fb1ebea2c1a32d4,a9c43aa1a29e7b32", label = "The seven ray-tracing ones (props drawn)" },
-  { value = "", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_TEXTURE_AUDIT_DUMP"
-group = "picture"
-label = "Texture audit files"
-description = "Writes that many differing and matching textures as DDS files under frames/texture-audit/."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "None", aliases = ["0"] },
-  { value = "20", label = "20" },
-]
-
-[[switch]]
-var = "VICTORY_HEAP_RECHECK_LONG"
-group = "picture"
-label = "Late looks at indexed textures"
-description = "After its first five looks, a texture picked by index is looked at again every 400 frames for later writes. 0: no more looks, the old behaviour."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Every 400 frames", aliases = ["400"] },
-  { value = "0", label = "None" },
-]
-
-[[switch]]
-var = "VICTORY_OBJECT_NOTES"
-group = "picture"
-label = "Write notes reach texture objects"
-description = "Memory noted as written makes the slots of texture objects there upload again, as it does for placed views. Off: only counted."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PAGE_WRITES"
-group = "picture"
-label = "DirectStorage writes into pages"
-description = "What a DirectStorage write into mapped pages does: open the guarded copies under it, make the textures under it upload again (slots), or both."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Guarded copies", aliases = ["guards"] },
-  { value = "slots", label = "Texture slots" },
-  { value = "1", label = "Both" },
-]
-
-[[switch]]
-var = "VICTORY_BAKE_TEXTURES_MS"
-group = "picture"
-label = "Texture time before a bake"
-description = "Milliseconds the texture pass may take just before the title bakes skin and decorations into its own textures. The fork uses 20000."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "1500 ms", aliases = ["1500"] },
-  { value = "20000", label = "20000 ms" },
-  { value = "0", label = "0 (only the bake's own sources)" },
-]
-
-# Console experiments
-
-[[switch]]
-var = "VICTORY_CARD_HARD_PERCENT"
-group = "picture"
-label = "Card memory hard line"
-description = "No new textures picked by index once the card's real memory use passes this share of its budget. Run 23 sat at 97.6 percent."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "97", label = "97 percent" },
-  { value = "95", label = "95 percent" },
-]
-
-[[switch]]
-var = "VICTORY_BAKE_ROOM"
-group = "picture"
-label = "Room for a bake's textures"
-description = "A texture bake (a face, decorations) gets its textures even when the card says it has no room, while under 97 percent of the budget."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
 var = "NATIV64_CONSOLE_MODE"
 group = "console"
 label = "Console"
-description = "The console the title is told it runs on. It sets the device type, the title's memory and the renderer's model together. On Series S the title should draw its scene at about 1280x720, scale it up with its own upscaler and get less memory. Series S crashed in its one run here (run 28: a divide by zero in the title as it made its 1280x720 targets, 34 seconds in). The same crash at the same place is reported on Windows with this profile and is not fixed there, so it is the title's own. With Series S, turn on 'Patch: Series S uses the game's own upscaler', which should avoid it (untried)."
+description = "The console the title is told it runs on. It sets the device type, the title's memory and the renderer's model together. On Series S the title should draw its scene at about 1280x720, scale it up with its own upscaler and get less memory. Series S crashed in its one run here (run 28: a divide by zero in the title as it made its 1280x720 targets, 34 seconds in). The same crash at the same place is reported on Windows with this profile and is not fixed there, so it is the title's own."
 default = ""
 choices = [
   { value = "", label = "Series X (as before)" },
@@ -632,7 +443,7 @@ label = "Mouse look deadzone lift"
 description = "Lifts slow mouse motion over the stick deadzone of the game, so a slow sweep still turns the camera. 0.24 is the game's deadzone, as larp uses it. The camera stops 40 ms after the mouse does."
 default = ""
 choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "0.24", label = "0.24 (the game's deadzone)" },
 ]
 
@@ -662,11 +473,23 @@ choices = [
 var = "NATIV64_CHEATS"
 group = "gameplay"
 label = "Cheats"
-description = "Adds a Cheats page to the larp base's F10 menu. Only the larp engine reads this; the other engines ignore it. The page runs the game's own cheats and helpers, once per pick: restore health, wanted level up or down, the next weather, the clock forward, five vehicles, and +$10,000 or +$1,000,000. The menu never marks the save as cheated, but the money rows put real cash in the player's inventory, and a save keeps it. Off: no Cheats page, and the game's code is left as it is."
+description = "Adds a Cheats page to the larp base's F10 menu. The page runs the game's own cheats and helpers, once per pick: restore health, wanted level up or down, the next weather, the clock forward, five vehicles, and +$10,000 or +$1,000,000. The menu never marks the save as cheated, but the money rows put real cash in the player's inventory, and a save keeps it. Off: no Cheats page, and the game's code is left as it is."
 default = ""
 choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_SPEEDOMETER"
+group = "gameplay"
+label = "Vehicle speed"
+description = "Show speed in larp's F9 panel with Cheats on. A dash means no checked reading for the current vehicle."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "km/h" },
+  { value = "mph", label = "mph" },
 ]
 
 [[switch]]
@@ -676,7 +499,7 @@ label = "Gamepad rumble"
 description = "The game's rumble goes to the gamepad through the kernel's force feedback: Xbox and PlayStation pads, and Steam's virtual pad, which passes it to the controller. A pad without rumble is one line in the log."
 default = ""
 choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
 ]
 
@@ -694,114 +517,6 @@ choices = [
   { value = "magenta", label = "Magenta" },
   { value = "white", label = "White" },
   { value = "off", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_DS_TRIGGERS"
-group = "console"
-label = "Patch: DualSense adaptive triggers"
-description = "A DualSense's triggers resist and vibrate as the game's PlayStation version makes them (a patch of the game's pad code), or a test or demo effect. Needs write access to the pad's hidraw node. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "The game's effects" },
-  { value = "2", label = "Test: strong vibration" },
-  { value = "3", label = "Demo: the game's presets" },
-]
-
-[[switch]]
-var = "VICTORY_MNK"
-group = "console"
-label = "Patch: Darner mouse and keyboard"
-description = "The mouse turns the camera directly (a patch of the game's camera code), the mouse buttons change with the seat (driving: left RB, right LB), the keys follow Darner's table and a bindings.ini, and the mouse is let go on menus and taken back after. F10 lets it go, a click takes it back, [ and ] change the sensitivity. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_MOUSE_SENS"
-group = "console"
-label = "Darner mouse sensitivity"
-description = "With the Darner mouse: radians of turn per mouse count. Type a number in the box, 0.00005 to 0.05."
-default = ""
-free = true
-choices = [
-  { value = "", label = "0.0015 (Darner's)" },
-  { value = "0.001", label = "0.001" },
-  { value = "0.0025", label = "0.0025" },
-]
-
-[[switch]]
-var = "VICTORY_WHEEL_SENS"
-group = "console"
-label = "Darner weapon wheel sensitivity"
-description = "With the Darner mouse: how far a mouse count pushes the stick on the weapon wheel. Type a number in the box, 0.0005 to 0.1."
-default = ""
-free = true
-choices = [
-  { value = "", label = "0.008 (Darner's)" },
-]
-
-[[switch]]
-var = "VICTORY_NATIVE_MOUSE"
-group = "console"
-label = "Darner mouse turns the camera"
-description = "With the Darner mouse: Off leaves the camera to the gamepad stick and patches nothing of the camera; keys and buttons still work."
-default = ""
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_MNK_BINDINGS"
-group = "console"
-label = "Darner bindings file"
-description = "With the Darner mouse: a bindings.ini in Darner's format (A = Shift, Enter; MoveUp = W). Type its full path in the box."
-default = ""
-free = true
-choices = [
-  { value = "", label = "Darner's own" },
-]
-
-[[switch]]
-var = "VICTORY_BINDINGS_ONLY"
-group = "console"
-label = "Darner bindings file only"
-description = "With the Darner mouse: only the keys the bindings file names press anything."
-default = ""
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PROMPTS"
-group = "console"
-label = "Patch: button prompts"
-description = "PlayStation symbols or keyboard key caps in place of the game's Xbox button pictures (a patch of the game's interface loading; a wrong picture could blank the interface, so it is checked before use). Key caps show the keys of the keyboard map in use. Auto means PlayStation symbols when a PlayStation pad is connected at the start. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Xbox (as the game has them)" },
-  { value = "playstation", label = "PlayStation symbols" },
-  { value = "keys", label = "Keyboard key caps" },
-  { value = "auto", label = "PlayStation symbols with a PlayStation pad" },
-]
-
-[[switch]]
-var = "VICTORY_PROMPT_FONT"
-group = "console"
-label = "Key cap font"
-description = "A TrueType font file for the letters on key caps and the PlayStation shoulder buttons. Type its full path in the box. Not set: DejaVu Sans Bold, Noto Sans Bold or Liberation Sans Bold."
-default = ""
-free = true
-choices = [
-  { value = "", label = "A system font" },
 ]
 
 # Sound: the console's DSP streams (2026-11-29). Run 43's log: the title uses nine of them.
@@ -850,23 +565,12 @@ choices = [
 id = "captures"
 group = "diagnostics"
 label = "Frame captures"
-description = "Saves frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
+description = "Requires the diagnostics runner. Saves frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
 default = "on"
 apply = "captures"
 choices = [
   { value = "on", label = "On" },
   { value = "off", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_CRUMBS"
-group = "diagnostics"
-label = "Breadcrumbs"
-description = "Each command list notes how far the card got, read when a wait for the card does not end."
-default = "1"
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
 ]
 
 [[switch]]
@@ -881,32 +585,10 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_FETCH_CHECK"
-group = "diagnostics"
-label = "Fetch check"
-description = "Hashes what comes down from the card, so a piece caught mid-write is fetched again."
-default = "1"
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
-]
-
-[[switch]]
-var = "VICTORY_PASS_TIMES"
-group = "diagnostics"
-label = "Card time per pipeline"
-description = "Logs the card's time per pipeline every 5 seconds. For measuring only."
-default = ""
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
 var = "VKD3D_CONFIG"
 group = "diagnostics"
 label = "vkd3d-proton fault report"
-description = "vkd3d-proton reports what the card says when it faults. With breadcrumbs: also where in a list. No descriptor heap also keeps vkd3d-proton off VK_EXT_descriptor_heap: on the AMD card's radv driver that path deforms character mouths (run kHqDK7, 2026-12-01). The removed Direct3D 12 engine needed the prefix-bigheap build with it; the larp base does not."
+description = "vkd3d-proton reports what the card says when it faults. With breadcrumbs: also where in a list. No descriptor heap also keeps vkd3d-proton off VK_EXT_descriptor_heap: on the AMD card's radv driver that path deforms character mouths (run kHqDK7, 2026-12-01). The stock builds support this setting on larp."
 default = "fault"
 choices = [
   { value = "fault", label = "Fault" },
@@ -931,119 +613,6 @@ choices = [
 # the renderer does when the variable is not set.
 
 [[switch]]
-var = "VICTORY_THIN_GATE"
-group = "speed"
-label = "Hold lists back for descriptor slots"
-description = "Recorded lists wait their turn when few descriptor slots are free. Upstream suspects this holds the submitting thread on our base (17 to 25 ms a frame on one PC, not confirmed). Off: no list waits."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On", aliases = ["1"] },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_STALE_TEXTURES"
-group = "picture"
-label = "Texture made stale by a newer neighbour"
-description = "When a newer texture is placed over the start of an older one, the older is taken as stale. Upstream found small textures lying back to back make each other stale this way. Never: a quick test of that."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Where it starts in the other's smallest levels" },
-  { value = "overlap", label = "Wherever they overlap" },
-  { value = "0", label = "Never" },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_WORKERS"
-group = "speed"
-label = "Pipeline workers"
-description = "How many threads make pipelines. More finishes the early list sooner and takes more of the processor from the title while it lasts."
-default = "12"
-experiment = true
-choices = [
-  { value = "12", label = "12 (as played)" },
-  { value = "", label = "Automatic" },
-  { value = "8", label = "8" },
-  { value = "16", label = "16" },
-  { value = "24", label = "24" },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_SLOW"
-group = "speed"
-label = "Slow pipelines few at a time"
-description = "Pipelines known to take long, that no draw has asked for, use a quarter of the workers. Off (as played, and upstream's launcher setting): made in the order the title creates them."
-default = "0"
-experiment = true
-choices = [
-  { value = "0", label = "Off (as played)" },
-  { value = "", label = "On", aliases = ["1"] },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_LOWEST"
-group = "speed"
-label = "Pipeline workers at the lowest priority"
-description = "The pipeline workers run below the title's loading and streaming threads. Off (as played, and upstream's launcher setting): level with the streaming thread, so pipelines arrive sooner."
-default = "0"
-experiment = true
-choices = [
-  { value = "0", label = "Off (as played)" },
-  { value = "", label = "On", aliases = ["1"] },
-]
-
-[[switch]]
-var = "VICTORY_SLOT_EVICT"
-group = "speed"
-label = "Letting textures go when the card fills"
-description = "Which rule lets idle textures go as the card's memory fills. Upstream's rule is its launcher's default now; ours replaced it because it held no line in a long play here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "By the slot tables (ours)" },
-  { value = "1", label = "Upstream's rule" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_SLOT_EVICT_CHECK"
-group = "speed"
-label = "Check a texture again before letting it go"
-description = "When the card fills and a texture is let go with its slots, the heap, slot and view chosen are checked again first; a texture whose slot is busy or now holds another view is kept (upstream's fix for one-frame flashes, #3750). No cost in frame time. It acts only once the card's memory fills, which no run here has reached. The end of the log line 'copies let go with their slots' counts what it kept."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_ALLOCATOR_TRIM"
-group = "speed"
-label = "Give command memory back"
-description = "A list's command memory is replaced when 30 seconds old, so what a loading frame once took is given back. Saves memory (upstream: about 2.3 GB); no frame rate change measured upstream."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_BUDGET_PACK"
-group = "speed"
-label = "Pack the lists' budget words"
-description = "The lists' 256-byte budget words share 64 KiB buffers. Saves memory (upstream: 37 MB in the first area); no frame rate change measured upstream."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
 var = "VKD3D_DISABLE_EXTENSIONS"
 group = "diagnostics"
 label = "vkd3d-proton without NVIDIA raw access chains"
@@ -1053,220 +622,6 @@ experiment = true
 choices = [
   { value = "", label = "Off (uses them)" },
   { value = "VK_NV_raw_access_chains", label = "On" },
-]
-
-# Ported from VIctory-NVIDIA pull requests on 2026-11-28 (picture, shaders, ray tracing)
-
-[[switch]]
-var = "VICTORY_MESH_ONLY_X"
-group = "picture"
-label = "Mesh draws that give only a width"
-description = "Indirect mesh draws whose records give one number run that many groups, as the console does. Before, they were dropped (missing geometry). Off brings back the old behaviour."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_UNORDERED_NOW_KB"
-group = "picture"
-label = "Small written textures copied at once"
-description = "Small textures that shaders write (the terrain's page table) get their copy on the card when their view is written. Off is as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On (up to 1 MiB)" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_WINDOW_REACH_KB"
-group = "picture"
-label = "Reach past a 4 MiB cell"
-description = "How far a buffer asked for without a length may reach past its 4 MiB cell. Upstream uses 2 MiB; it costs memory held twice."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "2048", label = "2 MiB" },
-]
-
-[[switch]]
-var = "VICTORY_INDIRECT_WIDE"
-group = "picture"
-label = "Wide tile lists"
-description = "The title's light tile lists run up to a million groups in one dispatch. Cut limits them to 65,535 as before on NVIDIA (parts of the lighting were then left out)."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Cut at 65,535" },
-  { value = "force", label = "On for any card" },
-]
-
-[[switch]]
-var = "VICTORY_SHADOW_LIFT"
-group = "picture"
-label = "Lift dark pixels (Series S)"
-description = "Lifts the darkest scene pixels before the interface is drawn over them. Only in Series S mode. Cosmetic."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "0.1", label = "0.1" },
-  { value = "0.2", label = "0.2" },
-  { value = "0.3", label = "0.3" },
-]
-
-[[switch]]
-var = "VICTORY_NAN_SCRUB"
-group = "picture"
-label = "Scrub invalid colours"
-description = "Invalid numbers a shader writes as a colour become black, so they cannot spread as blocks through later passes. Shaders are translated again when this changes: prepare first."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_WAVE_SPLIT"
-group = "picture"
-label = "Split-wave fallback for shaders"
-description = "Compute shaders that need 64-lane waves and have no other translation get a split form. Upstream has this on. Shaders are translated again when this changes: prepare first."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_WAVE_WIDE"
-group = "picture"
-label = "Wave-wide form for three shaders"
-description = "Three more 64-lane shaders are translated in the wave-wide form. Off leaves them out as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_LEAN"
-group = "light"
-label = "Leaner stand-in light passes"
-description = "How the stand-in for indirect light runs its passes. Wide gather gives the same bytes in about half the card time (measured on the integrated Radeon)."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Wide gather" },
-  { value = "0", label = "As before" },
-  { value = "3", label = "Wide gather and mean" },
-  { value = "7", label = "Wide gather, mean, reuse" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_ASIDE"
-group = "light"
-label = "Stand-in light made aside"
-description = "The stand-in's pipelines are made on a thread of the renderer and the passes are left out until they are ready, so their making cannot stall a frame."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_BVH_SIZE_COPY"
-group = "light"
-label = "Ray tracing: sizes after the list"
-description = "With ray tracing on, the title's copies of each structure's size happen after the card has written them. Before, another structure's size was copied."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_FIRSTLANE_OWN"
-group = "light"
-label = "First-lane reads of their own"
-description = "Needed on NVIDIA and other 32-lane cards for three of the ray-tracing builder's programs."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_BVH_BUILDER_WAIT_MS"
-group = "light"
-label = "Ray tracing: wait for the builder's programs"
-description = "How long a frame waits for the workers to make the builder's 53 programs. Until all are made the builder is off for that frame."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "2 seconds" },
-  { value = "500", label = "Half a second" },
-  { value = "0", label = "No wait" },
-]
-
-[[switch]]
-var = "VICTORY_BVH_BUILDER_ON_THE_SPOT"
-group = "light"
-label = "Ray tracing: builder programs made on the spot"
-description = "The title's thread makes the builder's programs one by one, as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_RT_SKIN"
-group = "light"
-label = "Skinning for rays while rays miss"
-description = "Runs the skinning passes that only serve ray tracing even when every ray is made to miss."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Ported on 2026-11-28 with the runtime's side (upstream #1014, #1038, #1184)
-
-[[switch]]
-var = "VICTORY_GPU_RO_CHECK"
-group = "diagnostics"
-label = "Check GPU-read-only memory"
-description = "Run this once before the switch below. The log should show memory noted as GPU-read-only, a non-zero amount that would be left out, and no warning that bytes changed inside it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_GPU_RO_SKIP"
-group = "speed"
-label = "Leave out GPU-read-only memory"
-description = "Memory the game marked as read-only for the card is not copied back after shaders run. Upstream has this on. Run the check above first: if the game's shaders write there anyway, their writes are lost."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
 ]
 
 [[switch]]
@@ -1282,1501 +637,6 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_LAZY_LAND"
-group = "speed"
-label = "Lazy landing"
-description = "What the card writes into the game's private memory stays on our side until the processor touches the page. Upstream reports large gains on one PC. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LAZY_FETCH"
-group = "speed"
-label = "Lazy fetch (with lazy landing)"
-description = "Pieces stay on the card and are fetched only when touched. May deadlock: try only after lazy landing alone has run well."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Ported on 2026-11-28: the submitting thread (upstream #127, #1062, #501, #875, #740)
-
-[[switch]]
-var = "VICTORY_ASK_FIRST"
-group = "speed"
-label = "Ask the write watch early"
-description = "The frame's one question to the write watch starts on a thread of its own beside the planning of card steps. Upstream claims about 12 ms a frame on one PC; here it is asked again whenever a landing came in between, so the gain may be smaller."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_MEMORY_OWNED"
-group = "speed"
-label = "Ray-tracing arenas tell their own writes"
-description = "With ray tracing on, the renderer's own writes into its arenas are noted directly and the kernel is not asked about them. Off asks the kernel as before. No effect without ray tracing."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_LAZY_COMPARE_MB"
-group = "speed"
-label = "Compare big card copies only where written lately"
-description = "Copies on the card at least this large are compared only on pieces written lately, plus a slow sweep. Upstream: frames 4 to 6 % faster on one PC. A piece written for the first time reaches the game about two frames late."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "64", label = "64 MiB and larger" },
-  { value = "16", label = "16 MiB and larger" },
-]
-
-[[switch]]
-var = "VICTORY_LAZY_NARROW"
-group = "speed"
-label = "Lazy compare: narrow waits"
-description = "With the switch above: steps wait only for the pieces written lately of such copies."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SCRATCH_SHARED"
-group = "speed"
-label = "Root constants in shared scratch"
-description = "Root constants go to shared scratch memory that card steps can fill. Upstream has this on."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PLACED_FILLS"
-group = "speed"
-label = "Constant fills from a placed copy on the card"
-description = "A constant fill whose bytes sit behind a placed copy reads them on the card instead of refusing the submission's card steps."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Patches of the game's code in memory (2026-11-28). Each checks the bytes it expects first.
-
-[[switch]]
-var = "VICTORY_NATIVE_1440P"
-group = "console"
-label = "Patch: 1440p output, 1440p scene"
-description = "Series X only. The game draws a 2560x1440 picture with its scene at 2560x1440 and the interface laid out as on Series S. Upstream checked it in game; never run here. Choose one of the four scene patches."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_RENDER_1080P"
-group = "console"
-label = "Patch: 1440p output, 1080p scene"
-description = "Series X only. 2560x1440 output with the scene at 1920x1080, upscaled by the game. Fewer pixels for the card. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_RENDER_720P"
-group = "console"
-label = "Patch: 1440p output, 720p scene"
-description = "Series X only. 2560x1440 output with the scene at 1280x720. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_NATIVE_4K"
-group = "console"
-label = "Patch: full 4K scene"
-description = "Series X only. 3840x2160 output with the scene at full size and bigger memory budgets. Costs frame rate, and the bigger budgets may be refused. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_ULTRAWIDE"
-group = "console"
-label = "Patch: ultrawide output"
-description = "The game draws a picture of this size instead of 16:9 with bars, and lays out its menus, HUD, pause map and camera for it (larp's port of the VI-Ultrawide mod). Pick the size of your screen and Full screen under Window. Refused together with one of the four scene patches. Never run here."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "3440x1440", label = "3440x1440 (21:9)" },
-  { value = "2560x1080", label = "2560x1080 (21:9)" },
-  { value = "3840x1600", label = "3840x1600 (21:9)" },
-  { value = "5120x1440", label = "5120x1440 (32:9)" },
-  { value = "5120x2160", label = "5120x2160 (21:9)" },
-]
-
-[[switch]]
-var = "VICTORY_FIRST_PERSON"
-group = "console"
-label = "Patch: first-person view"
-description = "The game's hidden first-person camera (larp's hook). F7 in the game window switches between it and the game's own view; pick whether the run starts in it. Off leaves the camera code as shipped and F7 does nothing."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "key", label = "F7 switches it, start in the game's view" },
-  { value = "1", label = "F7 switches it, start in first person" },
-]
-
-[[switch]]
-var = "VICTORY_STREAM_BUDGET_MB"
-group = "console"
-label = "Patch: streaming memory budget"
-description = "Lowers the game's own budget for streamed textures and buffers to this many MB, and its per-category budgets in the same ratio, so it streams less on a card with less memory than the console. The game then keeps lower texture levels. Values from larp's guide: 3000 for 12 GB cards, 2500 for 8 to 10 GB, 1500 for 6 GB. A value at or above the game's own changes nothing. Type another number in the box."
-default = ""
-experiment = true
-free = true
-choices = [
-  { value = "", label = "The game's own" },
-  { value = "3000", label = "3000 MB" },
-  { value = "2500", label = "2500 MB" },
-  { value = "2000", label = "2000 MB" },
-  { value = "1500", label = "1500 MB" },
-]
-
-[[switch]]
-var = "VICTORY_ROOT_SIZES"
-group = "console"
-label = "Patch: root view sizes"
-description = "The game's two setters of root buffer views tell the renderer each view's size (larp's hook), so a draw brings only that many bytes of the game's memory up to date instead of the rest of the buffer, for the big graphics heap up to 174 MB. Less copying and fewer waits for earlier frames. If the game's size is ever too small, those draws read stale bytes: stretched or exploded meshes, wrong colours. Count only measures without cutting anything, for comparison. Needs a renderer build that takes the sizes; others ignore it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-  { value = "check", label = "Count only" },
-]
-
-[[switch]]
-var = "VICTORY_RENDERER_TEMPORAL"
-group = "console"
-label = "Patch: Series S uses the game's own upscaler"
-description = "Series S only. The game takes its own upscaler instead of FidelityFX, whose setup leaves a zero the game then divides by (the Series S crash of run 28). Should avoid that crash; not tried in a run."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TITLE_FPS"
-group = "speed"
-label = "Patch: frame rate the game is told"
-description = "The frame rate the game believes it runs at (its simulation step and pacing). It does not change how fast frames are made."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Not patched" },
-  { value = "30", label = "30" },
-  { value = "60", label = "60" },
-  { value = "clock", label = "As our frame clock" },
-]
-
-[[switch]]
-var = "VICTORY_WATCHDOG"
-group = "diagnostics"
-label = "Patch: the game's hang detector"
-description = "Off stops the game from ending itself after 30 seconds without progress on a thread. It hides real hangs, so use it only for slow runs and diagnosis."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On (as shipped)" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_WATCHDOG_FEED"
-group = "diagnostics"
-label = "Patch: feed the hang detector during our waits"
-description = "On keeps the game's hang detector armed but tells it the game is advancing while one of our own long waits is under way, as larp does during pipeline waits. No wait reports itself yet: the renderer does not tell its pipeline waits, so for now this changes nothing. Ignored when the hang detector is Off."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_VIEW_FINISH_GUARD"
-group = "diagnostics"
-label = "Patch: view finish guard"
-description = "On, the game leaves out of one frame's view an object its instance map does not hold, instead of waiting on it until its hang detector ends the game (larp's guard). Each case is logged as 'view finish:'. On by default; Off leaves the game's code as shipped."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On (larp's guard)" },
-  { value = "0", label = "Off (as shipped)" },
-]
-
-# The game's own graphics settings (2026-11-29). The dump reads only. Its companion, which sets
-# single fields, takes free text, so it has no entry here: NATIV64_VICTORY_SETTINGS_SET.
-
-[[switch]]
-var = "NATIV64_VICTORY_SETTINGS_DUMP"
-group = "diagnostics"
-label = "Log of the game's graphics settings"
-description = "Writes the game's graphics settings to the log once they stand still and after each change, six times at most. Compare a Series S run with a Series X run: scripts/session-2026-11-29/settings-diff.py."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Ported on 2026-11-28, second round (upstream #393, #124, #818, #62, #428, #718). None tried in a run.
-
-[[switch]]
-var = "VICTORY_AMBIENT_SPECULAR_NO_DEPTH"
-group = "light"
-label = "Reflections: sky bounded where no depth is found"
-description = "Where the reflection estimate cannot run because the miss program has no depth, the sky's light is held to this multiple of the light around. First thing to try for glossy floors and walls that mirror the sky indoors. Needs the reflection estimate on. The run log counts the bounded dispatches every ten seconds."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "1 (the fork's default)" },
-  { value = "2", label = "2" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_SPECULAR_ALPHA"
-group = "light"
-label = "Reflections on glass and other transparent surfaces"
-description = "Estimate: they take the light estimate, as opaque surfaces do. Bounded: they keep the sky's light up to a multiple of the light around; the fork's players confirmed it at 1 for glowing eyes and glass. The title's: the sky as the game draws it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Estimate (as before)", aliases = ["1"] },
-  { value = "bound", label = "Bounded at 1" },
-  { value = "bound:2", label = "Bounded at 2" },
-  { value = "0", label = "The title's sky", aliases = ["off", "title"] },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_SPECULAR_BOUND"
-group = "light"
-label = "Reflections: light around where no depth is found"
-description = "Reflections that find nothing and have no depth take the light around, whatever their direction. An alternative to the bound above."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_REFLECT"
-group = "light"
-label = "Reflections held after their resolve"
-description = "Holds the resolved reflections to this multiple of the light around, hue kept. Does nothing until the next setting names the resolves. The fork gives no tested value."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "2", label = "2" },
-  { value = "4", label = "4" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_REFLECT_IN"
-group = "light"
-label = "Reflections held: which resolves"
-description = "The programs whose output the setting above holds."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "None" },
-  { value = "CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha", label = "Opaque and transparent resolves" },
-]
-
-[[switch]]
-var = "VICTORY_RAYMISS_KEEP"
-group = "light"
-label = "Reflections: the sky's miss program"
-description = "Left out: rays that find nothing keep what the screen-space passes found, for opaque and transparent surfaces. The fork's fix for white grain on floors seen at a grazing angle. Not together with the reflection estimate, which then has nothing to correct. No effect with ray tracing on."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Runs (as before)" },
-  { value = "0", label = "Left out" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_MAGENTA"
-group = "light"
-label = "Light estimate: magenta filter only"
-description = "Of the two filters of the light probes' memory, only the magenta one runs; the blue one lets more violet through. As the AMD reference fork has it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Both filters" },
-  { value = "1", label = "Magenta only" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_MOST"
-group = "light"
-label = "Light estimate: most of the game's own light kept"
-description = "How much of the game's leftover diffuse light is kept, as a multiple of the estimate."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "4" },
-  { value = "2", label = "2" },
-  { value = "8", label = "8" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_SECOND"
-group = "light"
-label = "Light estimate: cap on the second light image"
-description = "A probe. The fork saw dark blocks on walls at a very low value."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "1" },
-  { value = "4", label = "4" },
-]
-
-[[switch]]
-var = "VICTORY_CARD_BEFORE_FAST"
-group = "speed"
-label = "Card sends taken beside the preparing"
-description = "Worker threads copy the changed bytes for the card while the submitting thread goes on preparing, in place of the thread copying them itself. At most about 3 ms a frame to gain here. Batched puts the sends' list in the submission's own call, as the fork does; it needed an extra barrier in tests and has one more untested risk, so try On first. The run log gets a line with the time waited."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off", aliases = ["0"] },
-  { value = "1", label = "On" },
-  { value = "2", label = "On, batched" },
-]
-
-[[switch]]
-var = "VICTORY_SEND_THREADS"
-group = "speed"
-label = "Card sends: worker threads"
-description = "How many threads take the sends with the setting above."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "2" },
-  { value = "4", label = "4" },
-  { value = "8", label = "8" },
-]
-
-# From upstream's merges of 2026-11-29 (each on; the other choice is the way back)
-
-[[switch]]
-var = "VICTORY_LDS_BOUNDS_EXEMPT"
-group = "picture"
-label = "Face programs free of the shared-memory bounds"
-description = "The 25 programs that build faces (the face network and the head normals) use shared memory past the size their headers give. Held to that size their results were zeros: faces drew as eyes and teeth only upstream. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On (the 25 face programs)" },
-  { value = "0", label = "Off (bounds for all)" },
-]
-
-[[switch]]
-var = "VICTORY_PARTIAL_WRITTEN"
-group = "picture"
-label = "Partly loaded textures read again after a write"
-description = "A texture that streams in was read at most every 30 frames, so it could show another texture's bytes for that long. On: read again the frame after a write is seen. Costs some time on the submitting thread while textures stream."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (every 30 frames)" },
-]
-
-[[switch]]
-var = "NATIV64_VICTORY_BCPACK"
-group = "picture"
-label = "Packed textures unpacked (BCPack)"
-description = "The game stores some textures packed a second time (BCPack). On: they are unpacked when the game reads them. Off: such reads are refused, as before 2026-11-29, and those textures show whatever their memory held (blocks of every colour, or nothing)."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_COPY_ASKED"
-group = "picture"
-label = "Baked textures kept from late uploads"
-description = "The game bakes skin and clothing into textures by a copy on the card. On: such a texture is known from the moment the game asks for the copy, so nothing uploads other bytes over the result (skin drawn as blocks of every colour). Off: known only once the copy is translated, as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_REMAP_FORGETS_HOLES"
-group = "picture"
-label = "Newly mapped memory asked about at once"
-description = "Memory the game maps where a placeholder was known is asked about again at once, not when the slow round over the placeholders reaches it. Aimed at textures that stay waiting for their memory."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_COMPUTE_WAIT"
-group = "picture"
-label = "Compute passes wait for their pipeline"
-description = "A compute pass whose pipeline is still being made waits for it (at most 3 seconds a frame in all) instead of being dropped. The game runs some passes once per scene; a dropped one leaves a wrong picture until the scene ends."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (dropped within the budget)" },
-]
-
-[[switch]]
-var = "VICTORY_SWEEP_EVERY_MS"
-group = "speed"
-label = "Sweep of idle objects"
-description = "How often everything in flight is settled so idle objects can be freed, while memory is not short. Each sweep makes one long frame."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Every 15 seconds" },
-  { value = "1500", label = "Every 1.5 seconds (as before)" },
-]
-
-# Second import of upstream pull requests (2026-11-29): submissions, card steps, waits
-
-[[switch]]
-var = "VICTORY_SUBMIT_PRIORITY"
-group = "speed"
-label = "Submitting thread's priority"
-description = "The thread every frame waits for runs above the game's own threads. The log says once whether the system allowed it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Above normal" },
-  { value = "2", label = "Highest" },
-  { value = "0", label = "Normal" },
-]
-
-[[switch]]
-var = "VICTORY_CARD_STEPS_ALIGN"
-group = "speed"
-label = "Card steps: odd-placed fills read in runs"
-description = "With copies done on the card: fills whose place is not a multiple of 256 bytes are read together with others of the same kind, for fewer copy commands. The log line 'fills whose place is off 256 bytes' says whether there are any."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CARD_STEPS_PLACED"
-group = "speed"
-label = "Card steps: small fills read at their own place"
-description = "A fill that reads what a copy in the same list writes is done on the card at its place in the list, and the submitting thread no longer waits for everything in flight. Measured on 2026-11-30: that wait fell from 8 ms to 1 ms a frame in the boat scenes. The log line 'fills of what a copy at its place writes' says how often it happens."
-default = "1"
-experiment = true
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
-]
-
-[[switch]]
-var = "VICTORY_ASK_SPREAD"
-group = "speed"
-label = "Ask the write watch on several threads"
-description = "A submission's questions to the write watch are shared out over helper threads. Measured on 2026-11-30: the submitting thread's share fell from 10 ms to 5 ms a frame. The log line 'askings spread over threads per frame' says how many."
-default = "1"
-experiment = true
-choices = [
-  { value = "1", label = "On" },
-  { value = "0", label = "Off", aliases = [""] },
-]
-
-[[switch]]
-var = "VICTORY_CARD_FORWARD"
-group = "speed"
-label = "Card steps: a copy brought over on the card"
-description = "A copy done on the card that the next submission reads through another host copy is brought over on the card, and the submission does not wait for it to land. The log line 'copies done on the card read before they landed' says how often that wait happens."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CARD_SLOTS_ONE_THREAD"
-group = "speed"
-label = "Card steps: slots written by one thread"
-description = "The submitting thread writes all the slots of the copies done on the card itself, instead of sharing large sets among eight threads."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TITLE_WRITTEN_RANGE"
-group = "speed"
-label = "A copy into game memory flushes only what reads it"
-description = "A buffer copy into the game's memory makes only the refreshes, fills and textures that read those bytes run early, not all of them."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SEND_FREE_FIRST"
-group = "speed"
-label = "Lists that need no wait are sent first"
-description = "A submission whose later lists must wait for work in flight is cut, and the lists in front go to the card at once."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SETTLE_UNLOCKED"
-group = "speed"
-label = "Present waits only for what was in flight"
-description = "A present or a blocking fence wait waits for the work that was in flight when it was called, without holding back the submitting thread."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SWEEP_AHEAD"
-group = "speed"
-label = "Sweep of idle objects without a settle"
-description = "The periodic sweep of idle objects runs while work is in flight, without first waiting for the card to finish everything (the long frame of each sweep)."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LAND_BEFORE_REMAP"
-group = "picture"
-label = "Page mapping waits for writes in flight"
-description = "When the game maps other pages where shaders in flight may still write, the mapping waits for those writes to land. The log line 'pages remapped under flights' writes' says whether it ever happens."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CLOSE_LEAN"
-group = "speed"
-label = "Lists close with less work"
-description = "A list that closes leaves out its copy of the budget notes, or also the moves of its scratch buffers back to the common state."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "notes", label = "Without the notes copy" },
-  { value = "2", label = "Also without the scratch moves" },
-]
-
-[[switch]]
-var = "VICTORY_SCRATCH_ANY_SIZE"
-group = "speed"
-label = "Small scratch chunks from kept large ones"
-description = "A list's small first scratch chunk may be a kept 4 MiB one instead of a new buffer."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CARD_AWAKE_MANY"
-group = "speed"
-label = "Card kept awake from this many submissions a frame"
-description = "The job that keeps the card's clocks up runs only after a frame of at least this many submissions, so menus are left alone. The world sends about 17 a frame."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "8" },
-  { value = "4", label = "4" },
-  { value = "0", label = "Always (as before)" },
-]
-
-[[switch]]
-var = "VICTORY_BATCH_SPARES"
-group = "speed"
-label = "Batch scratch buffers shared among lists"
-description = "The 64 KiB scratch buffers of batched indirect draws go to a pool when their list has run, instead of each list keeping its own for good (card memory grew over a long run)."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (as before)" },
-]
-
-[[switch]]
-var = "VICTORY_FENCE_BLOCK"
-group = "picture"
-label = "Blocking fence waits wait until met"
-description = "A fence wait without an event waits until the value is reached. Off: it gives up after a quarter of a second and fails, as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (as before)" },
-]
-
-# Second import of upstream pull requests (2026-11-29): textures, samplers, pipelines
-
-[[switch]]
-var = "VICTORY_TEXBACK_XOR"
-group = "picture"
-label = "Water height map copied back to the game"
-description = "Textures shaders write and the game's CPU reads (the ocean's height map) are put back into the game's memory in the console's XOR layouts too. Before, that one was skipped in every run. Off if water or boats misbehave."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (as before)" },
-]
-
-[[switch]]
-var = "VICTORY_HEAP_ANISO_POINT_MIP"
-group = "picture"
-label = "Anisotropic samplers keep point mips"
-description = "A sampler of the game that filters anisotropically without blending mip levels is made that way, where the card can. Off: such samplers always blend mip levels."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (as before)" },
-]
-
-[[switch]]
-var = "VICTORY_TEXBACK_SAME"
-group = "speed"
-label = "Read-backs put only the bytes that differ"
-description = "A texture copied back into the game's memory writes only the bytes that changed since the last time."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TEXTURE_TURN_SPREAD"
-group = "speed"
-label = "Texture checks spread evenly over frames"
-description = "The turns in which loaded textures are checked for changes are spread by a mixed page number, so no frame of the eight gets most of them."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LARGE_TEXTURE_FIRST"
-group = "speed"
-label = "Largest texture first in a refresh"
-description = "When several textures are refreshed together, the largest is uploaded first."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TEXSPK_CAP_SCALE"
-group = "picture"
-label = "Texture time a frame grows with the backlog"
-description = "The time a frame may spend on textures picked by index doubles on a card with more than 12 GiB (16 ms) and triples while more than 1,024 are waiting (24 ms). Aimed at textures that arrive late; costs frame time while they stream."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PLANE_SAME"
-group = "speed"
-label = "Unchanged CPU-written planes not uploaded again"
-description = "Linear single-channel planes the game's CPU writes are uploaded only when their bytes changed. The log line 'linear planes the CPU writes: uploads made' says how much is uploaded without it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PLANE_PIN"
-group = "speed"
-label = "Plane reads without the mapping lock first"
-description = "Reads of those planes first try without the lock on the memory mapping."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (always with the lock)" },
-]
-
-[[switch]]
-var = "VICTORY_NOT_ZEROED"
-group = "speed"
-label = "New texture memory made without zeros"
-description = "New texture blocks, or also render targets and depth, are made without first being filled with zeros."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "Texture blocks" },
-  { value = "2", label = "Also targets and depth" },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_NOW_FIRST"
-group = "picture"
-label = "This frame's pipelines made first"
-description = "Pipelines asked for by the frame being drawn are made before older requests. The log line 'draws dropped for pipelines not made yet' says whether draws are dropped at all."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CHARACTER_WAIT"
-group = "picture"
-label = "Characters wait for their pipeline"
-description = "A skinned mesh whose pipeline is still being made waits for it, as screen passes do, instead of not being drawn for some frames."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LIBRARY_SAVE_BUSY_S"
-group = "speed"
-label = "Pipeline library saves while busy"
-description = "How often the pipeline library is saved to disk while new pipelines keep arriving."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Every 20 seconds" },
-  { value = "180", label = "Every 3 minutes" },
-]
-
-[[switch]]
-var = "VICTORY_PIPELINE_DROP_LOG"
-group = "diagnostics"
-label = "Dropped draws logged with their pipelines"
-description = "One log line for each frame that dropped draws because their pipeline was not made yet, with up to 16 pipeline keys."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_HOT_AB"
-group = "diagnostics"
-label = "Switches changed from a file during a run"
-description = "The run follows a file of VICTORY_NAME=value lines, looked at once a second: switches change while the game runs, and the log gives each stretch's median and slowest-tenth frame time. scripts/hot-ab.sh in the renderer tree writes two settings in turn."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "/tmp/victory-hot-ab.txt", label = "Follow /tmp/victory-hot-ab.txt" },
-]
-
-# Second import of upstream pull requests (2026-11-29): the threads that record lists
-
-[[switch]]
-var = "VICTORY_WAIT_SHARE"
-group = "speed"
-label = "Two waits in a row recorded as one"
-description = "A wait for earlier shader writes that comes right after another, with only bindings between, is not recorded again."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_THIN_COALESCE"
-group = "speed"
-label = "Repeated state calls recorded once"
-description = "A state call identical to the one just recorded is not recorded again. The only one of this group that takes work off the game's own threads."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_ROOT_TAILS"
-group = "speed"
-label = "Root tables ask only for what is new"
-description = "A table of textures bound at the root asks to refresh only the part of a copy no earlier table of the list covered: fewer refresh steps for the submitting thread."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_QUIET_WAITS"
-group = "speed"
-label = "No wait after work that writes nothing"
-description = "A wait for every earlier shader write is not recorded when nothing since the last one could write. The largest cut in waits of this group. Watch for flicker in geometry that compute passes feed."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_GROUP_WAITS"
-group = "speed"
-label = "Which barrier groups record a wait"
-description = "The game brackets its barriers in groups; each recorded a wait. Named: only groups that name a resource. Ended: only groups that end."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "All (as before)" },
-  { value = "named", label = "Named" },
-  { value = "ended", label = "Ended" },
-]
-
-[[switch]]
-var = "VICTORY_ROOT_SAME"
-group = "speed"
-label = "Root views bound again without a lookup"
-description = "A root view bound before in the same list, with nothing changed since, is bound without looking its buffer up again."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TABLE_SAME"
-group = "speed"
-label = "Table entries already up to date skipped"
-description = "An entry of a table that was not made afresh is skipped when the list already brought it up to date."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_HEAP_LOOK_QUIET"
-group = "speed"
-label = "Buffer view pass leaves its own looks unmarked"
-description = "The pass over buffer views does not mark a slot as written because it looked at it, so the next pass has less to do."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CBV_ONCE"
-group = "speed"
-label = "Constant views of the same bytes share a copy"
-description = "Constant views in one list that show the same bytes share one scratch copy, filled on the CPU."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Second import of upstream pull requests (2026-11-29): the shader translator
-
-[[switch]]
-var = "VICTORY_WAVE_WIDE_MORE"
-group = "picture"
-label = "More programs in the wave-wide form"
-description = "Some of the game's compute programs run 64 threads as one wave, which the card runs as two. Chosen groups take the exact wave-wide form instead of the approximate one: the tree culling programs, the collision ray tracing, the irradiance programs, or all. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "trees", label = "Tree culling" },
-  { value = "collision", label = "Collision" },
-  { value = "irradiance", label = "Irradiance" },
-  { value = "1", label = "All three" },
-]
-
-[[switch]]
-var = "VICTORY_WAVE_FOLDED"
-group = "picture"
-label = "Stuck 64-thread programs folded"
-description = "Compute programs that cannot be translated for the card's 32-thread waves (21 are refused today) are folded: two console threads to one host thread. Changes many programs at once. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_WAVE_WIDE_FALLBACK"
-group = "picture"
-label = "Refused programs retried wave-wide"
-description = "A refused 64-thread program is tried again in the wave-wide form (upstream leaves 20 known bad ones out). This form has lost the device before: try the fold first. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SAFE_SINGLE_WAVE"
-group = "picture"
-label = "Forward branches of one console wave widened"
-description = "In 64-thread programs, forward branches are taken for the whole console wave before the approximate form is used. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LDS_INIT_HOIST"
-group = "picture"
-label = "Shared-memory start values stored first"
-description = "Start values of accumulators in a program's shared memory are stored at its start, behind a barrier. Aimed at dark patches in water tiles. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LDS_MESH_FREE"
-group = "picture"
-label = "Mesh programs free of the shared-memory bounds"
-description = "Mesh programs are not held to the shared-memory size their headers give. The Prepare log's 'LDS bounds kept' lines say which programs the bounds apply to. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Four compute fixes from foxhound (2026-11-29). Try one per run, in this order.
-[[switch]]
-var = "VICTORY_LDS_LOOP_ATOMICS"
-group = "picture"
-label = "Shared-memory counters in loops kept in order"
-description = "In 64-thread programs that count in shared memory inside a loop, the two halves no longer wait for each other at a barrier; a fence keeps the order. A test on the Radeon read 144 of 160 without it. Look at clouds in the first second after a camera cut: squares of clear sky. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LDS_FIRST_INIT"
-group = "picture"
-label = "Shared memory set up by the first thread, running or not"
-description = "A group's first thread sets the shared memory up even when it does not run and the set-up takes two stores. Look at water along the horizon and beside rocks, plants and hulls: dark slabs. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LOOPS_WAVE"
-group = "picture"
-label = "Loops left by each half of a 64-thread wave together"
-description = "In 64-thread compute programs each of the card's two waves leaves a loop together, so the code behind the loop sees the whole wave. On NVIDIA the threads that left early ran on alone. Look at water beside lit objects at night. The Prepare log names each program it changed. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_WAVE_STALL_SKIPS"
-group = "picture"
-label = "Skips kept around loops that need a thread to end"
-description = "A skip around a loop that only ends when some thread is in it is kept in every form, so the loop cannot run on empty. Look at water tiles that go dark for single frames at the horizon. Can cost a program its exact form: try it last. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_TRANSLATOR_NOT"
-group = "picture"
-label = "Translator fixes of 2026-11-29 turned off"
-description = "Fixes to how the game's shaders are translated, all on. Each can be turned off here to see whether it caused a new fault in the picture. Of the afternoon's six, the widest is the sign fix (abs and neg on moved and selected values); try without it first. Changes the shader cache: run Prepare after changing it."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "All on" },
-  { value = "lane-sources", label = "Without the whole-wave fix" },
-  { value = "quad-broadcast", label = "Without the quad fix" },
-  { value = "lane-sources,quad-broadcast", label = "Without those two (morning)" },
-  { value = "sign-bits", label = "Without the sign fix" },
-  { value = "mac-modifiers", label = "Without the multiply-add sign fix" },
-  { value = "uniform-implicit", label = "Without the per-thread value fix" },
-  { value = "inv-effects", label = "Without the buffer invalidation fix" },
-  { value = "alu-six", label = "Without the six new instructions" },
-  { value = "launched-masks", label = "Without the counted-dispatch mask fix" },
-  { value = "mac-modifiers,uniform-implicit,launched-masks,inv-effects,sign-bits,alu-six", label = "Without the six of the afternoon" },
-]
-
-[[switch]]
-var = "VICTORY_IMPORT3_NOT"
-group = "picture"
-label = "Renderer changes of 2026-11-29 turned off"
-description = "Five renderer changes taken from upstream on 2026-11-29, all on. Each can be turned off here to see whether it caused a new fault in the picture, such as a wrong texture flashing on a surface. Try the texture read-back one first, then the upload layout one. No Prepare needed; takes effect at the next start."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "All on" },
-  { value = "readback-rows", label = "Without the texture read-back change" },
-  { value = "footprints", label = "Without the upload layout change" },
-  { value = "depth-clear", label = "Without the depth clear change" },
-  { value = "late-draw-wait", label = "Without the late draw change" },
-  { value = "worker-limits", label = "Without the new pipeline worker counts" },
-  { value = "readback-rows,footprints", label = "Without read-back and upload layout" },
-  { value = "late-draw-wait,footprints,depth-clear,readback-rows,worker-limits", label = "Without all five" },
-]
-
-# From foxhound's list (2026-11-29), each off by default
-
-[[switch]]
-var = "VICTORY_THIN_BAKE"
-group = "picture"
-label = "Clothes and skin bakes drawn in the game's order"
-description = "The game bakes the textures of a character's clothes and skin once, and what it bakes stays for the whole scene. With this on, the draws of such a bake are done at the moment the game asks for them, after everything asked before them, so a bake cannot sample a texture whose pixels are not there yet. The game's thread waits for that, at most half a second a list. Aimed at white or shiny skin and noise on clothes in rendered cutscenes. Level 2 is what the source uses."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On: after the same list's earlier calls" },
-  { value = "2", label = "On: after every list's earlier calls" },
-]
-
-# Second import of upstream pull requests (2026-11-29): light, depth planes, ray-tracing passes
-
-[[switch]]
-var = "VICTORY_DEPTH_PLANES_EARLY"
-group = "light"
-label = "Depth classes ready within the same list"
-description = "The game's lighting tests the material classes written beside depth. They were brought over once a list closed, so lighting drawn later in the same list tested last frame's: wrong light at moving edges. On: brought over right after the draw that wrote them."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_MIRROR_AMBIENT"
-group = "light"
-label = "Mirrors given the light around"
-description = "A mirror's view is lit by the same estimate of the light around as the room. Needs 'Depth classes ready within the same list'."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-  { value = "0.5", label = "Half" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_AIR_NEAR"
-group = "light"
-label = "Air near the eye no brighter than the surface behind"
-description = "The glow of the air close to the camera is capped by the surface seen there. Aimed at a milky haze before dark walls."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_CHROMA_SCRUB"
-group = "light"
-label = "Acid-green and cyan leftovers dropped"
-description = "The light estimate drops strongly green or cyan leftovers of the game's probes. Aimed at coloured speckle on foliage."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_PROBE_OUTLIERS"
-group = "light"
-label = "Bright leftovers on dim surfaces faded"
-description = "Much brighter leftovers of the game's probes on a dim surface are faded. Aimed at bright rectangles on dim floors."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_AMBIENT_DEPTH_STATE"
-group = "light"
-label = "Depth made readable for the light estimate"
-description = "The depth the light estimate reads is moved to a readable state before its pass."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SAMPLE_MASK"
-group = "picture"
-label = "Draws under a sample mask leave pixels out"
-description = "The console lets a draw skip some of each pixel's samples; such draws drew everything here. On: they discard what the mask leaves out. The log says 'a sample mask that leaves samples out' if the game uses one."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_BAKE_SETTLE"
-group = "picture"
-label = "Bakes wait for work in flight"
-description = "A skin or clothing bake waits for the work in flight before it reads the game's memory."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_PLANE_VIEWS_OWN"
-group = "picture"
-label = "Depth planes keep their own views"
-description = "Each depth plane keeps the views its pass reads, instead of sharing a ring of 256 that many planes in one list could overrun."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (the ring, as before)" },
-]
-
-[[switch]]
-var = "VICTORY_RT_SKIP_DEAD"
-group = "speed"
-label = "More unused ray-tracing passes left out"
-description = "The hair, probe-trace and visibility-buffer passes of the game's ray tracing are left out while ray tracing is off, as the skinning for rays already is. Watch for a magenta cast."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_RT_SKIP_GATHER_COPY"
-group = "speed"
-label = "Ray-tracing gather copy left out"
-description = "The copy pass of the game's ray-traced light gather is left out while ray tracing is off."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_WAIT_SPIN"
-group = "speed"
-label = "Spreading thread waits awake for its helpers"
-description = "The thread that spreads refresh work over helpers waits awake this many microseconds for their last piece before it sleeps. Measured on a bench at 15 to 30 microseconds a pass; results cannot change."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "100", label = "100 us" },
-  { value = "300", label = "300 us" },
-]
-
-[[switch]]
-var = "VICTORY_WATCH_RES"
-group = "speed"
-label = "Write watch remembers unwatched reservations"
-description = "Title memory found not watched is not asked about again, and no question crosses a known border. Worth it only if the log line \"asking about title memory per frame\" shows askings refused."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_EXACT_POOL_MB"
-group = "speed"
-label = "Pool for single views' copies"
-description = "Buffers of idle single-view copies are kept after a quarantine and reused, zeroed. Worth it only if the log line \"buffer views off their copy's elements\" shows hundreds of copies made per frame. A wrong reuse would show as wrong constants."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "256", label = "256 MiB" },
-]
-
-[[switch]]
-var = "VICTORY_SPREAD_FEW"
-group = "speed"
-label = "Few short refreshes stay on the submitting thread"
-description = "Fewer than 32 refreshes under 256 KiB are not spread over helper threads. Slightly slower on the bench here; try it only through an A/B."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_KEEP_GUARD_LOCK"
-group = "speed"
-label = "Guards' lock kept across a guard"
-description = "Guarding title memory keeps the guards' lock when no hole needs a question, where it let go and took it again. Judge by \"guards\" in the lock-waits log line."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SNAPSHOT_STREAM"
-group = "speed"
-label = "Large snapshots stored past the CPU cache"
-description = "Snapshots of title memory from this size in one call are stored with streaming stores. Slower on this CPU below about 100 MiB."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "128", label = "From 128 MiB" },
-]
-
-# The skin and hull diagnosis of 2026-11-29 (runs 39 and 40) and upstream #2104, #2062
-
-[[switch]]
-var = "VICTORY_AMBIENT_SPECULAR_OPAQUE"
-group = "light"
-label = "Missed reflections on solid surfaces"
-description = "What a solid surface reflects where no ray answers. The estimate weighs what is near on screen most, so a metal surface out of the sun reflects mostly itself and can go near-black from one side (the yacht hull of run 39). Read during the run, so the file of \"Switches changed from a file during a run\" can flip it while looking at the surface."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "The estimate (as before)" },
-  { value = "title", label = "The game's sky light" },
-  { value = "bound:4", label = "Sky light, at most 4 times the light around" },
-]
-
-[[switch]]
-var = "VICTORY_FULL_FINGERPRINT"
-group = "picture"
-label = "Whole texture compared when looked at again"
-description = "A texture already uploaded is looked at again by comparing three small windows of it. Detail written in place between the windows went unseen and the old upload stayed. On: the whole texture is compared, which costs time on the submitting thread at every look. From upstream #2104."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off (three windows)" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SPARSE_READS"
-group = "picture"
-label = "Texture memory of mixed kinds read whole"
-description = "A texture whose memory is partly the runtime's views of physical pages and partly other committed memory was never taken as all there, and the rest read as zeros. On: the rest is read too. Whether the game has such textures is in the log lines \"a slot that waits\" (c blocks beside v). From upstream #2062."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_LEVELS_LOG"
-group = "diagnostics"
-label = "Log line when a large texture's detail levels change"
-description = "One line when a view of a texture this wide or high is made with other levels than before: the game's first level and clamp, what the host copy holds, the bytes mapped. Says whether the game or the renderer keeps a face at its coarse levels."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "From 1,024 pixels" },
-  { value = "2048", label = "From 2,048 pixels" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "VICTORY_STUCK_SLOTS"
-group = "diagnostics"
-label = "Log of textures that wait longest for their memory"
-description = "Every 30 seconds, up to 16 textures that waited more than 300 frames for their memory or stayed uploaded in part: the view, the bytes mapped, whether a shader picks it, and which 64 KiB blocks are mapped."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-[[switch]]
-var = "NATIV64_PROBE_TEXTURES"
-group = "diagnostics"
-label = "Patch: log of the textures the game itself makes"
-description = "One log line each time the game's own code makes a texture or converts its pixels: where its memory is, its size, and how many detail levels it has before and after. It shows whether the game itself leaves detail levels out of a texture. Five small changes to the game's code in memory that only record; the game runs as before."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_FLASH_WATCH"
-group = "diagnostics"
-label = "Flash watch: catch one-frame flashes"
-description = "Looks at every frame shown, on a coarse grid, for a patch of the picture that changes for one to three frames and then comes back: a flash. Each one found is saved as pictures of the frame before, the flash and the frame after (files flash-N-*.png in the run's capture folder), with log lines that say where on the screen it was and what the renderer did in that frame beside its neighbours. A camera cut does not count. It copies every frame off the card, so the frame rate can drop a little, and it stops after 40 flashes."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-# Third import of upstream pull requests (2026-11-29 afternoon): ways back
-
-[[switch]]
-var = "VICTORY_TEXTURE_OOM_RETRY"
-group = "picture"
-label = "Texture asked for again after the card had no memory"
-description = "A texture the card had no memory for was refused for the rest of the run and showed nothing. On: it is asked for again, 8 times in a row at most. The log line \"the card had no memory for a host texture\" says whether it ever happens. From upstream #2349."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off (refused for the run)" },
-]
-
-[[switch]]
-var = "VICTORY_HELPERS_RAISED"
-group = "speed"
-label = "Submitting thread's helpers above normal priority"
-description = "The helper threads the submitting thread hands work to run above normal priority. This was read from another setting's name before; it has its own now. From upstream #2301."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "On" },
-  { value = "0", label = "Off" },
-]
-
-# Switches of the integration of 2026-11-30 that a run showed acting and clean.
-
-[[switch]]
 var = "NATIV64_APU_MAP_ONE_ARG"
 group = "console"
 label = "Sound: XMA voices (music and most effects)"
@@ -2784,7 +644,7 @@ description = "The game asks the sound hardware for the device address of its bu
 default = ""
 experiment = true
 choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
 ]
 
@@ -2796,7 +656,7 @@ description = "The game hands Opus packets over for decoding and collects the re
 default = ""
 experiment = true
 choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
 ]
 
@@ -2808,66 +668,6 @@ description = "The game gives its threads Windows priorities. Off: they are igno
 default = ""
 experiment = true
 choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_VIEW_FIRST_MIP"
-group = "picture"
-label = "Textures: a view that starts past the largest level is read from there"
-description = "Some of the game's views of a texture start at a smaller level than the largest. Ours read such a view from the largest level, so the wrong size of the picture was shown. On: a one-slice view is read from the level it names. Acted on 64 views in a run of 2026-11-30. Meant for the skin of faces, necks and hands."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_FAIR_DUE"
-group = "picture"
-label = "Textures: the waiting queue serves its kinds in turns"
-description = "Textures wait in one queue to be looked at: ones to try again, ones never looked at, and ones to check again. Off: a backlog of the first kind holds the others back. On: the three are served in turns, so a new texture is not left grey behind old ones. 33,065 slots were served that way in a run of 2026-11-30."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_MIRROR_REREAD"
-group = "picture"
-label = "Descriptors: a slot is read again once its lock is held"
-description = "The game can change a descriptor slot while ours waits for the slot's lock, and ours then made the slot from the old record. On: the record is read again under the lock. That happened 128 times in a run of 2026-11-30. Meant for the flashes and the wrong texture in the middle of the screen."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_CUT_TABLES"
-group = "picture"
-label = "Descriptors: tables are made again after a command list is cut"
-description = "A command list that waits for a value in memory is cut in two there. Off: the second half keeps the descriptor tables made before the cut. On: they are made again after it. 16,384 cuts in a run of 2026-11-30. Meant for the flashes and the wrong texture in the middle of the screen."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
-  { value = "1", label = "On" },
-]
-
-[[switch]]
-var = "VICTORY_SLOT_HOLD"
-group = "picture"
-label = "Patch: freed texture slots wait for the frames in flight"
-description = "The game hands a texture slot it just freed to the next texture at once, while frames already sent may still read the slot. On the console one frame is in flight; here several are, so such a frame can show another texture for one frame. On: a freed slot goes back to the game only after 3 frames have begun and every frame sent by then has finished (larp's fix). The log line 'slot hold:' says every 30 seconds how many slots were held and how many frees came while earlier frames were still running. Off leaves the game's code as shipped."
-default = ""
-experiment = true
-choices = [
-  { value = "", label = "Off" },
+  { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
 ]

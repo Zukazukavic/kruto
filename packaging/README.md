@@ -36,7 +36,7 @@ game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
 ./run.sh                               # the launcher's window; press Play
 ```
 
-The first start takes 400 to 700 seconds: every shader is translated and every pipeline
+A cold start can take about 12 minutes: every shader is translated and every pipeline
 built, and the title takes no input until that is done. In game, F9 hides the performance panel and
 F10 opens larp's settings menu.
 
@@ -49,12 +49,11 @@ every option.
 
 - `nativ64/target/larp/release/nativ64-run`: the loader with the larp renderer, and
   `nativ64/target/larp-diag/` the same with larp's diagnostics
-- `nativ64/target/vk/`, when present: the experimental direct Vulkan engine
 - `lib/vkd3d/`: vkd3d-proton builds; `lib/dxil-spirv/`, `lib/dxc/`: dxil-spirv and the DirectX
   Shader Compiler library; `lib/deps/`: the C++ runtime it was built with, used only when the
   system's is older (`NATIV64_SYSTEM_LIBS=0` or `1` forces one or the other)
 - `nativ64/target/shader-replace/`: larp's replacement shaders, compiled
 - `nativ64/launcher/`: the launcher; `scripts/run-title.sh`: what it starts
-- `LICENSE`, `LICENSES.md`, `licenses/`: the licences. The whole is GPL-3.0-or-later.
+- `LICENSE`, `LICENSES.md`, `licenses/`: the licences. NGX has separate NVIDIA terms.
 
 The sources, and how to build them, are in the repository this release was made from.

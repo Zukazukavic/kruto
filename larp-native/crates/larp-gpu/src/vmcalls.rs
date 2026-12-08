@@ -113,7 +113,7 @@ pub(crate) enum Phase {
     /// time; the calls are the submitting thread's own jobs), with their
     /// write-watch asking.
     RefreshWide,
-    /// Inside [`Phase::Refresh`]: steps of ours (`Step::Run`, `Step::Host`,
+    /// Inside [`Phase::Refresh`]: steps of ours (`Step::MemoryCopy`, `Step::Host`,
     /// `Step::HostRead`), the title's buffer copies and fills done on the
     /// CPU.
     Steps,

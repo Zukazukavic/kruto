@@ -1,6 +1,6 @@
 //! `nativ64-run --prepare` on the larp base, without title files: a folder with one SGD5 file
 //! that holds a small console compute program (packed, and once more as it is) and a container
-//! that does not translate goes through `prepare::from_args` as nativ64-run calls it, into a
+//! that does not translate goes through the prepare worker with a fixed target, into a
 //! cache folder under a HOME of its own. The entry is then read the way larp-gpu reads it: by
 //! `larp_pipeline::Cache::get_or_convert` under the converter's name and version, with a
 //! converter that must not run, and decoded. A second prepare translates nothing.
@@ -180,8 +180,10 @@ fn prepare_translates_into_the_cache_a_run_reads() {
         std::env::set_var("HOME", &home);
         std::env::set_var("NATIV64_D3D12", "larp");
         std::env::remove_var("LARP_GAME_DIR");
+        std::env::remove_var("NATIV64_WINDOW_TITLE");
     }
     nativ64_larp::preinit();
+    assert_eq!(std::env::var("NATIV64_WINDOW_TITLE").unwrap(), "nativ64 launcher 1.0.0");
 
     let good = compute_container();
     // A container whose program the translator refuses: no DXIL part.
@@ -193,11 +195,16 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     std::fs::write(game.join("shaders.bin"), &file).unwrap();
     std::fs::write(game.join("nothing.bin"), b"no shader here").unwrap();
 
-    let args = |more: &[&str]| -> Vec<String> {
-        ["--prepare", "--pipelines", "none", "--jobs", "2"].iter().chain(more).map(|s| s.to_string()).collect()
+    let options = |more: &[&str]| {
+        let args = ["--jobs", "2"].iter().chain(more).map(|s| s.to_string()).collect::<Vec<_>>();
+        prepare::parse(&args).unwrap()
     };
+    let target = prepare::Card { vendor: 0x10de, device: 0x2b85, name: "RTX 5090".into() };
+    let host = prepare::Host::of(&[target], None, None, None);
     let game_arg = game.to_str().unwrap();
-    assert_eq!(prepare::from_args(&args(&[game_arg])), Some(prepare::DONE));
+    let unknown = prepare::Host::of(&[], None, None, None);
+    assert_eq!(prepare::run_for_host(options(&[game_arg]), unknown), prepare::REFUSED);
+    assert_eq!(prepare::run_for_host(options(&[game_arg]), host.clone()), prepare::DONE);
     let cache_dir = home.join(".local/state/nativ64-launcher/larp-cache");
     assert_eq!(prepare::shaders_dir(), cache_dir.join("shaders"));
     let s = stamp(&cache_dir);
@@ -233,13 +240,13 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     assert!(index.lines().any(|l| l.starts_with("4 ") && l.ends_with("shaders.bin")), "{index}");
 
     // Again: nothing is translated, the failure is not tried again.
-    assert_eq!(prepare::from_args(&args(&[game_arg])), Some(prepare::DONE));
+    assert_eq!(prepare::run_for_host(options(&[game_arg]), host.clone()), prepare::DONE);
     let s = stamp(&cache_dir);
     assert_eq!((s["shaders_translated"].as_str(), s["shaders_there"].as_str()), ("0", "1"), "{s:?}");
     assert_eq!((s["shaders_failed"].as_str(), s["shaders_failed_before"].as_str()), ("1", "1"), "{s:?}");
 
     // larp's statistics: the program and its outcome counted, the container without code too.
-    assert_eq!(prepare::from_args(&args(&["--report", game_arg])), Some(prepare::DONE));
+    assert_eq!(prepare::run_for_host(options(&["--report", game_arg]), host), prepare::DONE);
 
     std::fs::remove_dir_all(&root).unwrap();
 }

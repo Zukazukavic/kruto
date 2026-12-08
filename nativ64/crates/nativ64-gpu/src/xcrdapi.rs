@@ -52,8 +52,11 @@
 //! (written as always, between the `kernel_write` calls), its own memory (written with nothing
 //! announced) or no memory to write (the request fails with `E_INVALIDARG`), and keeps a token
 //! with the request that it gets back once the read has run, before any later command of its
-//! queue. [`destination_in_flight`] says whether an enqueued read not yet run or dropped writes
-//! a range.
+//! queue. A read into the renderer's own memory that never runs (cancelled, dropped by `Close`
+//! or the queue's last release, enqueued on a closed queue) hands its token back once as failed,
+//! with no lock of the queue held, so the renderer stops waiting for its bytes; a token of any
+//! other place is dropped unrun with nothing said. [`destination_in_flight`] says whether an
+//! enqueued read not yet run or dropped writes a range.
 //!
 //! Not done (TODO, all fail the request with `E_NOTIMPL`): the further transforms (bits 5..20), physical page sources (bit 23),
 //! and GPU buffer/texture destinations. Page destinations (bit 21) scatter raw or inflated bytes
@@ -488,13 +491,20 @@ pub enum Place {
     Refused,
 }
 
-/// What the hook keeps with a request from its enqueue to its end (dropped if the request never runs).
+/// What the hook keeps with a request from its enqueue to its end. If the request never runs,
+/// a `Place::Own` read calls `ended` with `ok` false even without a token; other tokens are dropped.
 pub type Kept = Box<dyn std::any::Any + Send>;
 
 pub struct DestinationHooks {
     /// At EnqueueRequest, for a request without OPT_PAGE_DESTINATION: where `[at, at + len)` lies.
     pub enqueue: fn(at: usize, len: usize) -> (Place, Option<Kept>),
     /// After the request ran (or failed), on the queue's thread, before any later command of its queue.
+    /// Also, with `ok` false, for a `Place::Own` read dropped unrun (cancelled, dropped by `Close`
+    /// or the queue's last release, enqueued on a closed queue): on the thread that dropped it,
+    /// with no lock of the queue held. Once for each read either way: a read that has run, or
+    /// was submitted and is still to run, cannot be dropped. Calling Close on the running
+    /// queue here only requests closure: the hook cannot use its own return as a drain
+    /// fence. An ordinary Close outside the batch waits before destinations may be freed.
     pub ended: fn(kept: Option<Kept>, ok: bool),
 }
 
@@ -538,51 +548,102 @@ impl Drop for InFlight {
     }
 }
 
-/// What a read keeps from its enqueue to its end besides the request: the destination hook's
-/// answer and the read's entry in the in-flight index. Both go with the read if it is dropped
-/// unrun: the token is dropped and `ended` is not called.
+/// A consumed callback may already have changed renderer state. Never retry it, and
+/// never let it unwind into a title COM call or out of the queue thread.
+fn guarded<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => Some(result),
+        Err(_) => {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "nativ64: DirectStorage {what} panicked");
+            None
+        }
+    }
+}
+
+/// One enqueue-time COM reference, including when a batch unwinds.
+struct Reference<V: 'static, T: 'static>(*mut ComObject<V, T>);
+
+impl<V, T> Reference<V, T> {
+    unsafe fn retain(object: *mut ComObject<V, T>) -> Self {
+        nativ64::com::add_ref(object);
+        Self(object)
+    }
+}
+
+impl<V, T> Drop for Reference<V, T> {
+    fn drop(&mut self) {
+        // SAFETY: retain acquired this reference; it is released exactly here.
+        unsafe { release(self.0) };
+    }
+}
+
+/// Drop runs without the queue lock. The callback goes first, while both the range
+/// and the source file are still live. Taking `callback` commits to one invocation.
 #[derive(Default)]
 struct Held {
-    /// `None`: a page destination, or no hooks were set at the enqueue.
-    place: Option<(Place, Option<Kept>)>,
-    /// `None`: a page destination (or a test's read made by hand).
-    in_flight: Option<InFlight>,
+    place: Option<Place>,
+    callback: Option<Option<Kept>>,
+    _in_flight: Option<InFlight>,
+    _file: Option<Reference<FileVtbl, FileState>>,
 }
 
 impl Held {
-    /// At the enqueue: an address destination is indexed, and the hook asked where it lies.
-    fn at_enqueue(r: &Request) -> Held {
+    unsafe fn at_enqueue(r: &Request) -> Held {
+        let mut held = Held::default();
+        held._file = source_file(r).map(|f| Reference::retain(f));
         if r.options & OPT_PAGE_DESTINATION != 0 {
             PAGE_LISTS[PL_ENQUEUED].fetch_add(1, Ordering::Relaxed);
-            return Held::default();
+            return held;
         }
         let range = (r.destination as usize, r.destination_size as usize);
-        Held {
-            in_flight: Some(InFlight::add(range)),
-            place: DESTINATION_HOOKS.get().map(|h| (h.enqueue)(range.0, range.1)),
+        held._in_flight = Some(InFlight::add(range));
+        if let Some(h) = DESTINATION_HOOKS.get() {
+            if let Some((place, token)) = guarded("destination enqueue", || (h.enqueue)(range.0, range.1)) {
+                held.place = Some(place);
+                held.callback = Some(token);
+            } else {
+                // No placement answer: neither write the range nor invent a token.
+                held.place = Some(Place::Refused);
+            }
         }
+        held
     }
 
-    /// Where the read writes (`Title` without an answer).
     fn place(&self) -> Place {
-        self.place.as_ref().map_or(Place::Title, |p| p.0)
+        self.place.unwrap_or(Place::Title)
     }
 
-    /// After the read ran: hands the token back to the hook (if it was asked), then takes the
-    /// read out of the index, so a range is in flight until its hook has heard of it.
-    fn ended(self, ok: bool) {
-        let Held { place, in_flight } = self;
-        if let (Some((_, kept)), Some(h)) = (place, DESTINATION_HOOKS.get()) {
-            (h.ended)(kept, ok);
+    fn ended(mut self, ok: bool) -> Result<(), HRESULT> {
+        if let Some(token) = self.callback.take() {
+            guarded("destination ended", || (DESTINATION_HOOKS.get().unwrap().ended)(token, ok))
+                .ok_or(ERROR_GEN_FAILURE)?;
         }
-        drop(in_flight);
+        Ok(())
     }
 }
 
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(token) = self.callback.take() {
+            guarded("destination discard", || {
+                if self.place == Some(Place::Own) {
+                    (DESTINATION_HOOKS.get().unwrap().ended)(token, false);
+                } else {
+                    // The renderer also implements the token's destructor.
+                    drop(token);
+                }
+            });
+        }
+    }
+}
+
+// Most commands are reads. Keep requests inline instead of allocating each read separately.
+#[expect(clippy::large_enum_variant)]
 enum Command {
     /// A read: the request, its name, a page destination's list, what it holds until its end.
     Read(Request, String, Option<PageList>, Held),
-    Status(*mut StatusObj, u32),
+    Status(Reference<StatusVtbl, Vec<AtomicI32>>, u32),
     Signal(usize, u64),
     Event(Handle),
 }
@@ -619,18 +680,26 @@ pub struct QueueState {
     /// test wants none registered, and the tests share the process).
     #[cfg(test)]
     decoder: Option<BcDecode>,
+    #[cfg(test)]
+    detached: Option<tests::Gate>,
+    #[cfg(test)]
+    closing: Option<std::sync::mpsc::Sender<()>>,
     /// Which copy of a page list a read writes to ([`page_mode`]).
     pages: PageMode,
-    /// The thread that runs this queue's submitted commands, made at the first `Submit`
-    /// (`None` if it could not be started: the commands then run in `Submit`).
-    worker: OnceLock<Option<Arc<Worker>>>,
+    /// Independent of the COM object's lifetime: retirement follows the batch's Release.
+    work: Arc<Worker>,
+    /// Whether the worker thread could be started. On failure Submit runs inline.
+    worker_started: OnceLock<bool>,
 }
 
 impl Drop for QueueState {
     fn drop(&mut self) {
-        if let Some(Some(w)) = self.worker.get() {
-            w.lock().ended = true;
-            w.changed.notify_all();
+        // Released without `Close`: what was not submitted is dropped as `Close` drops it.
+        let pending = std::mem::take(&mut self.inner.get_mut().unwrap_or_else(|e| e.into_inner()).pending);
+        drop(pending);
+        if self.worker_started.get() == Some(&true) {
+            self.work.lock().ended = true;
+            self.work.changed.notify_all();
         }
         let h = *self.error_event.get_mut();
         if h != 0 {
@@ -650,6 +719,9 @@ fn asynchronous() -> bool {
 #[derive(Default)]
 struct Worker {
     state: Mutex<WorkerState>,
+    // Dropped only when the worker thread and the queue have both let go of Worker.
+    #[cfg(test)]
+    lifetime: OnceLock<std::sync::mpsc::Sender<()>>,
     /// A batch came, a batch finished, or the queue is gone.
     changed: Condvar,
 }
@@ -658,8 +730,8 @@ struct Worker {
 struct WorkerState {
     /// Each with the time of its `Submit`.
     batches: VecDeque<(std::time::Instant, Vec<Command>)>,
-    /// A batch is running.
-    busy: bool,
+    /// Detached but not yet retired, including handoff and inline execution.
+    outstanding: usize,
     /// The queue object is gone: the thread ends (no batch can be left, each holds a
     /// reference to the queue).
     ended: bool,
@@ -678,7 +750,6 @@ impl Worker {
                 let mut s = self.lock();
                 loop {
                     if let Some(b) = s.batches.pop_front() {
-                        s.busy = true;
                         break b;
                     }
                     if s.ended {
@@ -694,16 +765,15 @@ impl Worker {
                 release::<QueueVtbl, QueueState>(q as Q);
             }
             batch_done(submitted);
-            self.lock().busy = false;
-            self.changed.notify_all();
+            self.retire();
         }
     }
 
-    /// Returns once every batch handed over so far has run.
-    fn wait_idle(&self) {
+    fn retire(&self) {
         let mut s = self.lock();
-        while s.busy || !s.batches.is_empty() {
-            s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+        s.outstanding -= 1;
+        if s.outstanding == 0 {
+            self.changed.notify_all();
         }
     }
 }
@@ -715,26 +785,27 @@ unsafe fn worker(q: Q) -> Option<Arc<Worker>> {
     if !st.asynchronous {
         return None;
     }
-    st.worker
-        .get_or_init(|| {
-            let w = Arc::new(Worker::default());
-            let thread = w.clone();
-            let at = q as usize;
-            std::thread::Builder::new()
-                .name("nativ64-storage".into())
-                .spawn(move || thread.run(at))
-                .ok()
-                .map(|_| w)
-        })
-        .clone()
+    st.worker_started.get_or_init(|| {
+        let thread = st.work.clone();
+        let at = q as usize;
+        std::thread::Builder::new()
+            .name("nativ64-storage".into())
+            .spawn(move || thread.run(at))
+            .is_ok()
+    }).then(|| st.work.clone())
 }
 
-/// Returns once the commands submitted to `q` so far have run (at once for a synchronous
-/// queue, whose `Submit` runs them itself).
+/// Returns once all detached batches, inline or asynchronous, have retired.
 unsafe fn wait_idle(q: Q) {
     let st = &(*q).data;
-    if let Some(Some(w)) = st.worker.get() {
-        w.wait_idle();
+    let work = &st.work;
+    let mut s = work.lock();
+    while s.outstanding != 0 {
+        #[cfg(test)]
+        if let Some(entered) = &st.closing {
+            let _ = entered.send(());
+        }
+        s = work.changed.wait(s).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -774,28 +845,11 @@ fn source_file(r: &Request) -> Option<*mut FileObj> {
         .then_some(r.source as *mut FileObj)
 }
 
-/// Lets go of what a command holds from its enqueue on: a status array, or a read's file; a
-/// read's [`Held`] goes with it (the hook's token dropped, `ended` not called, the index entry
-/// removed).
-unsafe fn discard(c: Command) {
-    match c {
-        Command::Status(a, _) => {
-            release::<StatusVtbl, Vec<AtomicI32>>(a);
-        }
-        Command::Read(r, ..) => {
-            if let Some(f) = source_file(&r) {
-                release::<FileVtbl, FileState>(f);
-            }
-        }
-        Command::Signal(..) | Command::Event(_) => {}
-    }
-}
-
 unsafe fn push(q: Q, c: Command) {
     let mut g = lock(&(*q).data);
     if g.closed {
         drop(g);
-        discard(c);
+        drop(c);
         return;
     }
     g.pending.push(c);
@@ -804,10 +858,6 @@ unsafe fn push(q: Q, c: Command) {
 unsafe extern "win64" fn q_enqueue_request(q: Q, r: *const Request) {
     if let Some(r) = r.as_ref() {
         let name = text(r.name);
-        // The file stays open until the read has run, even if the title lets go of it first.
-        if let Some(f) = source_file(r) {
-            nativ64::com::add_ref::<FileVtbl, FileState>(f);
-        }
         // The page numbers as they are now (one of three copies, see `PageMode`).
         let pages = PageList::at_enqueue(r);
         // Where an address destination lies, and its entry in the in-flight index.
@@ -821,8 +871,7 @@ unsafe extern "win64" fn q_enqueue_status(q: Q, a: *mut StatusObj, index: u32) {
         return;
     };
     entry.store(E_PENDING, Ordering::Release);
-    nativ64::com::add_ref::<StatusVtbl, Vec<AtomicI32>>(a);
-    push(q, Command::Status(a, index));
+    push(q, Command::Status(Reference::retain(a), index));
 }
 
 unsafe extern "win64" fn q_enqueue_signal(q: Q, fence: *mut c_void, value: u64) {
@@ -1038,7 +1087,9 @@ fn unpacked(r: &Request, bc: u8, decode: BcDecode, source: Vec<u8>) -> Unpacked 
         source
     };
     let mut out = vec![0u8; r.destination_size as usize];
-    if decode(bc, &packed, &mut out) {
+    // A panic is a failed decode, including on an ahead thread: keep the failure
+    // in the read's slot instead of retrying the decoder or unwinding past its status.
+    if guarded("BCPack decoder", || decode(bc, &packed, &mut out)) == Some(true) {
         Ok(out)
     } else {
         Err((ERROR_INVALID_DATA, true))
@@ -1190,7 +1241,7 @@ unsafe fn unpack_ahead(
     for (at, c) in cmds.iter().enumerate().skip(from) {
         let Some(Command::Read(r, _, _, destination)) = c else { continue };
         let Some(bc) = ahead_kind(r) else { continue };
-        if destination.place() == Place::Refused {
+        if ahead[at].is_some() || destination.place() == Place::Refused {
             continue;
         }
         let bytes = r.source_size as usize + r.intermediate_size as usize + r.destination_size as usize;
@@ -1220,10 +1271,9 @@ unsafe fn unpack_ahead(
             .collect();
         let mut done = work();
         for t in others {
-            match t.join() {
-                Ok(d) => done.extend(d),
-                // The decoder panicked on that thread: what it had taken is unpacked at its turn.
-                Err(_) => {}
+            // If that thread panicked, unpack what it had taken at its turn.
+            if let Ok(d) = t.join() {
+                done.extend(d);
             }
         }
         done
@@ -1378,9 +1428,19 @@ unsafe fn record_failure(q: &QueueState, f: Failure) {
 /// Hands the queued commands to the queue's worker (or runs them, for a synchronous queue).
 /// Each read's page list is copied now, before the reads can run.
 unsafe extern "win64" fn q_submit(q: Q) {
-    let mut cmds = std::mem::take(&mut lock(&(*q).data).pending);
-    if cmds.is_empty() {
-        return;
+    let st = &(*q).data;
+    let mut cmds = {
+        let mut g = lock(st);
+        if g.pending.is_empty() {
+            return;
+        }
+        // Close must see either the pending commands or the outstanding batch.
+        st.work.lock().outstanding += 1;
+        std::mem::take(&mut g.pending)
+    };
+    #[cfg(test)]
+    if let Some(gate) = &(*q).data.detached {
+        gate.pause();
     }
     for c in &mut cmds {
         if let Command::Read(r, _, Some(l), _) = c {
@@ -1396,8 +1456,26 @@ unsafe extern "win64" fn q_submit(q: Q) {
             w.lock().batches.push_back((std::time::Instant::now(), cmds));
             w.changed.notify_all();
         }
-        None => run(q, cmds),
+        None => {
+            // A callback may release the title's last reference before we retire.
+            let _batch_ref = Reference::retain(q);
+            run(q, cmds);
+            // Another inline batch may be blocked on this Submit's caller. Only
+            // ordinary Close waits for the entire queue to drain.
+            st.work.retire();
+        }
     }
+}
+
+// A callback may submit inline on another queue (or this one) before calling Close.
+// Defer to the outermost frame for that queue; never borrow TLS across a hook.
+struct RunningBatch {
+    queue: Q,
+    close: Option<Vec<Command>>,
+}
+
+thread_local! {
+    static RUNNING: std::cell::RefCell<Vec<RunningBatch>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs submitted commands in order: reads, then status entries, signals and events as they
@@ -1406,6 +1484,18 @@ unsafe extern "win64" fn q_submit(q: Q) {
 /// BCPack reads of files are unpacked ahead of their turn, several at once
 /// ([`unpack_ahead`]); each is still written, counted and listed at its turn.
 unsafe fn run(q: Q, cmds: Vec<Command>) {
+    RUNNING.with_borrow_mut(|stack| stack.push(RunningBatch { queue: q, close: None }));
+    // An unexpected panic outside a completion hook discards unrun commands via
+    // their owners. The caller still releases the batch reference and retires it.
+    guarded("submitted batch", || run_commands(q, cmds));
+    let pending = RUNNING.with_borrow_mut(|s| s.last_mut().unwrap().close.take());
+    // Discard outside the original callback, still under the batch's lifetime and marker:
+    // even a discarded token can reenter Close. No more pending work can be admitted.
+    drop(pending);
+    RUNNING.with_borrow_mut(|s| s.pop());
+}
+
+unsafe fn run_commands(q: Q, cmds: Vec<Command>) {
     let mut first_failure: Option<HRESULT> = None;
     let mut cmds: Vec<Option<Command>> = cmds.into_iter().map(Some).collect();
     let mut ahead: Vec<Option<Unpacked>> = Vec::new();
@@ -1415,7 +1505,10 @@ unsafe fn run(q: Q, cmds: Vec<Command>) {
     let decode = (*q).data.decoder.or(decode);
     for at in 0..cmds.len() {
         if let Some(decode) = decode {
-            if ahead[at].is_none() && matches!(&cmds[at], Some(Command::Read(r, ..)) if ahead_kind(r).is_some()) {
+            if ahead[at].is_none()
+                && matches!(&cmds[at], Some(Command::Read(r, _, _, held))
+                    if held.place() != Place::Refused && ahead_kind(r).is_some())
+            {
                 unpack_ahead(&cmds, at, &mut ahead, decode, unpack_threads());
             }
         }
@@ -1426,14 +1519,11 @@ unsafe fn run(q: Q, cmds: Vec<Command>) {
                 let result = execute(&r, list.as_mut(), mode, decode, ahead[at].take(), held.place());
                 // The renderer hears of its read before anything later of the queue runs (a
                 // status entry, an event) and before the range leaves the in-flight index.
-                held.ended(result.is_ok());
+                let completion = held.ended(result.is_ok());
                 if let Some(l) = &list {
                     l.account(&r, mode);
                 }
-                if let Some(f) = source_file(&r) {
-                    release::<FileVtbl, FileState>(f);
-                }
-                if let Err(hr) = result {
+                if let Err(hr) = result.and(completion) {
                     first_failure.get_or_insert(hr);
                     record_failure(
                         &(*q).data,
@@ -1447,11 +1537,10 @@ unsafe fn run(q: Q, cmds: Vec<Command>) {
                 }
             }
             Command::Status(a, i) => {
-                let entries: &Vec<AtomicI32> = &(*a).data;
+                let entries = &(*a.0).data;
                 if let Some(e) = entries.get(i as usize) {
                     e.store(first_failure.take().unwrap_or(S_OK), Ordering::Release);
                 }
-                release::<StatusVtbl, Vec<AtomicI32>>(a);
             }
             Command::Signal(fence, value) => {
                 // TODO: signal the ID3D12Fence once fences exist.
@@ -1465,7 +1554,8 @@ unsafe fn run(q: Q, cmds: Vec<Command>) {
 }
 
 /// Drops the commands not yet submitted whose tag matches `tag & mask == value`; status
-/// entries are left to the title's own bookkeeping. Submitted commands run.
+/// entries are left to the title's own bookkeeping. Submitted commands run. A dropped read
+/// into the renderer's memory ends failed (when dropped) once the queue's lock is let go.
 unsafe extern "win64" fn q_cancel(q: Q, mask: u64, value: u64) {
     let mut g = lock(&(*q).data);
     let mut kept = Vec::new();
@@ -1478,18 +1568,31 @@ unsafe extern "win64" fn q_cancel(q: Q, mask: u64, value: u64) {
     }
     g.pending = kept;
     drop(g);
-    dropped.into_iter().for_each(|c| discard(c));
+    drop(dropped);
 }
 
-/// Drops what was not submitted, and returns once what was submitted has run (it writes
-/// title memory).
+/// Drops what was not submitted (a read into the renderer's memory ends failed, once the
+/// queue's lock is let go), and returns once what was submitted has run (it writes title
+/// memory).
 unsafe extern "win64" fn q_close(q: Q) {
     let mut g = lock(&(*q).data);
     g.closed = true;
     let pending = std::mem::take(&mut g.pending);
     drop(g);
-    pending.into_iter().for_each(|c| discard(c));
-    wait_idle(q);
+    let immediate = RUNNING.with_borrow_mut(|stack| {
+        if let Some(owner) = stack.iter_mut().find(|b| b.queue == q) {
+            owner.close.get_or_insert_with(Vec::new).extend(pending);
+            None
+        } else {
+            Some(pending)
+        }
+    });
+    if let Some(pending) = immediate {
+        // Discard can call ended(false) and release the title's last reference.
+        let _close_ref = Reference::retain(q);
+        drop(pending);
+        wait_idle(q);
+    }
 }
 
 unsafe extern "win64" fn q_error_event(q: Q) -> Handle {
@@ -1731,6 +1834,87 @@ nativ64::win32! {
 mod tests {
     use super::*;
 
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub(super) struct Gate {
+        entered: Sender<()>,
+        latch: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    struct GateGuard {
+        latch: Arc<(Mutex<bool>, Condvar)>,
+        work: std::sync::Weak<Worker>,
+    }
+
+    impl Gate {
+        unsafe fn new(q: Q) -> (Self, Receiver<()>, GateGuard) {
+            let (entered, entry) = channel();
+            let latch = Arc::default();
+            let guard = GateGuard { latch: Arc::clone(&latch), work: Arc::downgrade(&(*q).data.work) };
+            (Self { entered, latch }, entry, guard)
+        }
+
+        pub(super) fn pause(&self) {
+            let (open, changed) = &*self.latch;
+            let _ = self.entered.send(());
+            drop(changed.wait_while(open.lock().unwrap(), |open| !*open).unwrap());
+        }
+    }
+
+    impl GateGuard {
+        fn open(&self) {
+            let (open, changed) = &*self.latch;
+            *open.lock().unwrap() = true;
+            changed.notify_all();
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            // An assertion can unwind at any observer handshake. Explicitly open, then
+            // drain, even on that path. Nothing on the worker side guesses a deadline.
+            self.open();
+            if let Some(work) = self.work.upgrade() {
+                let (s, _) = work.changed.wait_timeout_while(work.lock(), TIMEOUT, |s| s.outstanding != 0)
+                    .unwrap_or_else(|e| e.into_inner());
+                // On an actual hang the tests keep all pointed-to storage alive. Do
+                // not turn a failed observer assertion into a double-panic abort.
+                if !std::thread::panicking() {
+                    assert_eq!(s.outstanding, 0, "gated queue did not drain");
+                }
+            }
+        }
+    }
+
+    // Both notifications are from inside the COM call or after it returned, not from
+    // the thread about to call Close.
+    unsafe fn observe_close(q: Q) -> Receiver<()> {
+        let (entered, entry) = channel();
+        (*q).data.closing = Some(entered);
+        entry
+    }
+
+    unsafe fn start_close(q: Q) -> Receiver<()> {
+        let (returned, done) = channel();
+        let q = q as usize;
+        std::thread::spawn(move || {
+            q_close(q as Q);
+            let _ = returned.send(());
+        });
+        done
+    }
+
+    unsafe fn close_while_gated(q: Q, entry: Receiver<()>, resume: GateGuard) {
+        let done = start_close(q);
+        entry.recv_timeout(TIMEOUT).expect("Close did not reach the retirement wait");
+        assert!(matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        resume.open();
+        done.recv_timeout(TIMEOUT).expect("Close did not return after opening the gate");
+    }
+
     unsafe fn vt<V>(o: *mut c_void) -> &'static V {
         &**(o as *const &V)
     }
@@ -1933,7 +2117,7 @@ mod tests {
             if out.len() != 2 * source.len() {
                 return false;
             }
-            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+            for (o, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(source) {
                 o.fill(s.wrapping_add(bc));
             }
             true
@@ -1981,7 +2165,7 @@ mod tests {
             if out.len() != 2 * source.len() || source.first() == Some(&0xee) {
                 return false;
             }
-            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+            for (o, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(source) {
                 o.fill(s.wrapping_add(bc));
             }
             true
@@ -2006,8 +2190,8 @@ mod tests {
             let before = storage_times().ahead;
             let mut dst: Vec<Vec<u8>> = (0..5).map(|_| vec![0u8; 2 * PIECE]).collect();
             // Reads 0, 1 and 2 (refused), a status entry, reads 3 and 4, a status entry.
-            for k in 0..5usize {
-                let r = request(&mut dst[k], file, 7 << 1, (k * PIECE) as u64, PIECE as u32);
+            for (k, d) in dst.iter_mut().enumerate() {
+                let r = request(d, file, 7 << 1, (k * PIECE) as u64, PIECE as u32);
                 (qv.enqueue_request)(e.queue, &r);
                 if k == 2 || k == 4 {
                     (qv.enqueue_status)(e.queue, e.status, (k / 2 - 1) as u32);
@@ -2038,7 +2222,7 @@ mod tests {
             if out.len() != 2 * source.len() || source.first() == Some(&0xee) {
                 return false;
             }
-            for (o, s) in out.chunks_exact_mut(2).zip(source) {
+            for (o, s) in out.as_chunks_mut::<2>().0.iter_mut().zip(source) {
                 o.fill(s.wrapping_add(bc));
             }
             true
@@ -2096,6 +2280,11 @@ mod tests {
                 assert!(out.iter().all(|&b| b == k + bc), "piece {k} at command {at}");
             }
             assert_eq!(ahead[8], Some(Err((ERROR_INVALID_DATA, true))), "the refused piece");
+            // Starting earlier can pick up more jobs, but a completed slot (even a
+            // failure) must never be rescheduled or overwritten.
+            ahead[8] = Some(Err((ERROR_GEN_FAILURE, false)));
+            unpack_ahead(&cmds, 0, &mut ahead, double, 4);
+            assert_eq!(ahead[8], Some(Err((ERROR_GEN_FAILURE, false))));
             // Too few bytes to be worth threads: nothing ahead.
             let small: Vec<Option<Command>> =
                 (0..2).map(|k| read(k, (7 << 1) | OPT_PAGE_DESTINATION, file, &mut dst[..2 * 1024])).collect();
@@ -2184,30 +2373,13 @@ mod tests {
         (sv.get_hresult)(e.status, 0)
     }
 
-    static WRITES: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
-    /// A destination whose write waits in the hook until [`GATE`] is set back to 0.
-    static GATE: AtomicUsize = AtomicUsize::new(0);
-
-    /// The tests' kernel-write hook (one for all, as tests run in parallel): records the
-    /// call, and holds a write to the [`GATE`] destination.
     fn kernel_write_hook(at: usize, len: usize, done: bool) {
-        WRITES.lock().unwrap().push((at, len, done));
-        while !done && at != 0 && GATE.load(Ordering::Acquire) == at {
-            std::thread::yield_now();
+        if let Some(p) = placement(at) {
+            p.writes.lock().unwrap().push((at, len, done));
+            if !done {
+                p.pause(at, &p.write_gate);
+            }
         }
-    }
-
-    /// The kernel-write hook calls for ranges starting inside `dst` (other tests run in
-    /// parallel with the same hook).
-    fn writes_in(dst: &[u8]) -> Vec<(usize, usize, bool)> {
-        let at = dst.as_ptr() as usize;
-        WRITES
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .filter(|w| (at..at + dst.len().max(1)).contains(&w.0))
-            .collect()
     }
 
     #[test]
@@ -2217,10 +2389,11 @@ mod tests {
             // memory source, plain
             let src = *b"bracketed";
             let mut m = [0u8; 32];
+            let watch_m = placed(&m, Place::Title, None);
             let r = request(&mut m, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 9);
             assert_eq!(run_one(&r), S_OK);
             let at = m.as_ptr() as usize;
-            assert_eq!(writes_in(&m), vec![(at, 9, false), (at, 9, true)]);
+            assert_eq!(*watch_m.writes.lock().unwrap(), vec![(at, 9, false), (at, 9, true)]);
             assert_eq!(&m[..9], b"bracketed");
             // file source (`pread` into the destination)
             let path =
@@ -2235,15 +2408,17 @@ mod tests {
                 S_OK
             );
             let mut f = [0u8; 48];
+            let watch_f = placed(&f, Place::Title, None);
             let r = request(&mut f, file as *const c_void, 0, 8, 40);
             assert_eq!(run_one(&r), S_OK);
             let at = f.as_ptr() as usize;
-            assert_eq!(writes_in(&f), vec![(at, 40, false), (at, 40, true)]);
+            assert_eq!(*watch_f.writes.lock().unwrap(), vec![(at, 40, false), (at, 40, true)]);
             assert!(f[..40].iter().all(|&b| b == 5));
             // zlib: the whole destination may be written
             let data = [3u8; 100];
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
             let mut z = [0u8; 128];
+            let watch_z = placed(&z, Place::Title, None);
             let r = request(
                 &mut z,
                 packed.as_ptr().cast(),
@@ -2253,13 +2428,14 @@ mod tests {
             );
             assert_eq!(run_one(&r), S_OK);
             let at = z.as_ptr() as usize;
-            assert_eq!(writes_in(&z), vec![(at, 128, false), (at, 128, true)]);
+            assert_eq!(*watch_z.writes.lock().unwrap(), vec![(at, 128, false), (at, 128, true)]);
             // a failing read is bracketed too (past the end of the file)
             let mut g = [0u8; 200];
+            let watch_g = placed(&g, Place::Title, None);
             let r = request(&mut g, file as *const c_void, 0, 0, 200);
             assert_eq!(run_one(&r), ERROR_HANDLE_EOF);
             let at = g.as_ptr() as usize;
-            assert_eq!(writes_in(&g), vec![(at, 200, false), (at, 200, true)]);
+            assert_eq!(*watch_g.writes.lock().unwrap(), vec![(at, 200, false), (at, 200, true)]);
             (vt::<FileVtbl>(file).unknown.release)(file as *mut FileObj);
             std::fs::remove_file(path).unwrap();
         }
@@ -2274,13 +2450,15 @@ mod tests {
             (*e.queue).data.asynchronous = true;
             let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
             let sv = vt::<StatusVtbl>(e.status as *mut c_void);
-            let src = *b"first second";
-            let mut a = [0u8; 8];
-            let mut b = [0u8; 8];
+            let src = b"first second";
+            let dst = Box::leak(Box::new([0u8; 16]));
+            let watch = placed(dst, Place::Title, None);
+            let (a, b) = dst.split_at_mut(8);
+            let closing = observe_close(e.queue);
             let held = a.as_ptr() as usize;
-            GATE.store(held, Ordering::Release);
-            let ra = request(&mut a, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 5);
-            let rb = request(&mut b, src[6..].as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 6);
+            let (entered, resume) = gate(e.queue, &watch.write_gate);
+            let ra = request(a, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 5);
+            let rb = request(b, src[6..].as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 6);
             let ev = create_event(None, true, false);
             (qv.enqueue_request)(e.queue, &ra);
             (qv.enqueue_status)(e.queue, e.status, 0);
@@ -2290,9 +2468,7 @@ mod tests {
             (qv.enqueue_set_event)(e.queue, ev);
             (qv.submit)(e.queue);
             // the worker waits in the first write: both submits came back, nothing is done
-            while !WRITES.lock().unwrap().contains(&(held, 5, false)) {
-                std::thread::yield_now();
-            }
+            entered.recv_timeout(TIMEOUT).expect("worker did not enter the write hook");
             assert_eq!((sv.get_hresult)(e.status, 0), E_PENDING);
             assert_eq!((sv.get_hresult)(e.status, 1), E_PENDING);
             assert_ne!(nativ64::handles::wait(&[ev], false, 0), 0);
@@ -2300,24 +2476,14 @@ mod tests {
             // the queue's reference of each batch (the second waits behind the first)
             assert_eq!((*e.queue).ref_count(), 3);
             // close waits for both batches
-            let open = std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                GATE.store(0, Ordering::Release);
-            });
-            (qv.close)(e.queue);
+            close_while_gated(e.queue, closing, resume);
             assert_eq!(&a[..5], b"first");
             assert_eq!(&b[..6], b"second");
             assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
             assert_eq!((sv.get_hresult)(e.status, 1), S_OK);
             assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0);
             let at_b = b.as_ptr() as usize;
-            let order: Vec<_> = WRITES
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|w| w.0 == held || w.0 == at_b)
-                .copied()
-                .collect();
+            let order = watch.writes.lock().unwrap().clone();
             assert_eq!(
                 order,
                 [
@@ -2327,7 +2493,8 @@ mod tests {
                     (at_b, 6, true)
                 ]
             );
-            open.join().unwrap();
+            drop(watch);
+            drop(Box::from_raw(dst));
             close_handle(ev);
             assert_eq!((*e.queue).ref_count(), 1);
             assert_eq!((qv.unknown.release)(e.queue), 0);
@@ -2350,7 +2517,7 @@ mod tests {
             (qv.submit)(e.queue);
             assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
             assert_eq!(&d, b"inline");
-            assert!((*e.queue).data.worker.get().is_none());
+            assert!((*e.queue).data.worker_started.get().is_none());
             assert_eq!((qv.unknown.release)(e.queue), 0);
         }
     }
@@ -2444,7 +2611,7 @@ mod tests {
         }
     }
 
-    /// Serializes the tests that read the page-list counters exactly or hold [`GATE`].
+    /// Serializes the tests that read the page-list counters exactly or change shared page mappings.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -2518,32 +2685,32 @@ mod tests {
         (*e.queue).data.pages = mode;
         let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
         let sv = vt::<StatusVtbl>(e.status as *mut c_void);
-        let mut list = [pages[0]];
-        let r = page_request(&mut list);
-        let hsrc = [1u8; 4];
-        let mut held = [0u8; 4];
-        let held_at = held.as_ptr() as usize;
-        let h = request(&mut held, hsrc.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 4);
+        let list = Box::leak(Box::new([pages[0]]));
+        let r = page_request(list);
+        let hsrc = &[1u8; 4];
+        let held = Box::leak(Box::new([0u8; 4]));
+        let h = request(held, hsrc.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 4);
         let before = page_list_counts();
-        GATE.store(held_at, Ordering::Release);
+        let watch = placed(held, Place::Title, None);
+        let (entered, resume) = gate(e.queue, &watch.write_gate);
         (qv.enqueue_request)(e.queue, &h);
         (qv.enqueue_request)(e.queue, &r);
         (qv.enqueue_status)(e.queue, e.status, 0);
         // The title fills the list after the enqueue, then reuses it after Submit.
         std::ptr::write_volatile(&mut list[0], pages[1]);
         (qv.submit)(e.queue);
-        while !WRITES.lock().unwrap().contains(&(held_at, 4, false)) {
-            std::thread::yield_now();
-        }
+        entered.recv_timeout(TIMEOUT).expect("worker did not enter the write hook");
         std::ptr::write_volatile(&mut list[0], pages[2]);
-        GATE.store(0, Ordering::Release);
-        wait_idle(e.queue);
+        drop(resume);
         assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
         assert_eq!(held, hsrc);
         let got = landed(base, 3);
         let counts = moved(before);
         assert_eq!((qv.unknown.release)(e.queue), 0);
         assert_eq!((sv.unknown.release)(e.status), 0);
+        drop(watch);
+        drop(Box::from_raw(held));
+        drop(Box::from_raw(list));
         free_shown(&pages, base);
         (got, counts)
     }
@@ -2695,86 +2862,185 @@ mod tests {
     // ------------------------------------------------------------ destination hooks
 
     /// A range a test placed ([`placed`]): what the tests' destination hook answers for a
-    /// destination that starts in it, and the status entry its token looks at in `ended`.
+    /// destination that starts in it, the status entry its token looks at in `ended`, and the
+    /// queue whose lock `ended` checks (0: none).
+    #[derive(Default)]
+    struct Recorder {
+        ended: Mutex<Vec<(usize, bool, HRESULT, std::thread::ThreadId)>>,
+        dropped: Mutex<Vec<usize>>,
+        locked: Mutex<Vec<(usize, bool)>>,
+        writes: Mutex<Vec<(usize, usize, bool)>>,
+        write_gate: OnceLock<Gate>,
+        end_gate: OnceLock<Gate>,
+        on_end: OnceLock<Box<dyn Fn() + Send + Sync>>,
+        panic_at: Mutex<Option<PanicAt>>,
+    }
+
     struct Placed {
         at: usize,
         len: usize,
         place: Place,
-        status: usize,
-        index: u32,
+        status: Option<(usize, u32)>,
+        queue: usize,
+        record: Recorder,
     }
 
-    /// The ranges the tests placed. Any other range is the title's, with no token, so the
-    /// other tests see what they saw without hooks.
-    static PLACES: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
-    /// Each `ended` call with a token: its destination, `ok`, the status entry it looked at as
-    /// it was then, and the thread it ran on.
-    static ENDED: Mutex<Vec<(usize, bool, HRESULT, std::thread::ThreadId)>> = Mutex::new(Vec::new());
-    /// The destinations of the tokens dropped.
-    static DROPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    impl std::ops::Deref for Placed {
+        type Target = Recorder;
+        fn deref(&self) -> &Recorder {
+            &self.record
+        }
+    }
 
-    /// The tests' token: dropping it is recorded in [`DROPPED`].
+    impl Placed {
+        fn on_end(&self, action: impl Fn() + Send + Sync + 'static) {
+            assert!(self.on_end.set(Box::new(action)).is_ok());
+        }
+
+        fn ends(&self) -> Vec<(usize, bool)> {
+            self.ended.lock().unwrap().iter().map(|e| (e.0, e.1)).collect()
+        }
+
+        fn pause(&self, at: usize, gate: &OnceLock<Gate>) {
+            if at == self.at {
+                if let Some(gate) = gate.get() {
+                    gate.pause();
+                }
+            }
+        }
+    }
+
+    unsafe fn gate(q: Q, slot: &OnceLock<Gate>) -> (Receiver<()>, GateGuard) {
+        // A failed worker start would run Submit (and this hook) on the observer.
+        // Explicit inline tests instead submit on a separate thread.
+        if (*q).data.asynchronous {
+            assert!(worker(q).is_some(), "cannot arm an async hook gate without a worker");
+        }
+        let (gate, entry, resume) = Gate::new(q);
+        assert!(slot.set(gate).is_ok());
+        (entry, resume)
+    }
+
+    #[test]
+    fn async_hook_gate_rejects_inline_fallback_before_arming() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            // Same cached result as a failed spawn, without exhausting OS threads.
+            (*e.queue).data.worker_started.set(false).unwrap();
+            let slot = OnceLock::new();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gate(e.queue, &slot)));
+            assert!(result.is_err(), "observer could park in its own Submit");
+            assert!(slot.get().is_none());
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PanicAt {
+        Enqueue,
+        End,
+        Drop,
+    }
+
+    // Only dispatch is global. A token records to its placement even after the
+    // same address is registered again.
+    static PLACES: Mutex<Vec<Arc<Placed>>> = Mutex::new(Vec::new());
+
+    fn placement(at: usize) -> Option<Arc<Placed>> {
+        PLACES.lock().unwrap().iter().find(|p| (p.at..p.at + p.len).contains(&at)).cloned()
+    }
+
     struct Token {
         at: usize,
-        status: usize,
-        index: u32,
+        placed: Arc<Placed>,
     }
 
     impl Drop for Token {
         fn drop(&mut self) {
-            DROPPED.lock().unwrap().push(self.at);
+            self.placed.dropped.lock().unwrap().push(self.at);
+            let panic_at = *self.placed.panic_at.lock().unwrap();
+            assert!(panic_at != Some(PanicAt::Drop), "injected token drop panic");
         }
+    }
+
+    // A tokenless callback carries no destination identity. Only the synchronous
+    // tokenless test opts its own thread into this hook behavior.
+    thread_local! {
+        static TOKENLESS: std::cell::RefCell<Option<Vec<bool>>> = const { std::cell::RefCell::new(None) };
     }
 
     fn test_enqueue(at: usize, _len: usize) -> (Place, Option<Kept>) {
-        let places = PLACES.lock().unwrap();
-        match places.iter().find(|p| (p.at..p.at + p.len).contains(&at)) {
-            Some(p) => (p.place, Some(Box::new(Token { at, status: p.status, index: p.index }))),
-            None => (Place::Title, None),
+        if TOKENLESS.with_borrow(Option::is_some) {
+            return (Place::Own, None);
         }
+        let Some(p) = placement(at) else { return (Place::Title, None) };
+        let panic_at = *p.panic_at.lock().unwrap();
+        assert!(panic_at != Some(PanicAt::Enqueue), "injected enqueue panic");
+        (p.place, Some(Box::new(Token { at, placed: p })))
     }
 
     fn test_ended(kept: Option<Kept>, ok: bool) {
-        let Some(kept) = kept else { return };
-        let token = kept.downcast::<Token>().expect("the tests' token");
-        let entry = if token.status == 0 {
-            S_OK
-        } else {
-            // SAFETY: the test holds its status array until the queue has run.
-            unsafe {
-                let entries: &Vec<AtomicI32> = &(*(token.status as *mut StatusObj)).data;
-                entries[token.index as usize].load(Ordering::Acquire)
-            }
+        let Some(kept) = kept else {
+            TOKENLESS.with_borrow_mut(|log| {
+                if let Some(log) = log { log.push(ok); }
+            });
+            return;
         };
-        ENDED.lock().unwrap().push((token.at, ok, entry, std::thread::current().id()));
-    }
-
-    /// Places `dst` for the tests' destination hook (set once for the process) until the
-    /// returned value is dropped; `status`: the entry the token looks at when it ends.
-    fn placed(dst: &[u8], place: Place, status: Option<(*mut StatusObj, u32)>) -> impl Drop {
-        let _ = set_destination_hooks(DestinationHooks { enqueue: test_enqueue, ended: test_ended });
-        let at = dst.as_ptr() as usize;
-        let (status, index) = status.map_or((0, 0), |(s, i)| (s as usize, i));
-        PLACES.lock().unwrap().push(Placed { at, len: dst.len().max(1), place, status, index });
-        struct Unplace(usize);
-        impl Drop for Unplace {
-            fn drop(&mut self) {
-                PLACES.lock().unwrap().retain(|p| p.at != self.0);
-            }
+        let token = kept.downcast::<Token>().expect("the tests' token");
+        let p = &token.placed;
+        let entry = p.status.map_or(S_OK, |(s, i)| unsafe { status_hresult(s as *mut StatusObj, i) });
+        if p.queue != 0 {
+            // SAFETY: only callers that keep a queue reference use placed_on.
+            let inner = unsafe { &(*(p.queue as Q)).data.inner };
+            let held = matches!(inner.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            p.locked.lock().unwrap().push((token.at, held));
         }
-        Unplace(at)
+        if let Some(action) = p.on_end.get() {
+            action();
+        }
+        p.pause(token.at, &p.end_gate);
+        p.ended.lock().unwrap().push((token.at, ok, entry, std::thread::current().id()));
+        let panic_at = *p.panic_at.lock().unwrap();
+        assert!(panic_at != Some(PanicAt::End), "injected ended panic");
     }
 
-    /// The `ended` calls for destinations inside `dst`.
-    fn ended_in(dst: &[u8]) -> Vec<(usize, bool, HRESULT, std::thread::ThreadId)> {
-        let at = dst.as_ptr() as usize;
-        ENDED.lock().unwrap().iter().copied().filter(|e| (at..at + dst.len()).contains(&e.0)).collect()
+    struct Registration(Arc<Placed>);
+
+    impl std::ops::Deref for Registration {
+        type Target = Placed;
+        fn deref(&self) -> &Placed {
+            &self.0
+        }
     }
 
-    /// The dropped tokens of destinations inside `dst`.
-    fn dropped_in(dst: &[u8]) -> Vec<usize> {
-        let at = dst.as_ptr() as usize;
-        DROPPED.lock().unwrap().iter().copied().filter(|d| (at..at + dst.len()).contains(d)).collect()
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            PLACES.lock().unwrap().retain(|p| !Arc::ptr_eq(p, &self.0));
+        }
+    }
+
+    fn placed(dst: &[u8], place: Place, status: Option<(*mut StatusObj, u32)>) -> Registration {
+        placed_with(dst, place, status, 0)
+    }
+
+    fn placed_on(dst: &[u8], place: Place, queue: Q) -> Registration {
+        placed_with(dst, place, None, queue as usize)
+    }
+
+    fn placed_with(dst: &[u8], place: Place, status: Option<(*mut StatusObj, u32)>, queue: usize) -> Registration {
+        let _ = set_destination_hooks(DestinationHooks { enqueue: test_enqueue, ended: test_ended });
+        let p = Arc::new(Placed {
+            at: dst.as_ptr() as usize,
+            len: dst.len().max(1),
+            place,
+            status: status.map(|(s, i)| (s as usize, i)),
+            queue,
+            record: Recorder::default(),
+        });
+        PLACES.lock().unwrap().push(p.clone());
+        Registration(p)
     }
 
     /// `Own`: the bytes land and the kernel-write hook hears nothing of them; `Title`: the
@@ -2785,8 +3051,8 @@ mod tests {
         unsafe {
             let mut own = vec![0u8; 64];
             let mut title = vec![0u8; 16];
-            let _own = placed(&own, Place::Own, None);
-            let _title = placed(&title, Place::Title, None);
+            let own_log = placed(&own, Place::Own, None);
+            let title_log = placed(&title, Place::Title, None);
             let src = *b"renderer's own";
             let r = request(&mut own[..16], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 14);
             assert_eq!(run_one(&r), S_OK);
@@ -2797,18 +3063,18 @@ mod tests {
             let r = request(&mut own[16..], packed.as_ptr().cast(), OPT_MEMORY_SOURCE | OPT_ZLIB, 0, packed.len() as u32);
             assert_eq!(run_one(&r), S_OK);
             assert_eq!(&own[16..56], &data);
-            assert_eq!(writes_in(&own), vec![]);
+            assert_eq!(*own_log.writes.lock().unwrap(), vec![]);
             let at = own.as_ptr() as usize;
-            let ended: Vec<_> = ended_in(&own).iter().map(|e| (e.0, e.1)).collect();
+            let ended = own_log.ends();
             assert_eq!(ended, [(at, true), (at + 16, true)]);
-            assert_eq!(dropped_in(&own), [at, at + 16]);
+            assert_eq!(*own_log.dropped.lock().unwrap(), [at, at + 16]);
 
             let r = request(&mut title, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 5);
             assert_eq!(run_one(&r), S_OK);
             assert_eq!(&title[..5], b"rende");
             let at = title.as_ptr() as usize;
-            assert_eq!(writes_in(&title), vec![(at, 5, false), (at, 5, true)]);
-            assert_eq!(ended_in(&title).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(at, true)]);
+            assert_eq!(*title_log.writes.lock().unwrap(), vec![(at, 5, false), (at, 5, true)]);
+            assert_eq!(title_log.ends(), [(at, true)]);
         }
     }
 
@@ -2819,7 +3085,7 @@ mod tests {
         nativ64::kernel_write::set_hook(Some(kernel_write_hook));
         unsafe {
             let mut d = vec![0u8; 8];
-            let _placed = placed(&d, Place::Refused, None);
+            let record = placed(&d, Place::Refused, None);
             let e = env();
             let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
             let sv = vt::<StatusVtbl>(e.status as *mut c_void);
@@ -2833,9 +3099,9 @@ mod tests {
             (qv.retrieve_error_record)(e.queue, rec.as_mut_ptr());
             assert_eq!(i32::from_le_bytes(rec[4..8].try_into().unwrap()), E_INVALIDARG);
             assert_eq!(d, [0u8; 8]);
-            assert_eq!(writes_in(&d), vec![]);
+            assert_eq!(*record.writes.lock().unwrap(), vec![]);
             let at = d.as_ptr() as usize;
-            assert_eq!(ended_in(&d).iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(), [(at, false)]);
+            assert_eq!(record.ends(), [(at, false)]);
             assert_eq!((qv.unknown.release)(e.queue), 0);
             assert_eq!((sv.unknown.release)(e.status), 0);
         }
@@ -2850,9 +3116,9 @@ mod tests {
             (*e.queue).data.asynchronous = true;
             let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
             let sv = vt::<StatusVtbl>(e.status as *mut c_void);
-            let mut d = vec![0u8; 64];
-            let _first = placed(&d[..32], Place::Title, Some((e.status, 0)));
-            let _second = placed(&d[32..], Place::Own, Some((e.status, 1)));
+            let mut d = [0u8; 64];
+            let first = placed(&d[..32], Place::Title, Some((e.status, 0)));
+            let second = placed(&d[32..], Place::Own, Some((e.status, 1)));
             let src = *b"before the status";
             let ra = request(&mut d[..32], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 17);
             // too big for its destination: fails
@@ -2866,7 +3132,7 @@ mod tests {
             assert_eq!((sv.get_hresult)(e.status, 1), ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(&d[..17], b"before the status");
             let at = d.as_ptr() as usize;
-            let ended = ended_in(&d);
+            let ended = [first.ended.lock().unwrap().clone(), second.ended.lock().unwrap().clone()].concat();
             let seen: Vec<_> = ended.iter().map(|e| (e.0, e.1, e.2)).collect();
             assert_eq!(seen, [(at, true, E_PENDING), (at + 32, false, E_PENDING)]);
             let here = std::thread::current().id();
@@ -2876,33 +3142,650 @@ mod tests {
         }
     }
 
-    /// A read dropped unrun (cancelled, dropped by `Close`, enqueued on a closed queue) drops
-    /// its token once and `ended` hears nothing of it.
+    fn close_waits_for_a_detached_batch(asynchronous: bool) {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = asynchronous;
+            let (gate, detached, resume) = Gate::new(e.queue);
+            (*e.queue).data.detached = Some(gate);
+            let closing = observe_close(e.queue);
+            // Keep the write target live even on a timeout with a stuck thread.
+            let dst = Box::leak(Box::new([0u8; 1]));
+            let own = placed(dst, Place::Own, None);
+            let r = request(dst, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1);
+            q_enqueue_request(e.queue, &r);
+            let q = e.queue as usize;
+            let (submitted, submit_done) = channel();
+            std::thread::spawn(move || {
+                q_submit(q as Q);
+                let _ = submitted.send(());
+            });
+            detached.recv_timeout(TIMEOUT).expect("Submit did not detach the batch");
+            close_while_gated(e.queue, closing, resume);
+            assert_eq!(own.ends(), [(dst.as_ptr() as usize, true)]);
+            assert_eq!(dst, b"x");
+            submit_done.recv_timeout(TIMEOUT).expect("Submit did not return");
+            drop(own);
+            drop(Box::from_raw(dst));
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
     #[test]
-    fn a_read_dropped_unrun_drops_its_token_without_ended() {
+    fn close_waits_for_a_detached_batch_inline() {
+        close_waits_for_a_detached_batch(false);
+    }
+
+    #[test]
+    fn close_waits_for_a_detached_batch_on_worker() {
+        close_waits_for_a_detached_batch(true);
+    }
+
+    /// A read into the renderer's own memory dropped unrun (cancelled, dropped by `Close`,
+    /// enqueued on a closed queue) ends once with `ok` false, on the thread that dropped it,
+    /// with the queue's lock not held; its token is dropped once and nothing is written.
+    #[test]
+    fn an_own_read_dropped_unrun_ends_once_failed() {
         unsafe {
             let e = env();
             let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
             let mut d = vec![0u8; 96];
-            let _placed = placed(&d, Place::Own, None);
+            let record = placed_on(&d, Place::Own, e.queue);
             let src = [3u8; 32];
             let at = d.as_ptr() as usize;
             let cancelled = request(&mut d[..32], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
             let closed = request(&mut d[32..64], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
             let late = request(&mut d[64..], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
             (qv.enqueue_request)(e.queue, &cancelled);
-            assert_eq!(dropped_in(&d), [0usize; 0]);
+            assert_eq!(*record.dropped.lock().unwrap(), [0usize; 0]);
+            assert!(record.ends().is_empty());
             (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
-            assert_eq!(dropped_in(&d), [at]);
+            assert_eq!(record.ends(), [(at, false)], "cancelled");
+            assert_eq!(*record.dropped.lock().unwrap(), [at]);
+            assert!(!destination_in_flight(at, 32));
             (qv.enqueue_request)(e.queue, &closed);
             (qv.close)(e.queue);
-            assert_eq!(dropped_in(&d), [at, at + 32]);
+            assert_eq!(record.ends(), [(at, false), (at + 32, false)], "dropped by Close");
+            assert_eq!(*record.dropped.lock().unwrap(), [at, at + 32]);
             (qv.enqueue_request)(e.queue, &late);
-            assert_eq!(dropped_in(&d), [at, at + 32, at + 64]);
-            assert_eq!(ended_in(&d), vec![]);
+            assert_eq!(record.ends(), [(at, false), (at + 32, false), (at + 64, false)], "on a closed queue");
+            assert_eq!(*record.dropped.lock().unwrap(), [at, at + 32, at + 64]);
+            assert!(!destination_in_flight(at, 96));
+            let here = std::thread::current().id();
+            assert!(record.ended.lock().unwrap().iter().all(|e| e.3 == here), "on the dropping thread");
+            assert_eq!(*record.locked.lock().unwrap(), [(at, false), (at + 32, false), (at + 64, false)], "no queue lock held");
+            // Cancel and Close again: nothing ends twice.
+            (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
+            (qv.close)(e.queue);
+            assert_eq!(record.ended.lock().unwrap().len(), 3);
             assert_eq!(d, [0u8; 96], "nothing ran");
             assert_eq!((qv.unknown.release)(e.queue), 0);
             assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn enqueue_panic_refuses_the_destination_and_token_drop_panic_releases_the_file() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let mut d = [0u8; 1];
+            let record = placed(&d, Place::Title, None);
+            *record.panic_at.lock().unwrap() = Some(PanicAt::Enqueue);
+            q_enqueue_request(e.queue, &request(&mut d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            q_enqueue_status(e.queue, e.status, 0);
+            q_submit(e.queue);
+            assert_eq!(status_hresult(e.status, 0), E_INVALIDARG);
+            assert_eq!(d, [0]);
+
+            *record.panic_at.lock().unwrap() = Some(PanicAt::Drop);
+            let f = FileObj::create(&FILE_VTBL, &[], FileState { fd: AtomicI32::new(-1) });
+            q_enqueue_request(e.queue, &request(&mut d, f.cast(), 0, 0, 1));
+            q_close(e.queue);
+            assert_eq!(release(f), 0);
+            assert_eq!(release(e.status), 0);
+            assert_eq!(release(e.queue), 0);
+        }
+    }
+
+    #[test]
+    fn decoder_panic_completes_status_and_event_without_retry() {
+        use std::os::fd::IntoRawFd;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn decode(bc: u8, _: &[u8], _: &mut [u8]) -> bool {
+            if bc == 7 {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                panic!("injected decoder panic");
+            }
+            true
+        }
+        for ahead in [false, true] {
+            unsafe {
+                let e = env();
+                (*e.queue).data.asynchronous = true;
+                (*e.queue).data.decoder = Some(decode);
+                let fd = std::fs::File::open("/dev/zero").unwrap().into_raw_fd();
+                let file = FileObj::create(&FILE_VTBL, &[], FileState { fd: AtomicI32::new(fd) });
+                // Two eligible file reads reaching AHEAD_LEAST, or two ordinary memory reads.
+                let (src, options) = if ahead { (file.cast_const().cast(), 0) } else { (b"x".as_ptr().cast(), OPT_MEMORY_SOURCE) };
+                let mut dst = vec![0u8; AHEAD_LEAST];
+                let (a, b) = dst.split_at_mut(AHEAD_LEAST / 2);
+                let ev = create_event(None, true, false);
+                let before = CALLS.load(Ordering::Relaxed);
+                q_enqueue_request(e.queue, &request(a, src, options | 7 << 1, 0, 1));
+                q_enqueue_status(e.queue, e.status, 0);
+                q_enqueue_set_event(e.queue, ev);
+                q_enqueue_request(e.queue, &request(b, src, options | 6 << 1, 0, 1));
+                q_enqueue_status(e.queue, e.status, 1);
+                q_submit(e.queue);
+                q_close(e.queue);
+                assert_eq!(status_hresult(e.status, 0), ERROR_INVALID_DATA);
+                assert_eq!(nativ64::handles::wait(&[ev], false, 0), 0);
+                assert_eq!(status_hresult(e.status, 1), S_OK);
+                assert_eq!(CALLS.load(Ordering::Relaxed) - before, 1);
+                close_handle(ev);
+                assert_eq!(release(file), 0);
+                assert_eq!(release(e.status), 0);
+                assert_eq!(release(e.queue), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_inline_submits_do_not_wait_on_each_others_outer_batch() {
+        unsafe {
+            let queues = [env(), env()];
+            // All pointers stay valid even if the bounded observer detects a deadlock.
+            let dst = Box::leak(Box::new([0u8; 4]));
+            let mut guards = Vec::new();
+            let mut placements = Vec::new();
+            let (finished, done) = channel();
+            let read = |d: &mut [u8]| request(d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1);
+            for (i, e) in queues.iter().enumerate() {
+                (*e.queue).data.asynchronous = false;
+                let q = e.queue as usize;
+                let other = queues[1 - i].queue as usize;
+                let outer = placed(&dst[i..i + 1], Place::Own, None);
+                let inner = placed(&dst[i + 2..i + 3], Place::Own, None);
+                let (hold, entered, resume) = Gate::new(e.queue);
+                outer.on_end(move || {
+                    hold.pause();
+                    q_submit(other as Q);
+                });
+                inner.on_end(move || q_close(q as Q));
+                q_enqueue_request(e.queue, &read(&mut dst[i..i + 1]));
+                let finished = finished.clone();
+                std::thread::spawn(move || {
+                    q_submit(q as Q);
+                    let _ = finished.send(());
+                });
+                entered.recv_timeout(TIMEOUT).expect("outer batch did not enter ended");
+                q_enqueue_request(e.queue, &read(&mut dst[i + 2..i + 3]));
+                q_enqueue_status(e.queue, e.status, 0);
+                placements.push((outer, inner));
+                guards.push(resume);
+            }
+            // A -> B and B -> A. Both outer batches are outstanding; each nested
+            // submit must retire just its own batch, not drain the opposite queue.
+            for guard in &guards { guard.open(); }
+            for _ in &queues { done.recv_timeout(TIMEOUT).expect("nested Submit deadlocked"); }
+            drop(guards);
+            for (e, (outer, inner)) in queues.into_iter().zip(placements) {
+                assert_eq!(outer.ends(), [(outer.at, true)]);
+                assert_eq!(inner.ends(), [(inner.at, true)]);
+                assert_eq!(status_hresult(e.status, 0), S_OK);
+                assert_eq!(release(e.queue), 0);
+                assert_eq!(release(e.status), 0);
+            }
+            assert_eq!(dst, b"xxxx");
+            drop(Box::from_raw(dst));
+        }
+    }
+
+    #[test]
+    fn close_outlives_last_external_release_in_pending_ended() {
+        unsafe {
+            let e = env();
+            let lifetime = Arc::downgrade(&(*e.queue).data.work);
+            let mut dst = [0];
+            let own = placed(&dst, Place::Own, None);
+            let q = e.queue as usize;
+            let (released, count) = channel();
+            own.on_end(move || {
+                let q = q as Q;
+                // If Close forgot its pin, do not invalidate q before its wait.
+                let left = ((*q).ref_count() > 1).then(|| release(q));
+                released.send(left).unwrap();
+            });
+            q_enqueue_request(e.queue, &request(&mut dst, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            q_close(e.queue); // no submitted batch to keep the queue alive
+            let left = count.recv_timeout(TIMEOUT).unwrap();
+            if left.is_none() {
+                release(e.queue); // hook kept the title reference in the regression case
+            }
+            assert_eq!(left, Some(1), "ordinary Close must own a queue reference");
+            assert_eq!(own.ends(), [(own.at, false)]);
+            assert_eq!(dst, [0]);
+            assert!(lifetime.upgrade().is_none(), "queue still live after Close");
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn inline_batch_outlives_last_external_release_in_ended() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let lifetime = Arc::downgrade(&(*e.queue).data.work);
+            let q = e.queue as usize;
+            let mut dst = [0; 2];
+            let first = placed(&dst[..1], Place::Own, None);
+            let (released, count) = channel();
+            first.on_end(move || {
+                let q = q as Q;
+                q_close(q);
+                // Make a missing batch reference a test failure, not a use-after-free.
+                let left = ((*q).ref_count() > 1).then(|| release(q));
+                released.send(left).unwrap();
+            });
+            for d in dst.chunks_mut(1) {
+                q_enqueue_request(e.queue, &request(d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            }
+            q_enqueue_status(e.queue, e.status, 0);
+            q_submit(e.queue);
+            let left = count.recv_timeout(TIMEOUT).unwrap();
+            if left.is_none() {
+                release(e.queue); // hook kept the title reference in the regression case
+            }
+            assert_eq!(left, Some(1), "inline Submit must own its batch reference");
+            assert_eq!(dst, *b"xx");
+            assert_eq!(status_hresult(e.status, 0), S_OK);
+            assert!(lifetime.upgrade().is_none(), "queue still live after Submit");
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn refused_read_does_not_restart_the_ahead_decoder() {
+        use std::os::fd::IntoRawFd;
+        static CALLS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+        fn decode(bc: u8, _: &[u8], _: &mut [u8]) -> bool {
+            let calls = CALLS[usize::from(bc - 1)].fetch_add(1, Ordering::Relaxed);
+            if bc == 3 && calls == 0 { panic!("P fails only on its first decode"); }
+            true
+        }
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            (*e.queue).data.decoder = Some(decode);
+            let fd = std::fs::File::open("/dev/zero").unwrap().into_raw_fd();
+            let file = FileObj::create(&FILE_VTBL, &[], FileState { fd: AtomicI32::new(fd) });
+            // A, refused R, panicking P, B: the first pass fills slots A, P, B.
+            // Separate status entries keep R's failure from masking P's result.
+            let mut dst = vec![0; 4 * AHEAD_LEAST];
+            let _refused = placed(&dst[AHEAD_LEAST..2 * AHEAD_LEAST], Place::Refused, None);
+            for (i, d) in dst.chunks_mut(AHEAD_LEAST).enumerate() {
+                let bc = i as u64 + 1;
+                q_enqueue_request(e.queue, &request(d, file.cast(), bc << 1, 0, 1));
+                q_enqueue_status(e.queue, e.status, i as u32);
+            }
+            q_submit(e.queue);
+            let calls = CALLS.each_ref().map(|n| n.load(Ordering::Relaxed));
+            assert_eq!(calls, [1, 0, 1, 1]);
+            let statuses = [0, 1, 2, 3].map(|i| status_hresult(e.status, i));
+            assert_eq!(statuses, [S_OK, E_INVALIDARG, ERROR_INVALID_DATA, S_OK]);
+            assert_eq!(release(file), 0);
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    fn reentrant_close(asynchronous: bool) {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = asynchronous;
+            let closing = observe_close(e.queue);
+            let dst = Box::leak(Box::new([0u8; 3]));
+            let first = placed(&dst[..1], Place::Own, None);
+            let rest = placed(&dst[1..], Place::Own, None);
+            let at = dst.as_ptr() as usize;
+            let (returned, reentered) = channel();
+            let q = e.queue as usize;
+            first.on_end(move || {
+                q_close(q as Q);
+                let _ = returned.send(());
+            });
+            let (in_hook, resume_hook) = gate(e.queue, &first.end_gate);
+            let (detach, detached, resume_submit) = Gate::new(e.queue);
+            (*e.queue).data.detached = Some(detach);
+            let read = |d: &mut [u8]| request(d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1);
+            q_enqueue_request(e.queue, &read(&mut dst[..1]));
+            q_enqueue_request(e.queue, &read(&mut dst[1..2]));
+            let q = e.queue as usize;
+            let (returned, submitted) = channel();
+            std::thread::spawn(move || {
+                q_submit(q as Q);
+                let _ = returned.send(());
+            });
+            detached.recv_timeout(TIMEOUT).unwrap();
+            q_enqueue_request(e.queue, &read(&mut dst[2..]));
+            resume_submit.open();
+            reentered.recv_timeout(TIMEOUT).expect("Close waited on its own callback");
+            in_hook.recv_timeout(TIMEOUT).unwrap();
+            assert!(rest.ends().is_empty(), "the hook requested close; it did not perform the discard");
+            close_while_gated(e.queue, closing, resume_hook);
+            submitted.recv_timeout(TIMEOUT).unwrap();
+            let mut ends = rest.ends();
+            ends.sort_unstable();
+            assert_eq!(ends, [(at + 1, true), (at + 2, false)]);
+            assert_eq!(dst, b"xx\0");
+            drop((first, rest));
+            drop(Box::from_raw(dst));
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn reentrant_close_inline() { reentrant_close(false); }
+
+    #[test]
+    fn reentrant_close_on_worker() { reentrant_close(true); }
+
+    #[test]
+    fn completion_panic_fails_the_status_and_error_record_after_copy() {
+        unsafe {
+            let e = env();
+            let mut dst = [0];
+            let own = placed(&dst, Place::Own, None);
+            *own.panic_at.lock().unwrap() = Some(PanicAt::End);
+            q_enqueue_request(e.queue, &request(&mut dst, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            q_enqueue_status(e.queue, e.status, 0);
+            submit(e.queue);
+            assert_eq!(dst, *b"x");
+            assert_eq!(own.ends(), [(dst.as_ptr() as usize, true)], "no retry after partial completion");
+            assert_eq!(status_hresult(e.status, 0), ERROR_GEN_FAILURE);
+            let mut rec = [0; ERROR_RECORD_SIZE];
+            q_error_record(e.queue, rec.as_mut_ptr());
+            assert_eq!(u32::from_le_bytes(rec[..4].try_into().unwrap()), 1);
+            assert_eq!(i32::from_le_bytes(rec[4..8].try_into().unwrap()), ERROR_GEN_FAILURE);
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn abandoning_a_gate_drains_before_observer_cleanup_returns() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            let dst = Box::leak(Box::new([0u8; 2]));
+            let first = placed(&dst[..1], Place::Own, None);
+            let second = placed(&dst[1..], Place::Own, None);
+            let (entered, abandoned) = gate(e.queue, &first.end_gate);
+            let (later, resume) = gate(e.queue, &second.end_gate);
+            for d in dst.chunks_mut(1) {
+                q_enqueue_request(e.queue, &request(d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            }
+            q_enqueue_status(e.queue, e.status, 0);
+            q_submit(e.queue);
+            entered.recv_timeout(TIMEOUT).unwrap();
+            let (finished, cleanup) = channel();
+            let status = e.status as usize;
+            std::thread::spawn(move || {
+                // Same Drop path as an early assertion/observer timeout.
+                drop(abandoned);
+                let _ = finished.send(status_hresult(status as *mut StatusObj, 0));
+            });
+            later.recv_timeout(TIMEOUT).expect("cleanup did not open the abandoned gate");
+            let early = cleanup.recv_timeout(Duration::from_millis(100));
+            resume.open();
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(cleanup.recv_timeout(TIMEOUT).unwrap(), S_OK);
+            assert_eq!(release(e.status), 0);
+            assert_eq!(release(e.queue), 0);
+            drop((first, second));
+            drop(Box::from_raw(dst));
+        }
+    }
+
+    #[test]
+    fn tokenless_own_reads_end_once_on_submit_and_cancel() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let _ = set_destination_hooks(DestinationHooks { enqueue: test_enqueue, ended: test_ended });
+            TOKENLESS.set(Some(Vec::new()));
+            let mut d = [0; 1];
+            let r = request(&mut d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1);
+            q_enqueue_request(e.queue, &r);
+            q_submit(e.queue);
+            q_enqueue_request(e.queue, &r);
+            q_cancel(e.queue, u64::MAX, 7);
+            q_close(e.queue);
+            assert_eq!(TOKENLESS.take().unwrap(), [true, false]);
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    fn panicking_ended(submitted: bool) {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            let f = FileObj::create(&FILE_VTBL, &[], FileState { fd: AtomicI32::new(-1) });
+            let dst = Box::leak(Box::new([0u8; 2]));
+            let first = placed(&dst[..1], Place::Own, None);
+            let second = placed(&dst[1..], Place::Own, None);
+            let at = dst.as_ptr() as usize;
+            *first.panic_at.lock().unwrap() = Some(PanicAt::End);
+            for d in dst.chunks_mut(1) {
+                q_enqueue_request(e.queue, &request(d, f.cast(), 0, 0, 1));
+            }
+            q_enqueue_status(e.queue, e.status, 0);
+            assert_eq!((*f).ref_count(), 3);
+            if submitted {
+                q_submit(e.queue);
+            }
+            start_close(e.queue).recv_timeout(TIMEOUT).expect("Close stuck after hook panic");
+            // The closed file fails both reads when submitted. The first hook ran
+            // partially; retrying it or skipping the second hook would be wrong.
+            assert_eq!(first.ends(), [(at, false)]);
+            assert_eq!(second.ends(), [(at + 1, false)]);
+            assert!(!destination_in_flight(at, 2));
+            assert_eq!(status_hresult(e.status, 0), if submitted { ERROR_INVALID_HANDLE } else { E_PENDING });
+            assert_eq!(release(f), 0);
+            assert_eq!(release(e.status), 0);
+            assert_eq!(release(e.queue), 0);
+            drop((first, second));
+            drop(Box::from_raw(dst));
+        }
+    }
+
+    #[test]
+    fn pending_ended_panic_does_not_skip_discard() {
+        panicking_ended(false);
+    }
+
+    #[test]
+    fn worker_ended_panic_does_not_skip_batch_retirement() {
+        panicking_ended(true);
+    }
+
+    /// `Close` with several reads into the renderer's memory pending (a status entry and a
+    /// read of the title's between them): each ends once failed, the status array's reference
+    /// is let go; a queue released without `Close` does the same for what it still held.
+    #[test]
+    fn close_and_last_release_end_each_pending_own_read_once_failed() {
+        unsafe {
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let mut d = vec![0u8; 128];
+            let own_log = placed(&d[..96], Place::Own, None);
+            let src = [5u8; 32];
+            let at = d.as_ptr() as usize;
+            let reads: Vec<_> = (0..4)
+                .map(|i| request(&mut d[i * 32..(i + 1) * 32], src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32))
+                .collect();
+            (qv.enqueue_request)(e.queue, &reads[0]);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.enqueue_request)(e.queue, &reads[3]); // the title's: no token
+            (qv.enqueue_request)(e.queue, &reads[1]);
+            (qv.enqueue_request)(e.queue, &reads[2]);
+            (qv.close)(e.queue);
+            assert_eq!(own_log.ends(), [(at, false), (at + 32, false), (at + 64, false)]);
+            assert_eq!(*own_log.dropped.lock().unwrap(), [at, at + 32, at + 64]);
+            assert!(!destination_in_flight(at, 128));
+            assert_eq!(d, [0u8; 128], "nothing ran");
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0, "Close let go of the status entry's reference");
+
+            // Released with reads pending and no Close.
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            (qv.enqueue_request)(e.queue, &reads[0]);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            (qv.enqueue_request)(e.queue, &reads[1]);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!(own_log.ends(), [(at, false), (at + 32, false), (at + 64, false), (at, false), (at + 32, false)]);
+            assert!(!destination_in_flight(at, 128));
+            assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn reusing_a_destination_starts_a_fresh_callback_record() {
+        unsafe {
+            let e = env();
+            let mut d = [0u8; 1];
+            let old = placed(&d, Place::Own, None);
+            let r = request(&mut d, b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1);
+            q_enqueue_request(e.queue, &r);
+            drop(old);
+            let fresh = placed(&d, Place::Own, None);
+            // Even a late callback for the old placement must not enter the new log.
+            q_close(e.queue);
+            assert!(fresh.ends().is_empty());
+            assert!(fresh.dropped.lock().unwrap().is_empty());
+            q_enqueue_request(e.queue, &r);
+            assert_eq!(fresh.ends(), [(d.as_ptr() as usize, false)]);
+            assert_eq!(release(e.queue), 0);
+            assert_eq!(release(e.status), 0);
+        }
+    }
+
+    #[test]
+    fn worker_final_release_ends_the_pending_read_and_exits() {
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = true;
+            let (alive, exited) = channel();
+            let work = &(*e.queue).data.work;
+            assert!(work.lifetime.set(alive).is_ok());
+            let dst = Box::leak(Box::new([0u8; 2]));
+            // Neither token refers back to the queue being destroyed.
+            let own = placed(dst, Place::Own, None);
+            let (entered, resume) = gate(e.queue, &own.end_gate);
+            let at = dst.as_ptr() as usize;
+            q_enqueue_request(e.queue, &request(&mut dst[..1], b"x".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            q_submit(e.queue);
+            entered.recv_timeout(TIMEOUT).expect("worker did not enter ended");
+            q_enqueue_request(e.queue, &request(&mut dst[1..], b"y".as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 1));
+            q_enqueue_status(e.queue, e.status, 0);
+            assert_eq!(release(e.queue), 1); // only the worker owns the queue now
+            resume.open();
+            assert_eq!(exited.recv_timeout(TIMEOUT), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+            let worker = own.ended.lock().unwrap()[0].3;
+            assert_ne!(worker, std::thread::current().id());
+            assert_eq!(*own.ended.lock().unwrap(), [(at, true, S_OK, worker), (at + 1, false, S_OK, worker)]);
+            assert_eq!(*own.dropped.lock().unwrap(), [at, at + 1]);
+            assert!(!destination_in_flight(at, 2));
+            assert_eq!(dst, b"x\0");
+            assert_eq!(release(e.status), 0);
+            drop(own);
+            drop(Box::from_raw(dst));
+        }
+    }
+
+    /// Tokens of other places (the title's memory, refused) keep their contract: dropped
+    /// unrun, once, with nothing said to `ended`.
+    #[test]
+    fn other_tokens_dropped_unrun_drop_without_ended() {
+        unsafe {
+            let e = env();
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let mut d = vec![0u8; 128];
+            let title_log = placed(&d[..64], Place::Title, None);
+            let refused = placed(&d[64..], Place::Refused, None);
+            let src = [3u8; 32];
+            let at = d.as_ptr() as usize;
+            let r = |d: &mut [u8]| request(d, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+            let (title_a, title_b) = (r(&mut d[..32]), r(&mut d[32..64]));
+            let (refused_a, refused_b) = (r(&mut d[64..96]), r(&mut d[96..]));
+            (qv.enqueue_request)(e.queue, &title_a);
+            (qv.enqueue_request)(e.queue, &refused_a);
+            (qv.cancel_requests_with_tag)(e.queue, u64::MAX, 7);
+            assert_eq!(*title_log.dropped.lock().unwrap(), [at]);
+            assert_eq!(*refused.dropped.lock().unwrap(), [at + 64]);
+            (qv.enqueue_request)(e.queue, &title_b);
+            (qv.enqueue_request)(e.queue, &refused_b);
+            (qv.close)(e.queue);
+            assert_eq!(*title_log.dropped.lock().unwrap(), [at, at + 32]);
+            assert_eq!(*refused.dropped.lock().unwrap(), [at + 64, at + 96]);
+            (qv.enqueue_request)(e.queue, &title_a);
+            assert_eq!(*title_log.dropped.lock().unwrap(), [at, at + 32, at]);
+            assert_eq!(*refused.dropped.lock().unwrap(), [at + 64, at + 96]);
+            assert!(title_log.ends().is_empty() && refused.ends().is_empty());
+            assert_eq!(d, [0u8; 128], "nothing ran");
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
+        }
+    }
+
+    /// A read into the renderer's memory that was submitted, or whose `ended` has begun,
+    /// when the cancel and the close come: it ends once, as it ran; only the read still
+    /// pending then ends failed, once.
+    #[test]
+    fn a_submitted_own_read_ends_once_whatever_cancel_and_close_do() {
+        nativ64::kernel_write::set_hook(Some(kernel_write_hook));
+        const SRC: &[u8; 32] = &[8; 32];
+        for gate_ended in [false, true] {
+            unsafe {
+                let e = env();
+                (*e.queue).data.asynchronous = true;
+                let closing = observe_close(e.queue);
+                // On timeout a worker may still be using these destinations.
+                let title = Box::leak(Box::new([0u8; 32]));
+                let d = Box::leak(Box::new([0u8; 64]));
+                let watch = placed(title, Place::Title, None);
+                let own = placed(d, Place::Own, None);
+                let at = d.as_ptr() as usize;
+                let read = |dst: &mut [u8]| request(dst, SRC.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
+                let (entered, resume) = if gate_ended {
+                    gate(e.queue, &own.end_gate) // the submitted Own read has already run
+                } else {
+                    q_enqueue_request(e.queue, &read(title)); // still ahead of the Own read
+                    gate(e.queue, &watch.write_gate)
+                };
+                q_enqueue_request(e.queue, &read(&mut d[..32]));
+                q_submit(e.queue);
+                entered.recv_timeout(TIMEOUT).expect("worker did not reach the gate");
+                q_enqueue_request(e.queue, &read(&mut d[32..]));
+                q_cancel(e.queue, u64::MAX, 7);
+                assert_eq!(own.ends(), [(at + 32, false)], "only the pending read");
+                close_while_gated(e.queue, closing, resume);
+                assert_eq!(own.ends(), [(at + 32, false), (at, true)]);
+                assert_eq!(*own.dropped.lock().unwrap(), [at + 32, at]);
+                assert_eq!(&d[..32], SRC);
+                assert_eq!(&d[32..], &[0; 32]);
+                assert_eq!(release(e.queue), 0);
+                assert_eq!(release(e.status), 0);
+                drop((watch, own));
+                drop(Box::from_raw(title));
+                drop(Box::from_raw(d));
+            }
         }
     }
 
@@ -2917,8 +3800,8 @@ mod tests {
             let (a, b) = (env(), env());
             (*a.queue).data.asynchronous = true;
             let (qa, qb) = (vt::<QueueVtbl>(a.queue as *mut c_void), vt::<QueueVtbl>(b.queue as *mut c_void));
-            let mut bytes = vec![0u8; 96];
-            let source = [1u8; 32];
+            let bytes = Box::leak(Box::new([0u8; 96]));
+            let source = &[1u8; 32];
             let at = bytes.as_ptr() as usize;
             let r = request(&mut bytes[..32], source.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
             let r64 = request(&mut bytes[64..], source.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 32);
@@ -2929,19 +3812,17 @@ mod tests {
             assert!(destination_in_flight(at + 64, 32));
             assert!(!destination_in_flight(at + 32, 32), "between the two");
             // a's read runs and waits in its write
-            GATE.store(at, Ordering::Release);
+            let watch = placed(bytes, Place::Title, None);
+            let (entered, resume) = gate(a.queue, &watch.write_gate);
             (qa.submit)(a.queue);
-            while !WRITES.lock().unwrap().contains(&(at, 32, false)) {
-                std::thread::yield_now();
-            }
+            entered.recv_timeout(TIMEOUT).expect("worker did not enter the write hook");
             assert!(destination_in_flight(at, 32));
             (qb.close)(b.queue);
             assert!(!destination_in_flight(at + 64, 32));
             assert!(destination_in_flight(at + 31, 1), "a's running read");
-            GATE.store(0, Ordering::Release);
-            wait_idle(a.queue);
+            drop(resume);
             assert!(!destination_in_flight(at, 32));
-            assert_eq!(&bytes[..32], &source);
+            assert_eq!(&bytes[..32], source);
             // cancelled
             (qa.enqueue_request)(a.queue, &r);
             assert!(destination_in_flight(at, 1));
@@ -2953,6 +3834,8 @@ mod tests {
             (qa.enqueue_request)(a.queue, &p);
             assert!(!destination_in_flight(list.as_ptr() as usize, 8));
             (qa.close)(a.queue);
+            drop(watch);
+            drop(Box::from_raw(bytes));
             for e in [a, b] {
                 assert_eq!((vt::<QueueVtbl>(e.queue as *mut c_void).unknown.release)(e.queue), 0);
                 assert_eq!((vt::<StatusVtbl>(e.status as *mut c_void).unknown.release)(e.status), 0);
@@ -2969,14 +3852,14 @@ mod tests {
             let (pages, base) = pages_shown(1);
             let mut list = [pages[0]];
             // were the hook asked, the read would be refused
-            let _placed = placed(std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), 8), Place::Refused, None);
+            let record = placed(std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), 8), Place::Refused, None);
             let r = page_request(&mut list);
             let before = page_list_counts();
             assert_eq!(run_one(&r), S_OK);
             assert_eq!(landed(base, 1), [true]);
             let after = page_list_counts();
             assert_eq!((after.enqueued - before.enqueued, after.requests - before.requests), (1, 1));
-            assert_eq!(dropped_in(std::slice::from_raw_parts(list.as_ptr().cast::<u8>(), 8)), [0usize; 0]);
+            assert!(record.dropped.lock().unwrap().is_empty());
             free_shown(&pages, base);
         }
     }

@@ -79,16 +79,53 @@ fn provider() -> Option<CreateFactory> {
     Some(unsafe { std::mem::transmute::<usize, CreateFactory>(f) })
 }
 
-/// A window of the DXGI library's (`dxgi_wayland_create_window`) for the
-/// swap chain, when the host gave none; its HWND.
-pub fn create_window(width: u32, height: u32, title: &str) -> Option<usize> {
-    let f = symbol(c"dxgi_wayland_create_window")?;
+/// A fallback window allocated by the loaded provider. Its swap chains must
+/// be released before this owner is dropped.
+pub struct OwnedWindow {
+    hwnd: usize,
+    destroy: unsafe extern "C" fn(*mut c_void),
+}
+
+impl OwnedWindow {
+    /// Take ownership of a native provider window.
+    ///
+    /// # Safety
+    /// `hwnd` must be uniquely owned, with `destroy` its matching destructor,
+    /// callable on any thread until the last owner releases the window.
+    pub unsafe fn from_raw(hwnd: usize, destroy: unsafe extern "C" fn(*mut c_void)) -> Self {
+        Self { hwnd, destroy }
+    }
+
+    pub fn hwnd(&self) -> usize { self.hwnd }
+}
+
+impl Drop for OwnedWindow {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner; the provider stays loaded.
+        unsafe { (self.destroy)(self.hwnd as *mut c_void) };
+    }
+}
+
+#[test]
+fn dropping_the_window_calls_its_provider_once_with_the_original_handle() {
+    unsafe extern "C" fn destroy(hwnd: *mut c_void) {
+        unsafe { *hwnd.cast::<u32>() += 1 };
+    }
+    let mut calls = 0u32;
+    let hwnd = (&raw mut calls) as usize;
+    drop(OwnedWindow { hwnd, destroy });
+    assert_eq!(calls, 1);
+}
+
+pub fn create_window(width: u32, height: u32, title: &str) -> Option<OwnedWindow> {
+    let make = symbol(c"dxgi_wayland_create_window")?;
+    let destroy = symbol(c"dxgi_wayland_destroy_window")?;
     let title = std::ffi::CString::new(title).ok()?;
-    // SAFETY: the library's export: (width, height, NUL-terminated title).
-    let f: unsafe extern "C" fn(u32, u32, *const libc::c_char) -> *mut c_void = unsafe { std::mem::transmute(f) };
-    // SAFETY: as above.
-    let hwnd = unsafe { f(width, height, title.as_ptr()) };
-    (!hwnd.is_null()).then_some(hwnd as usize)
+    // SAFETY: matching exports of the same provider; resolve both before allocating.
+    let make: unsafe extern "C" fn(u32, u32, *const libc::c_char) -> *mut c_void = unsafe { std::mem::transmute(make) };
+    let destroy = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(destroy) };
+    let hwnd = unsafe { make(width, height, title.as_ptr()) };
+    (!hwnd.is_null()).then(|| unsafe { OwnedWindow::from_raw(hwnd as usize, destroy) })
 }
 
 /// Sets a DXGI-library window's caption; false without the library.

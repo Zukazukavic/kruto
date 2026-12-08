@@ -189,6 +189,7 @@ pub struct Hold {
 
 /// What a provider gets: read access to the image, and the requests above.
 pub struct Patcher<'a> {
+    source: Option<&'a [u8]>,
     base: *mut u8,
     size: usize,
     prots: &'a [Prot],
@@ -221,6 +222,7 @@ impl<'a> Patcher<'a> {
     /// For the loader: the image mapped at `base`, `size` bytes, with the protections `prots`.
     pub fn new(base: *mut u8, size: usize, prots: &'a [Prot]) -> Patcher<'a> {
         Patcher {
+            source: None,
             base,
             size,
             prots,
@@ -231,6 +233,14 @@ impl<'a> Patcher<'a> {
             applied: Vec::new(),
         }
     }
+
+    /// Original bytes passed to the loader, before relocation or patching.
+    pub fn with_source(mut self, bytes: &'a [u8]) -> Self {
+        self.source = Some(bytes);
+        self
+    }
+
+    pub fn source(&self) -> Option<&[u8]> { self.source }
 
     pub fn base(&self) -> u64 {
         self.base as u64

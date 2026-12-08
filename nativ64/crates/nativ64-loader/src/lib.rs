@@ -2,11 +2,6 @@
 //! to `nativ64` exports (or to trap stubs), and runs its entry point on a thread with a
 //! fake TEB/PEB and static TLS.
 
-// The two renderer bases cannot share a binary: each tree's win32-linux defines the same
-// `#[no_mangle]` Win32 functions.
-#[cfg(all(feature = "victory", feature = "larp"))]
-compile_error!("nativ64-loader: the `victory` and `larp` features are exclusive; build one base at a time");
-
 mod error;
 mod exports;
 pub mod fault;

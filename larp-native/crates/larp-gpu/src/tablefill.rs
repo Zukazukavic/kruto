@@ -58,7 +58,7 @@ pub(crate) const INDEX: u32 = 0xFFFF;
 thread_local! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
-    static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    static NOTE: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// The title has filled the table at `table` (its CPU address, which is the
@@ -90,24 +90,24 @@ pub fn filled(table: u64, layout: u64) {
             });
         }
     }
-    NOTE.set((table, layout));
+    NOTE.set((table, crate::descriptor::heap_serial_at(table), layout));
 }
 
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.
-pub(crate) fn noted(table: u64) -> Option<u64> {
-    let (at, layout) = NOTE.get();
-    (at == table && layout != 0).then(|| {
-        NOTE.set((0, 0));
+pub(crate) fn noted(table: u64, generation: u64) -> Option<u64> {
+    let (at, serial, layout) = NOTE.get();
+    (at == table && serial == generation && layout != 0).then(|| {
+        NOTE.set((0, 0, 0));
         layout
     })
 }
 
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
-pub(crate) fn unfilled(table: u64) -> Described {
-    persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
+pub(crate) fn unfilled(table: u64, generation: u64) -> Described {
+    persistent().and_then(|p| p.at(table, generation)).map_or(Described::None, Described::Persistent)
 }
 
 /// The size in slots of the table `described` describes, with its entries
@@ -184,6 +184,7 @@ pub fn persistent_tables(array: usize, count: usize, made: usize, layout_at: usi
 /// One persistent table.
 struct Table {
     start: u64,
+    generation: u64,
     end: u64,
     index: u32,
 }
@@ -201,9 +202,9 @@ struct Persistent {
 
 impl Persistent {
     /// The index of the table that begins at `table`.
-    fn at(&self, table: u64) -> Option<u32> {
+    fn at(&self, table: u64, generation: u64) -> Option<u32> {
         let i = self.tables.partition_point(|t| t.start < table);
-        self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
+        self.tables.get(i).filter(|t| t.start == table && t.generation == generation).map(|t| t.index)
     }
 }
 
@@ -239,7 +240,7 @@ fn persistent() -> Option<&'static Persistent> {
         // SAFETY: the object's layout, title data.
         let slots = u64::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
         layouts[i] = layout;
-        tables.push(Table { start, end: start + 32 * slots, index: i as u32 });
+        tables.push(Table { start, generation: crate::descriptor::heap_serial_at(start), end: start + 32 * slots, index: i as u32 });
     }
     tables.sort_by_key(|t| t.start);
     let (low, high) = (tables.first().map_or(0, |t| t.start), tables.iter().map(|t| t.end).max().unwrap_or(0));

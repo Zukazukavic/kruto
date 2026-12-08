@@ -9,7 +9,7 @@
 # the graphics driver or the Vulkan loader. BUILD-INFO records the version, the commit and the
 # glibc the binaries need.
 #
-# The binaries keep the folder they were built in (larp's and VIctory's core crates use it to
+# The binaries keep the folder they were built in (larp's core crate uses it to
 # refuse writing caches into the source tree). So a release is built from a clone in a folder
 # without a personal name in it, for example:
 #   git clone <repository> /var/tmp/nativ64-release && cd /var/tmp/nativ64-release
@@ -83,8 +83,8 @@ dirty=$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null | hea
     echo "glibc needed: $glibc or later"
     echo "rust: $(rustc --version 2>/dev/null || echo unknown)"
     echo "vkd3d-proton: $(cd "$dir/lib/vkd3d" && ls -d prefix-* | tr '\n' ' ')(build.sh's pins and patches/vkd3d-proton/)"
-    echo "nativ64-run: larp$( [[ -e $dir/nativ64/target/larp-diag/release/nativ64-run ]] && echo ", larp-diagnostics")$( [[ -e $dir/nativ64/target/vk/release/nativ64-run ]] && echo ", direct Vulkan (experimental)")"
-    echo "licence of the whole: GPL-3.0-or-later (see LICENSES.md)"
+    echo "nativ64-run: larp$( [[ -e $dir/nativ64/target/larp-diag/release/nativ64-run ]] && echo ", larp-diagnostics")"
+    echo "licences: GPL-3.0-or-later and component terms including NVIDIA RTX SDKs (see LICENSES.md)"
 } >"$dir/BUILD-INFO"
 
 # No path of the build machine in any file.

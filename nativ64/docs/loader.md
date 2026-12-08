@@ -11,8 +11,9 @@ executable without any compatibility layer, and runs its entry point.
    address. Copies headers and sections (the tail up to VirtualSize is zero), applies base
    relocations (`DIR64` and `ABSOLUTE`; anything else is an error) when it moved, then sets
    each section's protection (R/W/X) with `mprotect`.
-3. Resolves the import table (names and ordinals) through `nativ64::lookup`, then `nativ64_gpu::lookup` and writes the
-   address into the IAT. An unknown import gets the address of a per-import trap stub that
+3. Resolves the import table (names and ordinals) and writes the
+   address into the IAT. The runner binds D3D12 and XG through larp. Other host imports use
+   `nativ64::lookup` and `nativ64_gpu::lookup`. An unknown import gets the address of a per-import trap stub that
    prints `nativ64: unimplemented import MODULE!NAME` and aborts. The list of unresolved
    imports is kept in `Image::imports`.
 
@@ -39,7 +40,8 @@ executable without any compatibility layer, and runs its entry point.
    directory is parsed (names, ordinals, forwarders `mod.func` / `mod.#n` resolved to another
    package DLL, else to nativ64; an unresolvable one is left out, so importers get a trap stub)
    with every array bounds-checked (`LoadError::BadExports`; a failing DLL is `LoadError::Dll`).
-   An import binds to the shipped DLL's export first, then `nativ64::lookup` /
+   The runner never maps a package `d3d12_xs.dll` or `xg_xs.dll`. Larp owns those names.
+   Other imports bind to the shipped DLL's export first, then `nativ64::lookup` /
    `nativ64_gpu::lookup`, then a trap stub. `LoadOptions::native_modules` (env
    `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. Each
    image with static TLS gets its own index (main image 0, DLLs 1, 2...; at most 64 images).
@@ -73,7 +75,7 @@ executable without any compatibility layer, and runs its entry point.
    started by `run_main`). Pages get their section's protection back after each write. Every
    patch applied or refused is logged once by name (`nativ64: image patch ...`). Without a
    provider nothing changes. The file on disk is never written. `nativ64-run` passes the
-   provider of `nativ64-victory` when built with the `victory` feature.
+   provider of `nativ64-larp`.
 
 10. Import hook (`nativ64::import_hook`, re-exported as `nativ64_loader::import_hook`):
    `LoadOptions::imports` is asked about every import of every image (the exe and each package
@@ -82,7 +84,8 @@ executable without any compatibility layer, and runs its entry point.
    export or nativ64's, and may return another address to bind (a wrapper that calls the
    original). Unresolved imports and `GetProcAddress` are not covered. Each import it rebinds is
    logged once (`nativ64: import ... bound to a hook's address`). Without a hook nothing changes.
-   `nativ64-run` passes `nativ64-victory`'s hook when built with the `victory` feature.
+   `nativ64-run` always passes `nativ64-larp`'s hook.
+
 
 `nativ64-run <exe>` maps, binds and runs the image; the entry's return value is the exit code.
 `--timeout SECONDS` (default 20, 0 = none) prints `nativ64: timeout` and exits 124. A

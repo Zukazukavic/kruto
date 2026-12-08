@@ -1,14 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "crates/nativ64-larp"]
-# nativ64-victory and nativ64-larp (GPL-3.0-or-later, opt-in through nativ64-loader's `victory`
-# and `larp` features) build only when asked for with `-p`; a plain `cargo build` or
-# `cargo test` stays as before.
+# Build the larp integration explicitly with the native larp config.
 default-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader"]
 
-# The windows crates without their `cfg(windows)` gates, which larp-gpu (through
-# nativ64-larp) needs on Linux. build.sh unpacks them from crates.io and patches them
-# (native-d3d12/patches/windows-rs).
+# Linux Windows bindings used by the native D3D12 renderer.
 [patch.crates-io]
 windows = { path = "../native-d3d12/winrs/windows" }
 windows-core = { path = "../native-d3d12/winrs/windows-core" }

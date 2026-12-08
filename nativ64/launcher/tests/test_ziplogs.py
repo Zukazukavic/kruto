@@ -29,7 +29,7 @@ class ZipLogs(TempHome):
         self.paths.saves.mkdir(parents=True)
         (self.paths.saves / "SARC0001.log").write_text("a save\n")
         (newest / "linked.log").symlink_to(self.paths.saves / "SARC0001.log")
-        self.paths.victory_settings.write_text("VICTORY_FIRST_PERSON=key\n")
+        self.paths.victory_settings.write_text("VICTORY_PANEL=1\n")
         out = io.StringIO()
         code = cli.main(["--zip-logs"], core=Core(self.paths), out=out)
         self.assertEqual(code, 0, out.getvalue())

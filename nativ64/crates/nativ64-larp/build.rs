@@ -28,37 +28,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_linux_d3d12)");
     println!("cargo::rerun-if-changed=build.rs");
     replacements();
-    larp_gpu_version();
-}
-
-/// larp-gpu's package version, which its shader cache's key holds
-/// (`env!("CARGO_PKG_VERSION")` in `shader_cache.rs`): the prepare (`src/prepare.rs`) makes the
-/// same key. Its own `version`, else the larp workspace's `[workspace.package]` one.
-fn larp_gpu_version() {
-    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../larp-native");
-    let crate_toml = tree.join("crates/larp-gpu/Cargo.toml");
-    let workspace_toml = tree.join("Cargo.toml");
-    println!("cargo::rerun-if-changed={}", crate_toml.display());
-    println!("cargo::rerun-if-changed={}", workspace_toml.display());
-    let version_in = |path: &Path, section: &str| -> Option<String> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let mut inside = false;
-        for line in text.lines().map(str::trim) {
-            if line.starts_with('[') {
-                inside = line == section;
-            } else if inside && let Some(v) = line.strip_prefix("version") {
-                let v = v.trim_start();
-                if let Some(v) = v.strip_prefix('=') {
-                    return Some(v.trim().trim_matches('"').to_owned());
-                }
-            }
-        }
-        None
-    };
-    let version = version_in(&crate_toml, "[package]")
-        .or_else(|| version_in(&workspace_toml, "[workspace.package]"))
-        .unwrap_or_else(|| panic!("larp-gpu's version: found in neither {} nor {}", crate_toml.display(), workspace_toml.display()));
-    println!("cargo::rustc-env=NATIV64_LARP_GPU_VERSION={version}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -124,11 +93,13 @@ fn library_path(dxc: &Path) -> std::ffi::OsString {
 
 /// One file compiled; written beside the output and renamed, so a reader never sees half a
 /// file, and on failure the old output stays.
-fn compile(dxc: &Path, library: &std::ffi::OsStr, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, library: &std::ffi::OsStr, from: &Path, to: &Path, profile: &str, size: Option<u32>, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
+    let mut cmd = Command::new(dxc);
+    if let Some(size) = size { cmd.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u")); }
+    let run = cmd
         .env("LD_LIBRARY_PATH", library)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect", "-Qstrip_debug"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -168,7 +139,7 @@ fn replacements() {
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
     // (source, output, profile) of each program to compile.
-    let mut work: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    let mut work: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     let mut programs = 0;
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -194,11 +165,19 @@ fn replacements() {
             continue;
         }
         programs += 1;
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
+        let source = std::fs::read_to_string(path).expect("shader source");
+        let layout = source.lines().any(|l| l.trim() == "#include \"view_heap_layout.hlsli\"");
+        for (root, opt) in [(out.clone(), "-O3"), (out.join("nvidia-od"), "-Od")] {
+            if opt == "-Od" && name != "191ecaed66eea3b1.compute" { continue; }
+            for (dir, wide) in [(root.clone(), false), (root.join("heap-2097152"), true)] {
+                if wide && !layout { continue; }
+                std::fs::create_dir_all(&dir).unwrap();
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) { continue; }
+                let size = layout.then_some(if wide { 2_097_152 } else { 1_000_000 });
+                work.push((path.clone(), to, profile, size, opt));
+            }
         }
-        work.push((path.clone(), to, profile));
     }
     assert!(programs > 0, "replacement shaders: no <16 hex>.<stage>.hlsl in {}", sources.display());
     if !work.is_empty() {
@@ -206,12 +185,12 @@ fn replacements() {
         let library = library_path(&compiler);
         let next = AtomicUsize::new(0);
         let errors = Mutex::new(Vec::new());
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(work.len());
+        let threads = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 8).min(work.len());
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    while let Some((from, to, profile)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if let Err(e) = compile(&compiler, &library, from, to, profile) {
+                    while let Some((from, to, profile, size, opt)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Err(e) = compile(&compiler, &library, from, to, profile, *size, opt) {
                             errors.lock().unwrap().push(e);
                         }
                     }

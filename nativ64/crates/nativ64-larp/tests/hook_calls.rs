@@ -1,5 +1,5 @@
 //! Placed hooks called through the image, as the title calls them (seam spec WP11, WP12; the
-//! pattern of nativ64-victory's `tests/patches.rs`, texture probe): on an image shaped as the
+//! pattern of the earlier integration's `tests/patches.rs`, texture probe): on an image shaped as the
 //! title's build, the entries of a few sets are written with code after them that ends the
 //! function (their prologues undone), the sets' own install functions place them, and the
 //! test calls the site.
@@ -35,8 +35,8 @@ use nativ64_larp::{hooks, loader};
 use std::sync::OnceLock;
 
 /// The sets placed here.
-const SETS: [&str; 8] =
-    ["reflex", "global_tables", "upscaler", "view_pool_free", "stream_band_choice", "first_person", "rain_height_range", "heap_events"];
+const SETS: [&str; 9] =
+    ["range_allocator", "reflex", "global_tables", "upscaler", "view_pool_free", "stream_band_choice", "first_person", "rain_height_range", "heap_events"];
 
 /// Two cells of ours in the image's last page (`.data`): a count the first-person accessor
 /// adds to, and the view mode it hands out.
@@ -48,7 +48,7 @@ fn table() -> &'static larp_game::hooks::Hooks {
 }
 
 fn sites() -> Vec<Site> {
-    common::sites(&Config { upscaler: true, ..Config::this_build() }).into_iter().filter(|s| SETS.contains(&s.set)).collect()
+    common::sites(&Config { range_allocator: true, upscaler: true, ..Config::this_build() }).into_iter().filter(|s| SETS.contains(&s.set)).collect()
 }
 
 fn site(set: &str, name: &str) -> Site {
@@ -72,6 +72,22 @@ fn tails() -> PatchSet {
     let h = table();
     let mut code: Vec<(u32, Vec<u8>)> = Vec::new();
     let after = |f: &larp_game::hooks::Function| (f.rva + f.entry.len()) as u32;
+    // Range allocator: lock/unlock increment/decrement the depth at the guest object.
+    // After slot_ensure's displaced prologue, return (depth << 32) + this + size + slot[1].
+    let object = 0x76B_8E70;
+    code.push((0x4B40, vec![0xff, 0x01, 0xc3]));
+    code.push((0x4D9_DAB0, vec![0xff, 0x09, 0xc3]));
+    let body = after(&hooks::range_allocator::SLOT_ENSURE);
+    let mut tail = vec![0x8b, 0x05];
+    tail.extend(rel32(body + 6, object));
+    tail.extend([0x48, 0xc1, 0xe0, 32, 0x48, 0x01, 0xc8, 0x48, 0x01, 0xd0, 0x48, 0x01, 0xe8,
+                 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5d, 0x5f, 0x5e, 0xc3]);
+    code.push((body, tail));
+    // Only the real cmp/jcc decides: fall through -> 1, reject target -> 0.
+    let next = hooks::range_allocator::FREE_NODE.rva as u32 + 9;
+    code.push((next, vec![0xb8, 1, 0, 0, 0, 0xc3]));
+    code.push((next + 10, vec![0x31, 0xc0, 0xc3]));
+    code.push((0x908_F030, 1022u16.to_le_bytes().to_vec()));
     // reflex: push rsi; sub rsp, 30h | mov rax, rcx; add rsp, 30h; pop rsi; ret
     code.push((after(h.ingame_tick.as_ref().unwrap()), vec![0x48, 0x89, 0xc8, 0x48, 0x83, 0xc4, 0x30, 0x5e, 0xc3]));
     // sub rsp, 58h; mov rax, [global] | add rsp, 58h; ret
@@ -80,8 +96,13 @@ fn tails() -> PatchSet {
     for f in &h.global_tables.as_ref().unwrap().binds {
         code.push((after(f), vec![0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3]));
     }
-    // upscaler pick: sub rsp, 28h; cmp byte [caps], 0 | setne al; add rsp, 28h; ret
-    code.push((after(&h.upscaler_mode.as_ref().unwrap().pick), vec![0x0f, 0x95, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0xc3]));
+    // upscaler pick: sub rsp, 28h; cmp byte [caps], 0 | return 6 (or 7 for nonzero caps)
+    code.push((after(&h.upscaler_mode.as_ref().unwrap().pick), vec![0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0x83, 0xc0, 6, 0x48, 0x83, 0xc4, 0x28, 0xc3]));
+    // Render-size original: write width/height, return a distinct sentinel; undo its pushes.
+    code.push((after(&h.upscaler_mode.as_ref().unwrap().render_size), vec![
+        0xc7, 0x02, 23, 0, 0, 0, 0x41, 0xc7, 0x00, 47, 0, 0, 0,
+        0xb8, 81, 0, 0, 0, 0x5b, 0x5f, 0x5e, 0x41, 0x5e, 0xc3,
+    ]));
     // view_pool_free: mov rax, rcx; sub rax, [pool base] | ret
     code.push((after(h.view_pool_free.as_ref().unwrap()), vec![0xc3]));
     // heap_events flip: movzx eax, byte [global] | ret
@@ -140,6 +161,7 @@ fn image() -> (u64, usize) {
                 let base = p.base() as usize;
                 loader::take_tally();
                 loader::with_patcher(p, || {
+                    unsafe { hooks::range_allocator::place(base) };
                     hooks::reflex(HASH, base);
                     hooks::global_tables(HASH, base);
                     assert!(hooks::upscaler_mode(base, table().upscaler_mode.as_ref().unwrap()));
@@ -150,7 +172,7 @@ fn image() -> (u64, usize) {
                     hooks::heap_events::heap_events(HASH, base);
                 });
                 let t = loader::take_tally();
-                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (2 + 2 + 3 + 1 + 1 + 1 + 17 + usize::from(cfg!(feature = "diagnostics")), 1, 2, 0));
+                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (1 + 2 + 2 + 3 + 1 + 1 + 1 + 17 + usize::from(cfg!(feature = "diagnostics")), 1, 3, 0));
             }),
         );
         let (base, size) = (img.base(), img.size());
@@ -250,16 +272,29 @@ fn post_frame_token_copy_reads_the_frame_index() {
 }
 
 /// The upscaler's `frame_upscaler_pick_mode`: `cmp byte [rip + caps], 0` (an immediate after the
-/// displacement), placed by `hooks::upscaler_mode`, which this base does not call.
+/// displacement), placed by `hooks::upscaler_mode`, only used on an opt-in run.
 #[test]
 fn upscaler_pick_copy_reads_the_caps_byte() {
     let pick = &table().upscaler_mode.as_ref().unwrap().pick;
     let original: extern "win64" fn() -> u8 = unsafe { copy(&site("upscaler", "frame_upscaler_pick_mode")) };
     let caps = at::<u8>(aimed(pick, 6, 11));
-    for (value, set) in [(0u8, 0), (0x40, 1), (0, 0)] {
+    let observed: extern "win64" fn() -> u32 = unsafe { function(pick.rva) };
+    for (value, set) in [(0u8, 6), (0x40, 7), (0, 6)] {
         unsafe { caps.write_volatile(value) };
         assert_eq!(original(), set);
+        assert_eq!(observed(), u32::from(set));
     }
+}
+
+/// A later detour may fail after render_size has gone in. Until arming, preserve both
+/// output parameters *and* the original's return value, even on a native FidelityFX pick.
+#[test]
+fn unarmed_size_detour_returns_the_titles_size_and_result() {
+    let mode = table().upscaler_mode.as_ref().unwrap();
+    let size: extern "win64" fn(usize, *mut i32, *mut i32, i32, i32) -> i32 = unsafe { function(mode.render_size.rva) };
+    let (mut w, mut h) = (0, 0);
+    assert_eq!(size(0, &mut w, &mut h, 3840, 2160), 81);
+    assert_eq!((w, h), (23, 47));
 }
 
 /// `desc_view_pool_free`: `sub rax, [rip + the pool's base]`.
@@ -314,4 +349,22 @@ fn stream_band_replacement_answers_the_band() {
     assert_eq!(band(100.0, thresholds.as_ptr(), 3, 1.0), 0);
     // no thresholds: the finest, and the pointer is not read
     assert_eq!(band(100.0, std::ptr::null(), 0, 1.0), 3);
+}
+
+#[test]
+fn slot_ensure_holds_the_guest_lock_until_the_original_returns() {
+    let ensure: extern "win64" fn(usize, u32, *const u32) -> usize =
+        unsafe { function(hooks::range_allocator::SLOT_ENSURE.rva) };
+    let slot = [0, 123];
+    let this = 0x2_0000_0011; // a pointer-sized argument, not interchangeable with u32 size
+    assert_eq!(ensure(this, 91, slot.as_ptr()), (1usize << 32) + this + 91 + 123);
+    assert_eq!(unsafe { at::<u32>(0x76B_8E70).read() }, 0);
+}
+
+#[test]
+fn free_node_check_rejects_both_heads_and_unsigned_sentinels() {
+    let check: extern "win64" fn(u16) -> u32 = unsafe { function(hooks::range_allocator::FREE_NODE.rva) };
+    for i in [0, 1, 1021, 1022, 1023, 1024, 0x8000, 0xffff] {
+        assert_eq!(check(i), u32::from(i < 1022), "index {i:#06x}");
+    }
 }

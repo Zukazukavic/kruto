@@ -1,6 +1,6 @@
 """The switch table, the two settings files, named presets and the built-in profiles.
 
-VICTORY_* choices live in victory-settings.txt, the file the in-game F1 menu writes
+VICTORY_* choices live in victory-settings.txt for compatibility with existing installs
 (KEY=value lines, an empty value unsets the switch). The launcher changes only the line
 of the switch that changed and leaves every other line as it was. Every other choice
 lives in the launcher's own settings.json.

@@ -12,7 +12,7 @@ use std::ptr::NonNull;
 use larp_formats::texture;
 
 use crate::object::{
-    self, E_INVALIDARG, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
+    self, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, HEAP, HRESULT, Iid, Object, RESOURCE, S_OK, Table, This,
     guid,
 };
 
@@ -99,6 +99,15 @@ pub(crate) struct ResourceDesc {
 }
 
 impl ResourceDesc {
+    /// Canonical little-endian guest words. The two padding words are not data;
+    /// reading them out of a Rust struct as u32 would be undefined.
+    fn words(self) -> [u32; 14] {
+        [self.dimension, 0, self.alignment as u32, (self.alignment >> 32) as u32,
+         self.width as u32, (self.width >> 32) as u32, self.height,
+         u32::from(self.depth_or_array_size) | (u32::from(self.mip_levels) << 16),
+         self.format, self.sample_count, self.sample_quality, self.layout, self.flags, 0]
+    }
+
     /// Diagnostics: width, height, depth or slices, levels and format.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn brief(&self) -> (u64, u32, u32, u32, u32) {
@@ -626,6 +635,12 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
+/// Before host typing (in particular sRGB+UAV becomes typeless).
+#[cfg(any(larp_vk_ngx, larp_vk_fsr))]
+pub(crate) fn declared_format(this: This) -> u32 {
+    resource(this).desc.format
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -702,6 +717,15 @@ impl PlacedFootprint {
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+#[cfg(test)]
+impl PlacedFootprint {
+    /// One row of `width` texels of `format` at `offset` of a buffer.
+    pub(crate) fn row(offset: u64, format: u32, width: u32) -> Self {
+        let (element, _) = element(format).unwrap();
+        Self { offset, format, width, height: 1, depth: 1, row_pitch: (u64::from(width) * element).next_multiple_of(256) as u32 }
+    }
+}
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,
@@ -833,18 +857,114 @@ pub(crate) extern "win64" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied().map(Some), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`, its layout checked against
+/// the windows crate's type below): the plain description and the sampler
+/// feedback mip region.
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
+
+    assert!(size_of::<ResourceDesc1>() == 64);
+    assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<D3D12_RESOURCE_DESC1>());
+    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(D3D12_RESOURCE_DESC1, Dimension));
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(D3D12_RESOURCE_DESC1, Alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(D3D12_RESOURCE_DESC1, Width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(D3D12_RESOURCE_DESC1, Height));
+    assert!(
+        offset_of!(ResourceDesc1, depth_or_array_size)
+            == offset_of!(D3D12_RESOURCE_DESC1, DepthOrArraySize)
+    );
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(D3D12_RESOURCE_DESC1, MipLevels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(D3D12_RESOURCE_DESC1, Format));
+    assert!(
+        offset_of!(ResourceDesc1, sample_count)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Count)
+    );
+    assert!(
+        offset_of!(ResourceDesc1, sample_quality)
+            == offset_of!(D3D12_RESOURCE_DESC1, SampleDesc.Quality)
+    );
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(D3D12_RESOURCE_DESC1, Layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(D3D12_RESOURCE_DESC1, Flags));
+    assert!(
+        offset_of!(ResourceDesc1, mip_region)
+            == offset_of!(D3D12_RESOURCE_DESC1, SamplerFeedbackMipRegion)
+    );
+    assert!(size_of::<[u32; 3]>() == size_of::<D3D12_MIP_REGION>());
+};
+
+// The guest DXGI numbering differs from PC: 189 and 190 are colour formats
+// here (see `element`). Never compare these guest words to host DXGI enums.
+const XBOX_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE: u32 = 187;
+const XBOX_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE: u32 = 188;
+
+impl ResourceDesc1 {
+    fn ordinary(self) -> Option<ResourceDesc> {
+        if matches!(self.format, XBOX_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE | XBOX_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE) {
+            tracing::warn!(format = self.format, "sampler feedback resources are not supported");
+            return None;
+        }
+        Some(ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        })
+    }
+}
+
+impl From<ResourceDesc> for ResourceDesc1 {
+    fn from(d: ResourceDesc) -> Self {
+        Self {
+            dimension: d.dimension, alignment: d.alignment, width: d.width, height: d.height,
+            depth_or_array_size: d.depth_or_array_size, mip_levels: d.mip_levels,
+            format: d.format, sample_count: d.sample_count, sample_quality: d.sample_quality,
+            layout: d.layout, flags: d.flags, mip_region: [0; 3],
+        }
+    }
+}
+
+/// The two DESC1 creation slots accept unaligned guest storage. Unsupported
+/// feedback resources must not be handed to the ordinary creation path.
+unsafe fn creation_desc(desc: *const ResourceDesc1, out: *mut This) -> Result<ResourceDesc, HRESULT> {
+    if desc.is_null() { return Err(E_INVALIDARG); }
+    // SAFETY: caller supplies a readable DESC1, not necessarily align(8).
+    unsafe { desc.read_unaligned() }.ordinary().ok_or_else(|| {
+        if !out.is_null() {
+            // SAFETY: caller supplied room for a resource pointer.
+            unsafe { out.write(std::ptr::null()) };
+        }
+        E_NOTIMPL
+    })
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
@@ -864,13 +984,13 @@ pub(crate) extern "win64" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let n = if descs.is_null() { 0 } else { count as usize };
+    let descs = (0..n).map(|i| {
+        // SAFETY: the title supplies n consecutive 64-byte descriptions, not necessarily
+        // aligned for a Rust reference.
+        unsafe { descs.add(i).read_unaligned() }.ordinary()
+    });
+    let total = place(descs, |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -883,8 +1003,8 @@ pub(crate) extern "win64" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = Option<ResourceDesc>>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -892,7 +1012,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = desc.as_ref().and_then(footprint) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -1482,6 +1602,17 @@ pub(crate) fn made_for_views(this: This) -> bool {
 fn fills(desc: &ResourceDesc) -> bool {
     const TARGET_DEPTH_UNORDERED: u32 = 0x7;
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// Whether the hold of released textures (`crate::hold`) takes the host
+/// copy of a released object described by `desc` with `backing`: one the
+/// title fills ([`fills`]), but not an object at a loaded handle. Such an
+/// object's host copy is the handle's own texture, counted (and held when
+/// it goes) with the handle's `crate::texevents::Hosted`; held here too, it
+/// would be a second entry of no bytes, uncharged against the cap, that
+/// keeps the texture after the charged one went.
+fn held_when_released(desc: &ResourceDesc, backing: &Backing) -> bool {
+    fills(desc) && !matches!(backing, Backing::Handle(_))
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
@@ -2433,6 +2564,15 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // A probe never owns an address-table entry. In particular it must
+    // not replace a live texture at the same address, even briefly.
+    // Dropping `backing` here balances create_placed's heap reference.
+    if !object::is(iid, &RESOURCE_IIDS) {
+        return object::answer(RESOURCE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
@@ -2546,8 +2686,14 @@ impl Drop for Resource {
             }
         }
         // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
+        // texture's colour twin). A texture the title fills is held a while
+        // longer by a reference of its own (`crate::hold`, larp #1181): a
+        // late read of it finds its memory still there. (A title object's
+        // host copy is committed, or in the alias pool's heap.)
         if let Some((host, twin)) = made {
+            if held_when_released(&self.desc, &self.backing) {
+                crate::hold::release(&host.texture, host.bytes, false);
+            }
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -2649,7 +2795,7 @@ pub(crate) extern "win64" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     _protected: This,
@@ -2658,6 +2804,11 @@ pub(crate) extern "win64" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // SAFETY: guest method arguments; null is handled by the decoder.
+    let desc = match unsafe { creation_desc(desc, out) } {
+        Ok(desc) => desc,
+        Err(hr) => return hr,
+    };
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2668,12 +2819,10 @@ pub(crate) extern "win64" fn create_committed3(
         crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            // SAFETY: the title passes a description (null is tolerated).
-            let desc = unsafe { desc.as_ref() }.copied();
             tracing::debug!(?desc, ?casts, "format views: the title made a committed resource with a castable list (said once; counted)");
         });
     }
-    committed(heap, heap_flags, desc, layout, clear, casts, iid, out)
+    committed(heap, heap_flags, &desc, layout, clear, casts, iid, out)
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
@@ -2681,20 +2830,20 @@ pub(crate) extern "win64" fn create_committed3(
 /// address the title mapped itself, `(address, desc1, initial barrier
 /// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
-/// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
-/// description; its sampler feedback region is not needed.
+/// a view of that memory. Opaque feedback resources are not implemented.
 pub(crate) extern "win64" fn create_at_address(
     this: This,
     address: u64,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc.as_ref() }) else {
-        return E_INVALIDARG;
+    // SAFETY: guest method arguments; null is handled by the decoder.
+    let desc = match unsafe { creation_desc(desc, out) } {
+        Ok(desc) => desc,
+        Err(hr) => return hr,
     };
     if address == 0 {
         return E_INVALIDARG;
@@ -2706,8 +2855,7 @@ pub(crate) extern "win64" fn create_at_address(
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
-        // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        let words = desc.words();
         crate::mips::arena_texture(address, false, &words);
     }
     tracing::trace!(
@@ -2795,8 +2943,7 @@ pub(crate) extern "win64" fn create_at_address(
 /// it runs (its upload's drain goes ahead of every list of the submission
 /// that first could; `crate::mips` counts a layout that writes).
 fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
-    // SAFETY: 56 bytes in the description's layout.
-    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let words = desc.words();
     let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
@@ -3122,14 +3269,74 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+fn parse_texture_at_cache(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
+/// off / `0`; `1`/`on`/`true`/`yes` enables).
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
+        if on {
+            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+        }
+        on
+    })
+}
+
+/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
+const TEXTURE_AT_TLS_MAX: usize = 16_384;
+
+/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
+/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
+/// of the process).
+struct TextureAtCache {
+    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
+    max: usize,
+}
+
+impl TextureAtCache {
+    fn new(max: usize) -> Self {
+        Self { entries: crate::host::FastMap::default(), max }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(&r) = self.entries.get(&(address, key)) {
+            return Some(r);
+        }
+        let r = lookup(address, &key)?;
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert((address, key), r);
+        Some(r)
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// With `LARP_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
+/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
+/// locally to avoid locking `PLACED_TEXTURES` and walking its 15-word
+/// `BTreeMap` on repeated draws. `PLACED_TEXTURES` is append-only for the
+/// lifetime of the process, so cached non-null pointers remain valid for the run.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
-    let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
@@ -3147,6 +3354,24 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
+    if !texture_at_cache_on() {
+        return texture_at_table(address, &key);
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<TextureAtCache> =
+            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
+    }
+    SEEN.with(|s| {
+        s.borrow_mut()
+            .get_or_insert_with(address, key, |a, k| texture_at_table(a, k).map(|p| p as usize))
+            .map(|r| r as This)
+    })
+}
+
+/// [`texture_at`] from the shared `PLACED_TEXTURES` table (expects
+/// canonicalized `desc` from [`placed_desc_key`]).
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
     }
@@ -3159,7 +3384,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let made = create_at_address(
         std::ptr::null(),
         address,
-        &d,
+        &ResourceDesc1::from(d),
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
@@ -3410,3 +3635,330 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[test]
+fn failed_probes_leave_the_live_address_target_in_place() {
+    let memory = [0u8; 64];
+    let address = memory.as_ptr() as u64;
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4,
+        depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1,
+        sample_quality: 0, layout: 0, flags: 1 };
+    let create = |iid, out| create_at_address(std::ptr::null(), address, &ResourceDesc1::from(desc), 0, std::ptr::null(), iid, out);
+    let mut live = std::ptr::null();
+    assert_eq!(create(&RESOURCE_IIDS[0], &mut live), S_OK);
+    let target = || TARGETS_AT.lock().unwrap().get(&address).copied();
+    assert_eq!(target(), Some(live as usize));
+    assert_eq!(create(&RESOURCE_IIDS[0], std::ptr::null_mut()), object::S_FALSE);
+    assert_eq!(target(), Some(live as usize));
+    let mut rejected = live;
+    assert_eq!(create(&[0xff; 16], &mut rejected), object::E_NOINTERFACE);
+    assert!(rejected.is_null());
+    assert_eq!(target(), Some(live as usize));
+    resource_release(live);
+}
+
+#[cfg(test)]
+mod texture_at_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_at_cache_defaults_off_and_honors_enable_values() {
+        assert!(!parse_texture_at_cache(None));
+        assert!(!parse_texture_at_cache(Some("")));
+        assert!(!parse_texture_at_cache(Some("0")));
+        assert!(!parse_texture_at_cache(Some("off")));
+        assert!(!parse_texture_at_cache(Some("FALSE")));
+        assert!(!parse_texture_at_cache(Some(" no ")));
+        assert!(!parse_texture_at_cache(Some("invalid")));
+
+        assert!(parse_texture_at_cache(Some("1")));
+        assert!(parse_texture_at_cache(Some("on")));
+        assert!(parse_texture_at_cache(Some("TRUE")));
+        assert!(parse_texture_at_cache(Some(" yes ")));
+    }
+
+    #[test]
+    fn texture_at_tls_cache_hits_canonical_key_skips_none_and_bounds_size() {
+        let mut cache = TextureAtCache::new(2);
+        let mut raw_a = [0u32; 14];
+        raw_a[0] = 3;
+        raw_a[1] = 0xDEAD_BEEF; // filler word stripped by placed_desc_key
+        raw_a[13] = 0xCAFE_BABE; // filler word stripped by placed_desc_key
+        let mut raw_a_other_filler = raw_a;
+        raw_a_other_filler[1] = 0x1111_2222;
+        raw_a_other_filler[13] = 0x3333_4444;
+        let key_a = placed_desc_key(&raw_a);
+        assert_eq!(key_a, placed_desc_key(&raw_a_other_filler));
+
+        let mut key_b = key_a;
+        key_b[2] = 1024;
+        let mut key_c = key_a;
+        key_c[2] = 2048;
+
+        let mut misses = 0u32;
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_a, |_, _| {
+                misses += 1;
+                Some(0xA001)
+            }),
+            Some(0xA001)
+        );
+        assert_eq!(misses, 1);
+
+        // Same canonical key hits without calling lookup.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, placed_desc_key(&raw_a_other_filler), |_, _| {
+                misses += 1;
+                Some(0xBAD0)
+            }),
+            Some(0xA001)
+        );
+        assert_eq!(misses, 1);
+
+        // None is never cached.
+        assert_eq!(
+            cache.get_or_insert_with(0x2000, key_a, |_, _| {
+                misses += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cache.get_or_insert_with(0x2000, key_a, |_, _| {
+                misses += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(misses, 3);
+
+        // Second distinct entry fills up to max=2; third triggers bounded clear.
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_b, |_, _| {
+                misses += 1;
+                Some(0xB002)
+            }),
+            Some(0xB002)
+        );
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(
+            cache.get_or_insert_with(0x1000, key_c, |_, _| {
+                misses += 1;
+                Some(0xC003)
+            }),
+            Some(0xC003)
+        );
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(misses, 5);
+    }
+
+    /// A released object at a loaded handle is not held (`crate::hold`):
+    /// its host copy is the handle's texture, held once with its real bytes
+    /// when the handle's own goes. Held here too, it would enter for no
+    /// bytes, uncharged, and keep the texture after that entry went.
+    #[test]
+    fn an_object_at_a_loaded_handle_is_not_held_when_released() {
+        let texture = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        assert!(!held_when_released(&texture, &Backing::Handle(0x1234)));
+        assert!(held_when_released(&texture, &Backing::Address(std::ptr::null_mut())));
+        // A render target is never held.
+        let target = ResourceDesc { flags: 1, ..texture };
+        assert!(!held_when_released(&target, &Backing::Address(std::ptr::null_mut())));
+    }
+}
+
+#[cfg(test)]
+mod resource_desc1_tests {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    use super::*;
+
+    fn plain(d: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: d.Dimension,
+            Alignment: d.Alignment,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: d.SampleDesc,
+            Layout: d.Layout,
+            Flags: d.Flags,
+        }
+    }
+
+    #[test]
+    fn creation_slots_preserve_ordinary_fields_and_reject_opaque_feedback() {
+        use std::{mem::MaybeUninit, ptr::null};
+        // Four bytes off the natural alignment. Word 1 is uninitialized
+        // padding. The mip region starts where DESC has tail padding.
+        #[repr(align(8))]
+        struct Guest([MaybeUninit<u32>; 17]);
+        let mut guest = Guest([MaybeUninit::uninit(); 17]);
+        let words = [1, 0, 0, 0, 4096, 0, 1, 0x10001, 0, 1, 0, 1, 0, 4, 8, 1];
+        for (i, w) in words.iter().enumerate() {
+            if i != 1 { guest.0[1 + i].write(*w); }
+        }
+        let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+        let backing = vec![0u8; KIB_64 as usize];
+        let address = backing.as_ptr() as u64;
+        let casts = [28, 29];
+        let create = |placed, ptr, out| if placed {
+            create_at_address(null(), address, ptr, 0, null(), &RESOURCE_IIDS[0], out)
+        } else {
+            create_committed3(null(), &heap, 0, ptr, 0, null(), null(), 2, casts.as_ptr(), &RESOURCE_IIDS[0], out)
+        };
+        let ptr = guest.0[1..].as_ptr().cast::<ResourceDesc1>();
+        for placed in [false, true] {
+            let mut out = null();
+            assert_eq!(create(placed, ptr, &mut out), S_OK);
+            let r = resource(out);
+            let mut expected: [u32; 14] = words[..14].try_into().unwrap();
+            expected[13] = 0;
+            assert_eq!(r.desc.words(), expected);
+            if placed { assert_eq!(gpu_address(out), address); }
+            else { assert_eq!(&*r.host.casts, &casts); }
+            assert_eq!(resource_release(out), 0);
+        }
+        for format in [187, 188, 189, 190] {
+            guest.0[1].write(3); // TEXTURE2D
+            guest.0[1 + 8].write(format);
+            let ptr = guest.0[1..].as_ptr().cast::<ResourceDesc1>();
+            let mut total = AllocationInfo { size: 0, alignment: 0 };
+            let mut each = AllocationInfo1 { offset: 0, size: 0, alignment: 1 };
+            allocation_info2(&mut total, null(), 0, 1, ptr, &mut each);
+            if format <= 188 {
+                assert_eq!((total.size, each.offset, each.size, each.alignment), (u64::MAX, u64::MAX, u64::MAX, 0));
+                for placed in [false, true] {
+                    let mut out = std::ptr::dangling();
+                    assert_eq!(create(placed, ptr, &mut out), E_NOTIMPL, "guest format {format}");
+                    assert!(out.is_null());
+                }
+            } else {
+                assert_eq!(element(format), Some((if format == 189 { 4 } else { 1 }, 1)));
+                assert_ne!(total.size, u64::MAX, "guest format {format}");
+                assert_eq!((each.offset, each.size), (0, total.size));
+                for placed in [false, true] {
+                    let mut out = null();
+                    assert_eq!(create(placed, ptr, &mut out), S_OK, "guest format {format}");
+                    assert_eq!(resource(out).desc.format, format);
+                    assert_eq!(resource_release(out), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resource_desc1_matches_d3d12_abi_layout_and_allocation_info2_stride() {
+        let descs = [
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: Default::default(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 1,
+                    Height: 2,
+                    Depth: 3,
+                },
+            },
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 2 * KIB_64,
+                Width: 512,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 4,
+                    Height: 4,
+                    Depth: 1,
+                },
+            },
+            D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: 192 * 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: Default::default(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: Default::default(),
+                SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                    Width: 8,
+                    Height: 8,
+                    Depth: 1,
+                },
+            },
+        ];
+        // Write the independent windows-rs descriptors at guest stride, four bytes off an
+        // eight-byte boundary. Never form a reference to the misaligned fields.
+        #[repr(align(8))]
+        struct Guest([std::mem::MaybeUninit<u8>; 4 + 3 * 64]);
+        let mut guest = Guest([std::mem::MaybeUninit::uninit(); 4 + 3 * 64]);
+        let base = guest.0[4..].as_mut_ptr().cast::<D3D12_RESOURCE_DESC1>();
+        assert_eq!(base as usize % 8, 4);
+        for (i, d) in descs.iter().enumerate() {
+            // SAFETY: room for exactly three 64-byte entries at base.
+            unsafe { base.add(i).write_unaligned(*d) };
+        }
+        let null = std::ptr::null();
+        let plain = descs.each_ref().map(plain);
+        let zero = AllocationInfo { size: 0, alignment: 0 };
+        let mut expected = zero;
+        allocation_info(&mut expected, null, 0, 3, plain.as_ptr().cast());
+        let mut total = zero;
+        let mut each = [const { AllocationInfo1 { offset: 0, alignment: 0, size: 0 } }; 3];
+        allocation_info2(&mut total, null, 0, 3, base.cast(), each.as_mut_ptr());
+        assert_eq!(total, expected);
+        let mut end = 0u64;
+        for (d, got) in plain.iter().zip(each) {
+            let mut one = zero;
+            allocation_info(&mut one, null, 0, 1, std::ptr::from_ref(d).cast());
+            let align = one.alignment;
+            let offset = end.next_multiple_of(align);
+            assert_eq!((got.offset, got.size, got.alignment), (offset, one.size, align));
+            end = offset + one.size;
+        }
+        assert_eq!(total.size, end);
+    }
+}

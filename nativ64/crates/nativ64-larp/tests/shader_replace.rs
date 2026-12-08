@@ -50,6 +50,7 @@ impl<S: tracing::Subscriber> Layer<S> for Read {
 fn files_by_kind(dir: &Path) -> HashMap<String, usize> {
     let mut n = HashMap::new();
     for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().is_dir() { continue; }
         let ext = e.path().extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
         *n.entry(ext).or_default() += 1;
     }
@@ -60,10 +61,18 @@ fn files_by_kind(dir: &Path) -> HashMap<String, usize> {
 fn every_replacement_shader_is_read_on_linux() {
     let dir = Path::new(nativ64_larp::SHADER_REPLACE);
     let made = files_by_kind(dir);
-    assert_eq!(made.get("dxil"), Some(&86), "{made:?}");
+    assert_eq!(made.get("dxil"), Some(&87), "{made:?}");
     assert_eq!(made.get("views"), Some(&64), "{made:?}");
     assert_eq!(made.get("interface"), Some(&7), "{made:?}");
     assert_eq!(made.len(), 3, "no other files (a .part left by a failed compile): {made:?}");
+
+    assert_eq!(files_by_kind(&dir.join("heap-2097152")).get("dxil"), Some(&87));
+    let cascades = "191ecaed66eea3b1.compute.dxil";
+    for variant in ["nvidia-od", "nvidia-od/heap-2097152"] {
+        assert!(dir.join(variant).join(cascades).is_file());
+    }
+    let probe = "1aa247ed3653b616.compute.dxil";
+    assert_ne!(std::fs::read(dir.join(probe)).unwrap(), std::fs::read(dir.join("heap-2097152").join(probe)).unwrap());
 
     // SAFETY (of `set_var`): this test file has one test, so no other thread reads the
     // environment meanwhile.
@@ -75,7 +84,7 @@ fn every_replacement_shader_is_read_on_linux() {
 
     let fields = read.0.lock().unwrap().clone();
     eprintln!("shader_replace::open(): {fields:?}, counts() {:?}", larp_gpu::shader_replace::counts());
-    assert_eq!(fields.get("usable"), Some(&86), "{fields:?}");
+    assert_eq!(fields.get("usable"), Some(&87), "{fields:?}");
     assert_eq!(fields.get("with_structure_views"), Some(&64), "{fields:?}");
     assert_eq!(fields.get("with_interface"), Some(&7), "{fields:?}");
     assert_eq!(fields.get("refused"), Some(&0), "{fields:?}");

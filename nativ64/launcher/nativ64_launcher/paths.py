@@ -49,10 +49,7 @@ class Paths:
     config: Path  # ~/.config/nativ64-launcher
     state: Path  # ~/.local/state/nativ64-launcher (run folders, victory-settings.txt, caches)
     data: Path  # ~/.local/share
-    # run.sh: NATIV64_TREE=larp, the only tree a build of the public tree has.
-    tree: str = os.environ.get("NATIV64_TREE") or "victory-opt"  # nativ64/target/<tree>/release/nativ64-run
     vkd3d_root: Path | None = None
-    vulkan_run: Path | None = None  # a nativ64-run with the native Vulkan engine (config.toml)
     # The part of each card's Vulkan name that NATIV64_GPU gives (config.toml: card_<value>).
     cards: dict[str, str] = field(default_factory=lambda: dict(CARD_NAMES))
     # The AMD card's PCI address for DRI_PRIME (config.toml: card_amd_pci); None: found in sysfs.
@@ -88,10 +85,6 @@ class Paths:
         return self.config / "config.toml"
 
     @property
-    def played_set(self) -> Path:
-        return self.repo / "crates" / "nativ64-victory" / "played-set.env"
-
-    @property
     def run_native(self) -> Path:
         # The public tree's run script (NATIV64_RUN_TITLE, set by run.sh), else the game
         # folder's own run-native.sh.
@@ -99,18 +92,9 @@ class Paths:
         return Path(named) if named else self.game / "run-native.sh"
 
     @property
-    def host_binary(self) -> Path:
-        return self.repo / "target" / self.tree / "release" / "nativ64-run"
-
-    @property
     def larp_binary(self) -> Path:
         """The larp base's nativ64-run (the loader's `larp` feature, its own target folder)."""
         return self.repo / "target" / "larp" / "release" / "nativ64-run"
-
-    def cache(self, base: str = "victory") -> Path:
-        """A renderer base's caches: victory-cache or larp-cache (shaders, pipelines, the
-        prepare's lock and stamp, the driver's cache)."""
-        return self.state / f"{base}-cache"
 
     @property
     def vkd3d(self) -> Path:
@@ -156,12 +140,8 @@ def load(env: dict | None = None, game: str | None = None) -> Paths:
             cfg = tomllib.load(f)
         if cfg.get("game_dir"):
             paths.game = Path(os.path.expanduser(str(cfg["game_dir"])))
-        if cfg.get("tree"):
-            paths.tree = str(cfg["tree"])
         if cfg.get("vkd3d_root"):
             paths.vkd3d_root = Path(os.path.expanduser(str(cfg["vkd3d_root"])))
-        if cfg.get("vulkan_run"):
-            paths.vulkan_run = Path(os.path.expanduser(str(cfg["vulkan_run"])))
         for card in CARDS:
             if str(cfg.get(f"card_{card}", "")).strip():
                 paths.cards[card] = str(cfg[f"card_{card}"]).strip()

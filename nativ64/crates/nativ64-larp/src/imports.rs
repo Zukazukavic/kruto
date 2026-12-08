@@ -12,16 +12,16 @@
 //!   called with the two structure-memory detours in place (`hooks::bvh_memory`), as larp
 //!   does: all four imports and both detours, or none.
 //! - The upscaler (`amd_fidelityfx_loader_xbox.dll`): its four functions go to
-//!   `larp_gpu::dlss` once [`arm_upscaler`] is called. Bound only when the upscaler is wanted
-//!   (`LARP_UPSCALER`, which `preinit` sets to `off`): compiled, not installed.
+//!   `larp_gpu::dlss` once the providers and all upscaler detours are ready. Bound only when the upscaler is wanted
+//!   (`LARP_UPSCALER`, which `preinit` sets to `off` by default).
 //!
-//! Only with this renderer selected (`NATIV64_D3D12=larp`), only for the main image's imports
+//! Only for the main image's imports
 //! (larp hooks the executable's slots only), and only for exports of a DLL the package ships.
 //! An original is always a title address called with the Windows convention, never one of our
 //! functions.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Acquire, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use nativ64::import_hook::{Hook, Import};
 
@@ -47,27 +47,52 @@ pub const UPSCALER: [&str; 4] = ["ffxCreateContext", "ffxDestroyContext", "ffxDi
 static BUILDER_ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// The builder's forwarders call larp-gpu ([`arm_builder`]).
 static BUILDER_ARMED: AtomicBool = AtomicBool::new(false);
-/// What each upscaler import resolved to (0: not bound yet), by [`UPSCALER`]'s order.
 static UPSCALER_ORIGINAL: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-/// The upscaler's forwarders call larp-gpu ([`arm_upscaler`]).
 static UPSCALER_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn missing_upscaler_import() -> Option<&'static str> {
+    UPSCALER_ORIGINAL.iter().position(|o| o.load(Acquire) == 0).map(|i| UPSCALER[i])
+}
+
+/// The installer has checked all imports, prepared the selected provider and placed every
+/// detour. The forwarders and mode/size overrides all observe this one publication.
+pub(crate) fn arm_upscaler() -> Result<(), &'static str> {
+    // SAFETY: activate checked that all four slots were bound. These are the title's
+    // Win64 entry points in UPSCALER order, not the stubs we returned to the loader.
+    let originals = unsafe {
+        larp_gpu::dlss::Originals {
+            create: original(&UPSCALER_ORIGINAL[0]),
+            destroy: original(&UPSCALER_ORIGINAL[1]),
+            dispatch: original(&UPSCALER_ORIGINAL[2]),
+            query: original(&UPSCALER_ORIGINAL[3]),
+        }
+    };
+    larp_gpu::dlss::register_originals(originals)?;
+    UPSCALER_ARMED.store(true, Release);
+    Ok(())
+}
+
+pub(crate) fn upscaler_wanted() -> bool {
+    // Also default off for a provider used without the runner's preinit.
+    std::env::var_os("LARP_UPSCALER").is_some() && larp_gpu::dlss::wanted()
+}
 
 /// The hook `nativ64-run` gives the loader.
 pub fn hook() -> Hook {
-    Hook::new(|import| bound(import, crate::selected()))
+    Hook::new(bound)
 }
 
 /// The forwarder's address for `import`, if it is one of the imports forwarded here; the
 /// address it resolved to is kept for the forwarder.
-pub fn bound(import: &Import, selected: bool) -> Option<u64> {
-    if !selected || !import.from_package || !import.importer.is_empty() || import.address == 0 {
+pub fn bound(import: &Import) -> Option<u64> {
+    if !import.from_package || !import.importer.is_empty() || import.address == 0 {
         return None;
     }
     let module = nativ64::normalize_module(import.module);
     let (originals, forwarders, i) = if module == BUILDER_DLL {
         let i = BUILDER.iter().position(|p| import.name.starts_with(p))?;
         (&BUILDER_ORIGINAL, builder_forwarders(), i)
-    } else if module == UPSCALER_DLL && larp_gpu::dlss::wanted() {
+    } else if module == UPSCALER_DLL && upscaler_wanted() {
         let i = UPSCALER.iter().position(|n| import.name == *n)?;
         (&UPSCALER_ORIGINAL, upscaler_forwarders(), i)
     } else {
@@ -106,17 +131,6 @@ pub fn arm_builder(detoured: bool) -> Result<(), String> {
     }
     larp_gpu::bvh::now_hooked(BUILDER_ORIGINAL[0].load(Acquire));
     BUILDER_ARMED.store(true, Release);
-    Ok(())
-}
-
-/// For the provider, once the upscaler's pick is detoured: if all four upscaler imports were
-/// bound to forwarders, the forwarders call larp-gpu from now on. Else nothing changes and the
-/// error says why. Not called on this base yet (`LARP_UPSCALER=off`).
-pub fn arm_upscaler() -> Result<(), String> {
-    if let Some(i) = UPSCALER_ORIGINAL.iter().position(|o| o.load(Acquire) == 0) {
-        return Err(format!("upscaler not used: no import {}", UPSCALER[i]));
-    }
-    UPSCALER_ARMED.store(true, Release);
     Ok(())
 }
 
@@ -219,13 +233,36 @@ extern "win64" fn destroy_context(context: *mut *mut c_void, alloc: *const c_voi
     original(context, alloc)
 }
 
-extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
-    if upscaler_armed() {
-        return larp_gpu::dlss::dispatch(context, desc);
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn report_upscaler() {
+    if upscaler_wanted() {
+        tracing::info!(dispatches = DISPATCHES.load(Relaxed), "upscaler: observed ffxDispatch calls this session");
     }
-    // SAFETY: as `prebuild`.
-    let original: Dispatch = unsafe { original(&UPSCALER_ORIGINAL[2]) };
-    original(context, desc)
+}
+
+extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
+    let armed = upscaler_armed();
+    let n = DISPATCHES.fetch_add(1, Relaxed) + 1;
+    // ffxDispatch can carry other descriptor types. Only the upscale descriptor has
+    // these sizes (the same guest ABI read by larp_gpu::dlss::dispatch).
+    let sizes = if (n == 1 || n % 256 == 0) && !desc.is_null() {
+        // SAFETY: the title supplies a FidelityFX descriptor of the type in its header.
+        unsafe { (desc.cast::<u64>().read_unaligned() == 0x0001_0001)
+            .then(|| desc.add(0x178).cast::<[u32; 4]>().read_unaligned()) }
+    } else { None };
+    let code = if armed {
+        larp_gpu::dlss::dispatch(context, desc)
+    } else {
+        // SAFETY: as `prebuild`.
+        let original: Dispatch = unsafe { original(&UPSCALER_ORIGINAL[2]) };
+        original(context, desc)
+    };
+    if let Some([rw, rh, ow, oh]) = sizes {
+        tracing::info!(dispatches = n, owner = if armed { "larp" } else { "title" }, code,
+            render = %format_args!("{rw}x{rh}"), output = %format_args!("{ow}x{oh}"), "upscaler: ffxDispatch");
+    }
+    code
 }
 
 extern "win64" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {

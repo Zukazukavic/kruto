@@ -7,6 +7,11 @@
 
 use std::time::{Duration, Instant};
 
+mod bookmarks;
+use bookmarks::{act_on_bookmarks, bookmarks_panel, load_book};
+
+use crate::hle::cheats;
+use larp_game::cheats::{Action, ClockPick};
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
@@ -41,6 +46,14 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
+struct ClockDraft { generation: u64, phase: ClockPhase }
+
+#[derive(Clone, Copy)]
+enum ClockPhase {
+    Waiting,
+    Editing { minute: u16, sampled: (i32, i32, i32) },
+}
+
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
@@ -51,6 +64,9 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
+    clock: Option<ClockDraft>,
+    bookmark_row: Option<usize>,
+    delete_id: Option<u64>,
     /// What was held at the last poll.
     held: u32,
     /// The direction repeating and when it repeats next.
@@ -152,7 +168,10 @@ pub fn input(held: u32, anything: bool) -> bool {
 }
 
 fn close(s: &mut State) {
+    s.menu.bookmark_row = None;
+    s.menu.delete_id = None;
     s.menu.open = false;
+    s.menu.clock = None;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -218,10 +237,42 @@ fn keep_cursor_in_view(s: &mut State) {
     }
 }
 
+/// Cursor positions are rows, never catalog IDs.
+fn visible_cheats() -> Vec<usize> {
+    larp_game::cheats::ITEMS.iter().enumerate()
+        .filter_map(|(id, item)| (item.action != Action::SavePosition || cheats::available(id).is_ok()).then_some(id)).collect()
+}
+
 fn act_on_cheats(s: &mut State, act: u32) {
-    let n = larp_game::cheats::ITEMS.len();
+    if let Some(row) = s.menu.bookmark_row { return act_on_bookmarks(s, row, act); }
+    let list = visible_cheats();
+    let n = list.len();
     let at = s.menu.cursor[TAB_CHEATS].min(n - 1);
+    let id = list[at];
     s.menu.note = None;
+    if let Some(draft) = &mut s.menu.clock {
+        if act & BACK != 0 {
+            s.menu.clock = None;
+        } else if let ClockPhase::Editing { minute, sampled } = draft.phase {
+            let step = if act & LEFT != 0 { -60 } else if act & RIGHT != 0 { 60 }
+                else if act & UP != 0 { 1 } else if act & DOWN != 0 { -1 } else { 0 };
+            if step != 0 {
+                draft.phase = ClockPhase::Editing {
+                    minute: (i32::from(minute) + step).rem_euclid(1440) as u16, sampled,
+                };
+            } else if act & CONFIRM != 0 {
+                let pick = ClockPick::preview(minute, sampled).expect("validated clock draft");
+                match cheats::request_time(id, draft.generation, pick) {
+                    Ok(()) => {
+                        s.menu.clock = None;
+                        s.menu.note = Some(format!("Queued {:02}:{:02}.", minute / 60, minute % 60));
+                    }
+                    Err(why) => s.menu.note = Some(why.text().into()),
+                }
+            }
+        }
+        return; // Left/Right browse tabs only outside the editor.
+    }
     if act & UP != 0 {
         s.menu.cursor[TAB_CHEATS] = (at + n - 1) % n;
     } else if act & DOWN != 0 {
@@ -231,7 +282,17 @@ fn act_on_cheats(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (TAB_CHEATS + 1) % page_count();
     } else if act & CONFIRM != 0 {
-        s.menu.note = Some(cheat_picked(at));
+        if larp_game::cheats::ITEMS[id].action == Action::SavePosition {
+            load_book(s);
+            s.menu.bookmark_row = Some(0);
+        } else if larp_game::cheats::ITEMS[id].action == Action::ClockPicker && cheats::available(id).is_ok() {
+            match cheats::sample_clock() {
+                Ok(generation) => s.menu.clock = Some(ClockDraft { generation, phase: ClockPhase::Waiting }),
+                Err(why) => s.menu.note = Some(why.text().into()),
+            }
+        } else {
+            s.menu.note = Some(cheat_picked(id));
+        }
     } else if act & BACK != 0 {
         close(s);
         return;
@@ -254,7 +315,10 @@ fn cheat_picked(at: usize) -> String {
 
 /// The value column of a Cheats row: what Enter does, or why it cannot.
 fn cheat_state(at: usize) -> (&'static str, Tone) {
+    if larp_game::cheats::ITEMS[at].action == Action::SavePosition { return ("open", Tone::Now); }
     match crate::hle::cheats::available(at) {
+        Ok(()) if matches!(larp_game::cheats::ITEMS[at].action, Action::ReadCash) => ("read once", Tone::Now),
+        Ok(()) if larp_game::cheats::ITEMS[at].action == Action::ClockPicker => ("choose time", Tone::Now),
         Ok(()) => ("run once", Tone::Now),
         Err(_) => ("not available", Tone::Fixed),
     }
@@ -290,27 +354,31 @@ fn title_row(page: usize) -> Row {
 
 /// The Cheats page's panel.
 fn cheats_panel(s: &State) -> Panel {
+    if let Some(at) = s.menu.bookmark_row { return bookmarks_panel(s, at); }
     let items = larp_game::cheats::ITEMS;
-    let at = s.menu.cursor[TAB_CHEATS].min(items.len() - 1);
+    let list = visible_cheats();
+    let at = s.menu.cursor[TAB_CHEATS].min(list.len() - 1);
+    let id = list[at];
     let top = s.menu.top[TAB_CHEATS];
     let mut rows = vec![
         title_row(TAB_CHEATS),
         row(
             Band::Plain,
             vec![
-                span(1, "The title's own cheats. Enter runs the one picked, once.", Tone::Dim),
-                span(WHEN_AT + 6, format!("{}/{}", at + 1, items.len()), Tone::Dim),
+                span(1, "Select a row with Enter.", Tone::Dim),
+                span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
             ],
         ),
         rule(),
     ];
     for slot in 0..VISIBLE {
-        let Some(item) = items.get(top + slot) else {
+        let Some(&row_id) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
         let selected = top + slot == at;
-        let (value, tone) = cheat_state(top + slot);
+        let item = &items[row_id];
+        let (value, tone) = cheat_state(row_id);
         rows.push(row(
             if selected { Band::Selected } else { Band::Plain },
             vec![
@@ -320,25 +388,35 @@ fn cheats_panel(s: &State) -> Panel {
         ));
     }
     rows.push(rule());
-    let mut about = wrap(items[at].about, (COLUMNS - 2) as usize);
+    let mut about = wrap(items[id].about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let mut effect = wrap(
-        "Runs once per press, at the title's next update (the menu stays open). Single player only.",
-        (COLUMNS - 2) as usize,
-    );
+    let detail = match (cheats::available(id), s.menu.clock.as_ref().map(|d| d.phase), items[id].action) {
+        (Err(why), _, _) => why.text().to_owned(),
+        (_, Some(ClockPhase::Waiting), _) => "Waiting for the title clock...".into(),
+        (_, Some(ClockPhase::Editing { minute, sampled: (h, m, s), .. }), _) => {
+            let pick = ClockPick::preview(minute, (h, m, s)).expect("validated clock draft");
+            let day = if pick.next_day { "next day" } else { "same day" };
+            format!("Draft {:02}:{:02} ({day}), from {h:02}:{m:02}:{s:02}.", minute / 60, minute % 60)
+        }
+        (_, None, Action::ClockPicker) => "Enter to choose a time. Earlier times advance the date.".into(),
+        _ => "Runs once per press, at the title's next update. Single player only.".into(),
+    };
+    let mut effect = wrap(&detail, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Now)]));
     }
     rows.push(row(Band::Plain, vec![span(1, s.menu.note.clone().unwrap_or_default(), Tone::Later)]));
     rows.push(rule());
-    rows.push(row(
-        Band::Plain,
-        vec![span(1, "Up/Down move  Left/Right tab  Enter run  Esc close  F10 hide", Tone::Dim)],
-    ));
+    let hints = if s.menu.clock.is_some() {
+        "Left/Right hour  Up/Down minute  Enter set  Esc cancel"
+    } else {
+        "Up/Down move  Left/Right tab  Enter select  Esc close  F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     Panel { columns: COLUMNS, rows }
 }
 
@@ -476,6 +554,53 @@ pub fn menu_text() -> Option<Vec<String>> {
             .map(|r| r.spans.iter().map(|sp| sp.text.as_str()).collect::<Vec<_>>().join("  "))
             .collect(),
     )
+}
+
+/// The reader supplied the one sample requested when the editor opened.
+pub(crate) fn clock_sampled(generation: u64, now: (i32, i32, i32)) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    let Some(draft) = s.menu.clock.as_mut().filter(|d| d.generation == generation && matches!(d.phase, ClockPhase::Waiting)) else { return };
+    if ClockPick::preview(0, now).is_some() {
+        draft.phase = ClockPhase::Editing { minute: (now.0 * 60 + now.1) as u16, sampled: now };
+    } else {
+        s.menu.clock = None;
+        s.menu.note = Some("The title clock isn't ready.".into());
+    }
+    show(s);
+}
+
+pub(crate) fn world_invalidated(old: u64, dropped: bool) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if s.menu.clock.as_ref().is_some_and(|d| d.generation == old) {
+        s.menu.clock = None;
+    } else if !dropped || s.menu.clock.is_some() || !s.menu.open || s.menu.page != TAB_CHEATS {
+        return;
+    }
+    s.menu.note = Some("Previous pick discarded: the player or session may have changed.".into());
+    show(s);
+}
+
+pub(crate) fn script_done(generation: u64, result: cheats::script::Outcome) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !cheats::generation_current(generation) { return; }
+    match result {
+        cheats::script::Outcome::Position(p) => bookmarks::position_sampled(s, p),
+        cheats::script::Outcome::Note(note) if s.menu.open && s.menu.page == TAB_CHEATS => {
+            s.menu.note = Some(note); show(s);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn clock_moved() {
+    let mut guard = state();
+    if let Some(s) = guard.as_mut().filter(|s| s.menu.open && s.menu.page == TAB_CHEATS) {
+        s.menu.note = Some("Clock not set: the day would differ from the preview.".into());
+        show(s);
+    }
 }
 
 /// The panel for the menu as it stands, shown from the next present.

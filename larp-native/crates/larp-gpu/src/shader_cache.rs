@@ -13,6 +13,8 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+mod source_compat;
+
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,74 +52,111 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let limit = larp_shader::emit::loop_limit();
-        if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
-        // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says.
-        hash.update(&[
-            u8::from(larp_shader::emit::host_uses_wave32()),
-            u8::from(larp_shader::emit::bvh_fences_enabled()),
-            u8::from(larp_shader::emit::heap_first_lane_enabled()),
-            u8::from(larp_shader::emit::loop_exit()),
-            u8::from(larp_shader::emit::join_edges()),
-        ]);
-        // And the programs whose heap indices are marked non-uniform: their default list
-        // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
-        for program in larp_shader::emit::heap_nonuniform_programs() {
-            hash.update(&program.to_le_bytes());
-        }
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = larp_shader::emit::no_live_quads_key() {
-            hash.update(b"LARP_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        translation_build_key()
     })
 }
+
+/// The translation fingerprint after the caller has configured the adapter and heap.
+/// Offline preparation uses this without creating a device or probing its view limit.
+pub fn translation_build_key() -> [u8; 32] {
+    build_key_with(larp_shader::emit::coherent_views_enabled(), larp_shader::emit::nv_cbuffer_row())
+}
+
+fn build_key_with(coherent: bool, nv_row: Option<bool>) -> [u8; 32] {
+    build_key_for_modes(coherent, nv_row, larp_shader::emit::precise_rcp())
+}
+
+fn build_key_for_modes(coherent: bool, nv_row: Option<bool>, precise_rcp: bool) -> [u8; 32] {
+    let limit = larp_shader::emit::loop_limit();
+    if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
+        tracing::info!(
+            limit,
+            "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
+        );
+    }
+    let mut hash = blake3::Hasher::new();
+    source_compat::feed(&mut hash, nv_row.is_some(), precise_rcp);
+    if precise_rcp {
+        hash.update(b"LARP_PRECISE_RCP=1");
+    }
+    if let Some(nvidia) = nv_row {
+        hash.update(b"LARP_NV_CBUFFER_ROW=1");
+        hash.update(&[u8::from(nvidia)]);
+    }
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(&limit.to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then), whether AMD BVH atomic fences are active, and the
+    // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
+    // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+    // the environment says.
+    hash.update(&[
+        u8::from(coherent),
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        // Pixel/vertex wave32 lane numbering: the translation width alone does
+        // not distinguish a fixed 32-lane adapter from a 32..64 one.
+        u8::from(larp_shader::emit::adapter_limited_to_wave32()),
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+    ]);
+    // And the programs whose heap indices are marked non-uniform: their default list
+    // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
+    for program in larp_shader::emit::heap_nonuniform_programs() {
+        hash.update(&program.to_le_bytes());
+    }
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+    // included (the host device is made by now, as for the fences above): nothing when
+    // it takes no program, so the keys of other hosts stay as they were.
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    *hash.finalize().as_bytes()
+}
+
+#[cfg(test)]
+#[test]
+fn resolved_uav_coherence_separates_cache_entries() {
+    assert_ne!(build_key_with(true, None), build_key_with(false, None));
+}
+
+#[test]
+fn row_mode_separates_off_unknown_and_nvidia_translations() {
+    let key = |mode| build_key_with(false, mode);
+    assert_ne!(key(None), key(Some(false)));
+    assert_ne!(key(None), key(Some(true)));
+    assert_ne!(key(Some(false)), key(Some(true)));
+}
+
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, ENTRY, translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -126,6 +165,19 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Use exactly the ordinary off-mode converter, build key and row lowering,
+/// including for a quad-mask variant. Do not initialize the global on-mode
+/// build or insert this result into the on-mode shader's translation cell.
+pub(crate) fn original_rows(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::with_original_rows(|| {
+        if quad { larp_shader::emit::translate_quad_masked(c) } else { larp_shader::emit::translate(c) }
+    }).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    static OFF: OnceLock<[u8; 32]> = OnceLock::new();
+    let key = OFF.get_or_init(|| build_key_with(larp_shader::emit::coherent_views_enabled(), None));
+    cached(cache, if quad { "shader-quad-mask.dxil" } else { ENTRY }, key, container, translate)
 }
 
 fn translation(
@@ -138,9 +190,6 @@ fn translation(
             cache,
             id,
             build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
             container,
             translate,
         ),
@@ -163,8 +212,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         self.id
     }
     fn version(&self) -> u32 {
-        // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        ENTRY_VERSION
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -176,25 +224,28 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+pub const KEYED: usize = 32 + 1 + 1 + 32;
 
-/// `diagnostics`: whether this build's translation of the container is one a
-/// build without the diagnostics feature does not make
-/// (`larp_shader::emit::differs_by_diagnostics`). Only those entries are
-/// kept apart: every other translation is the same in both builds, which
-/// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`larp_shader::emit::rules_for`).
+/// Converter identity for an ordinary shader (not the quad-mask variant).
+pub const ENTRY: &str = "shader.dxil";
+pub const ENTRY_VERSION: u32 = 2;
+
+/// Construct the exact converter input for a configured translator, without probing a device.
+pub fn entry_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = larp_shader::emit::rules_for(container);
+    [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat()
+}
+
 fn cached(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
-    wave32: bool,
-    diagnostics: bool,
-    rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let input = entry_input(build, container);
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -263,7 +314,7 @@ fn root_type(code: u32) -> RootType {
 }
 
 /// Little-endian words and length-prefixed lists.
-fn encode(s: &HostShader) -> Vec<u8> {
+pub fn encode(s: &HostShader) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
     let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
@@ -340,7 +391,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
-fn decode(bytes: &[u8]) -> Option<HostShader> {
+/// Read one complete VSH1 entry; truncated entries and trailing bytes are rejected.
+pub fn decode(bytes: &[u8]) -> Option<HostShader> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -463,9 +515,6 @@ fn page_boundary_shader_cache_replays_dispatch() {
             cache,
             "shader.dxil",
             build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
             container,
             translate,
         )

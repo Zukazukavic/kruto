@@ -1,22 +1,26 @@
 # Licences
 
-The repository as a whole, and every binary built from it, is distributed under the GNU
-General Public License, version 3 or later ([LICENSE](LICENSE)). larp and VIctory are
-GPL-3.0-or-later, `nativ64-run` links them, and code from them was copied into the nativ64
-crates. Files that came with another licence keep their notices, and that licence still
-covers them where they are used on their own.
+Larp and the parts of nativ64 copied from it use GPL-3.0-or-later. The NGX library linked
+by the build is proprietary. Do not assume the GPL grants rights to redistribute NGX.
+Section 4(e) of the NVIDIA RTX SDKs licence restricts use with open source licences.
+Review the terms before distributing a linked binary.
 
 | Folder | Licence of the files there | Licence files |
 | --- | --- | --- |
 | `larp-native/` (larp's crates) | GPL-3.0-or-later | `larp-native/LICENSE` |
-| `larp-native/crates/larp-gpu/d3d12ma/` (D3D12 Memory Allocator) | MIT | `larp-native/crates/larp-gpu/d3d12ma/NOTICES.txt` |
-| `nativ64/crates/nativ64-larp/`, `nativ64/crates/nativ64-victory/src/` | GPL-3.0-or-later | `LICENSE` |
+| `larp-native/crates/larp-gpu/d3d12ma/D3D12MemAlloc.{cpp,h}` (AMD D3D12 Memory Allocator) | MIT | `larp-native/crates/larp-gpu/d3d12ma/NOTICES.txt` |
+| `larp-native/crates/larp-formats/src/texture.rs` | AMD addrlib via Mesa, MIT | file header |
+| `larp-native/crates/larp-shader/src/gfx10/opcodes.rs` | Mesa ACO tables (Valve), MIT | file header |
+| `larp-native/crates/larp-formats/src/xma.rs`, `src/xma/tables.rs` in that crate | FFmpeg WMA Pro, LGPL-2.1-or-later, used here under GPL-3.0-or-later | file headers |
+| `nativ64/crates/nativ64-larp/` | GPL-3.0-or-later | `LICENSE` |
 | `nativ64/` (the other crates and the launcher) | MIT OR Apache-2.0, with files that hold code copied from larp under GPL-3.0-or-later | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE`, `nativ64/THIRD_PARTY.md` |
 | `native-d3d12/dxgi-wayland/` | MIT OR Apache-2.0 | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
 | `native-d3d12/patches/windows-rs/` (changes to the `windows` crates) | MIT OR Apache-2.0, as those crates | the crates' own licence files |
 | `patches/vkd3d-proton/` (changes to vkd3d-proton) | LGPL-2.1-or-later, as vkd3d-proton | vkd3d-proton's `COPYING` |
-| `vulkan-engine/victory-native/` (VIctory's renderer with the direct Vulkan host) | GPL-3.0-or-later | `LICENSE` |
-| `vulkan-engine/nativ64/` | as `nativ64/` above; `crates/nativ64-victory/` is GPL-3.0-or-later | as above |
+| `larp-native/crates/larp-gpu/src/nis/` | NVIDIA Image Scaling, MIT | `src/nis/LICENSE.txt` in that crate |
+| `larp-native/crates/larp-gpu/fsr-vk/sdk.patch` | FSR 3.1.6 and Vulkan backend context from AMD, MIT | `fsr-vk/LICENSE-AMD` in that crate |
+| NVIDIA DLSS SDK v310.9.16 (build input) | NVIDIA RTX SDKs licence, not GPL. The build uses NGX headers and links `libnvsdk_ngx.a`. | SDK `LICENSE.txt` |
+| FidelityFX SDK v2.4.0 (build input) | MIT for the FSR 3 and Vulkan backend sources. Other SDK files have separate terms. | SDK `Kits/FidelityFX/docs/license.md` and `3rdpartynotice.md` |
 | `build.sh`, `package.sh`, `run.sh`, `scripts/`, `packaging/` | GPL-3.0-or-later | `LICENSE` |
 
 What `build.sh` downloads and the release tarball carries, each under its own licence (the

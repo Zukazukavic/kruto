@@ -4,10 +4,10 @@
 //! run takes each translation from there instead of making it while it plays.
 //!
 //! ```text
-//! nativ64-run --prepare [--pipelines used|all|none] [--jobs N] [--report] [--list] [PATH...]
+//! nativ64-run --prepare [--jobs N] [--report] [--list] [PATH...]
 //! ```
 //!
-//! The command line is the one nativ64-victory's prepare had (removed with the old base's
+//! The command line is the one the earlier integration's prepare had (removed with the old base's
 //! Direct3D 12 engine on 2026-12-06), whose lines and stamp the launcher reads.
 //! What it reads: `PATH`s (files or folders), else `LARP_GAME_DIR`, else the current folder
 //! (the launcher starts it in the game folder). A folder with the package's layout file
@@ -17,30 +17,27 @@
 //! the SGD5 records and the containers stored as they are ([`translate::sources`]).
 //!
 //! What it writes, under `larp-cache/` only: the cache entries in `shaders/`, made as larp-gpu
-//! makes them (`larp_gpu::shader_cache`, whose `build`, `cached`, `encode` and `decode` are
-//! copied here: the run must find them under the same key); `prepare-failed.txt` (the entries
+//! makes them (using the renderer's converter input and entry codec); `prepare-failed.txt` (the entries
 //! that did not translate, by key, so that a later prepare of the same translator does not try
 //! them again); `prepare-files.txt` (files that held no shader, by size and time, so that a
 //! later prepare does not read them again); `prepare-stamp.txt` and `prepare.lock` as
-//! nativ64-victory's prepare kept them.
+//! the earlier integration's prepare kept them.
 //!
 //! No device, no window, no title code: the translation (`larp_shader::emit::translate`) is
 //! file work. What a run learns from its card before it translates (the widest wave, an AMD
 //! card, the view heap's size, `larp-gpu` `host.rs` and `descriptor/host.rs`) is part of the
-//! cache key; here it is taken from the card's PCI vendor ([`Host::assume`]). An AMD RDNA 2
-//! card cannot be told apart without a device: on one, the run's key differs and it translates
-//! what it uses itself.
+//! cache key; the selected render node supplies the same PCI identity as native DXGI.
 //!
-//! Left out of larp's step: the host pipelines (`--pipelines` makes none here: a pipeline needs
+//! Left out of larp's step: the host pipelines (a pipeline needs
 //! the card, and larp keeps made pipelines in its own pipeline cache at the run's end) and the
 //! DXIL validator check (`--validate`, Windows' `dxil.dll`). `--report` adds larp's per-program
 //! statistics (`larp translate`, [`translate`]); it translates every program a second time.
 //!
-//! Output on standard output, every line beginning `prepare: ` (the forms of nativ64-victory's
+//! Output on standard output, every line beginning `prepare: ` (the forms of the earlier integration's
 //! removed prepare where they are the same):
 //!
 //! ```text
-//! prepare: begin base=larp pipelines=<asked> jobs=<n> report=<yes|no>
+//! prepare: begin base=larp jobs=<n> report=<yes|no>
 //! prepare: host <card> key=<16 hex>
 //! prepare: note <text>
 //! prepare: step shaders total=<containers found>
@@ -52,12 +49,12 @@
 //! prepare: refused <why>
 //! ```
 //!
-//! Exit codes as nativ64-victory's removed prepare had: [`DONE`], [`FAILED`], [`STOPPED`], [`REFUSED`], [`USAGE`].
+//! Exit codes as the earlier integration's removed prepare had: [`DONE`], [`FAILED`], [`STOPPED`], [`REFUSED`], [`USAGE`].
 //!
 //! Copied code (GPL-3.0-or-later): [`translate`] is larp's `apps/larp/src/translate.rs` and
-//! part of `shader.rs`; [`build_key`], [`translate_into`], [`encode`] and [`decode`] are
+//! part of `shader.rs`; [`translate_into`] follows
 //! larp-gpu's `shader_cache.rs`; the lock, the play-run test and the stamp were
-//! nativ64-victory's `prepare.rs` (removed on 2026-12-06; in git history).
+//! the earlier integration's `prepare.rs` (removed on 2026-12-06; in git history).
 
 mod translate;
 
@@ -69,9 +66,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use larp_pipeline::{Cache, CacheKey, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
-use larp_shader::resource::RootIndexedView;
-use larp_shader::{Container, FourCC, HwStage, RootType, ShaderError};
+use larp_shader::emit::HostShader;
+use larp_shader::{Container, FourCC, HwStage, ShaderError};
 
 pub use translate::MAX_FILE;
 
@@ -87,7 +83,7 @@ pub const REFUSED: u8 = 5;
 pub const USAGE: u8 = 64;
 
 const USAGE_TEXT: &str =
-    "usage: nativ64-run --prepare [--pipelines used|all|none] [--jobs N] [--report] [--list] [PATH...]";
+    "usage: nativ64-run --prepare [--jobs N] [--report] [--list] [PATH...]";
 
 /// Progress lines at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -108,8 +104,6 @@ pub fn from_args(args: &[String]) -> Option<u8> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
-    /// As asked; no pipeline is made on this base.
-    pub pipelines: String,
     pub jobs: usize,
     /// larp's statistics too (`larp translate`).
     pub report: bool,
@@ -124,7 +118,7 @@ pub fn default_jobs() -> usize {
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
-    let mut o = Options { pipelines: "used".into(), jobs: default_jobs(), report: false, list: false, paths: Vec::new() };
+    let mut o = Options { jobs: default_jobs(), report: false, list: false, paths: Vec::new() };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !a.starts_with("--") {
@@ -137,13 +131,6 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         };
         let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or(format!("{name} needs a value"));
         match name {
-            "--pipelines" => {
-                let v = value()?;
-                if !matches!(v.as_str(), "used" | "all" | "none") {
-                    return Err(format!("--pipelines {v}: one of used, all, none"));
-                }
-                o.pipelines = v;
-            }
             "--jobs" => {
                 let v = value()?;
                 o.jobs = v.parse().ok().filter(|&n| n > 0).ok_or(format!("--jobs {v}: a number above 0"))?;
@@ -172,10 +159,13 @@ pub struct Host {
     pub name: String,
     /// An AMD card (`larp-gpu` `host.rs`: `VendorId == 0x1002`).
     pub amd: bool,
+    pub rdna2: bool,
     /// The wave width shaders are translated for (`host.rs`: 32 on every card whose narrowest
     /// wave is 32 or less, which is every card vkd3d-proton runs on; `LARP_HOST_MAX_WAVE=64`
     /// or `LARP_HOST_WAVE=64` where the card runs waves of 64, AMD).
     pub wave: u32,
+    /// WaveLaneCountMax, independent of the selected translation width. Zero if unknown.
+    pub physical_max_wave: u32,
     /// Views in a host view heap (`descriptor/host.rs`: 1,000,000 on every card;
     /// `LARP_VIEW_HEAP=uncapped` 2^21 where the card takes it, AMD).
     pub views: u32,
@@ -189,15 +179,20 @@ const AMD: u16 = 0x1002;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
     pub vendor: u16,
+    pub device: u16,
     pub name: String,
 }
 
 impl Host {
     /// From the machine's cards and the run's variables.
     pub fn assume() -> Host {
+        let prime = std::env::var("DRI_PRIME").ok();
+        let address = prime.as_deref().and_then(prime_address);
+        let filter = std::env::var("VKD3D_FILTER_DEVICE_NAME").or_else(|_| std::env::var("NATIV64_GPU")).ok();
         Host::of(
-            &cards(),
-            std::env::var("VKD3D_FILTER_DEVICE_NAME").ok().as_deref().filter(|f| !f.is_empty()),
+            &cards(address.as_deref()),
+            // A PCI-address DRI_PRIME ending in ! exposes just that card to Vulkan.
+            filter.as_deref().filter(|f| !f.is_empty() && address.is_none()),
             // (`LARP_HOST_WAVE` is its other name, as larp-gpu's host.rs takes it)
             std::env::var("LARP_HOST_MAX_WAVE").or_else(|_| std::env::var("LARP_HOST_WAVE")).ok().as_deref(),
             std::env::var("LARP_VIEW_HEAP").ok().as_deref(),
@@ -208,7 +203,8 @@ impl Host {
     /// holds the model as well).
     pub fn of(cards: &[Card], filter: Option<&str>, max_wave: Option<&str>, view_heap: Option<&str>) -> Host {
         let chosen: Vec<&Card> = cards.iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))).collect();
-        let card = chosen.first().filter(|c| chosen.iter().all(|d| d.vendor == c.vendor));
+        let rdna2 = |c: &Card| larp_gpu::native_rdna2(c.vendor.into(), c.device.into());
+        let card = chosen.first().copied().filter(|c| chosen.iter().all(|d| d.vendor == c.vendor && rdna2(d) == rdna2(c)));
         let vendor = card.map(|c| c.vendor);
         let name = match (card, chosen.len()) {
             (Some(c), 1) => c.name.clone(),
@@ -219,17 +215,26 @@ impl Host {
             Some(64) if amd => 64,
             _ => 32,
         };
+        // Prepare reads PCI identity without opening a device. NVIDIA is fixed at 32;
+        // RDNA supports waves up to 64 even when the runtime selects 32. For any
+        // other or ambiguous adapter, do not promise a physical limit.
+        let physical_max_wave = match vendor {
+            Some(0x10de) => 32,
+            Some(AMD) => 64,
+            _ => 0,
+        };
         let uncapped = view_heap.is_some_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
         let views = if uncapped && amd { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
-        Host { vendor, name, amd, wave, views }
+        Host { vendor, name, amd, rdna2: card.is_some_and(rdna2), wave, physical_max_wave, views }
     }
 
     /// Gives the translator these settings, as larp-gpu does when it makes its device and its
-    /// first view heap. Not an RDNA 2 card (that needs a device to tell).
+    /// first view heap.
     pub fn apply(&self) {
         larp_shader::emit::set_host_amd(self.amd);
-        larp_shader::emit::set_host_rdna2(false);
-        larp_shader::emit::set_host_max_wave(self.wave);
+        larp_shader::emit::set_host_nvidia(self.vendor == Some(0x10de));
+        larp_shader::emit::set_host_rdna2(self.rdna2);
+        larp_shader::emit::set_host_wave_caps(self.wave, self.physical_max_wave);
         larp_gpu::descriptor::translate_as_host(self.views - 1);
     }
 
@@ -242,12 +247,19 @@ impl Host {
             Some(v) => format!("vendor {v:#06x}"),
             None => "card unknown".to_owned(),
         };
-        format!("{who} waves={} views={}", self.wave, self.views)
+        format!("{who} waves={} views={} rdna2={}", self.wave, self.views, self.rdna2)
     }
 }
 
+/// Mesa's single-device PCI selector, e.g. pci-0000_05_00_0!.
+fn prime_address(prime: &str) -> Option<String> {
+    let mut parts = prime.strip_prefix("pci-")?.strip_suffix('!')?.split('_');
+    let (domain, bus, slot, function) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    parts.next().is_none().then(|| format!("{domain}:{bus}:{slot}.{function}"))
+}
+
 /// The cards of `/sys/class/drm/renderD*`, named from `pci.ids`.
-fn cards() -> Vec<Card> {
+fn cards(address: Option<&str>) -> Vec<Card> {
     let ids = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"]
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
@@ -264,7 +276,11 @@ fn cards() -> Vec<Card> {
         let (Some(vendor), Some(device)) = (hex(&node.join("device/vendor")), hex(&node.join("device/device"))) else {
             continue;
         };
-        out.push(Card { vendor, name: pci_name(&ids, vendor, device) });
+        if let Some(address) = address {
+            let path = node.join("device").canonicalize().ok();
+            if path.as_deref().and_then(Path::file_name) != Some(address.as_ref()) { continue; }
+        }
+        out.push(Card { vendor, device, name: pci_name(&ids, vendor, device) });
     }
     out
 }
@@ -283,65 +299,9 @@ pub fn pci_name(ids: &str, vendor: u16, device: u16) -> String {
 
 // The cache entry, as larp-gpu's `shader_cache.rs` makes and reads it
 
-/// larp-gpu's `shader_cache.rs`, which its key hashes as part of the translator.
-const LARP_GPU_SHADER_CACHE: &str = include_str!("../../../../larp-native/crates/larp-gpu/src/shader_cache.rs");
-/// larp-gpu's package version (`build.rs`), also in its key.
-const LARP_GPU_VERSION: &str = env!("NATIV64_LARP_GPU_VERSION");
-
-/// The converter's name and version: the translation, not its quad mask variant.
-pub const ENTRY: &str = "shader.dxil";
-pub const ENTRY_VERSION: u32 = 2;
-/// The key's bytes before the container: the build, the host wave mode, the diagnostics mark
-/// and the rules.
-pub const KEYED: usize = 32 + 1 + 1 + 32;
-
-/// larp-gpu's `shader_cache::build`: the translator's sources, the entries' encoding, the
-/// package version and the translation settings, after [`Host::apply`].
-pub fn build_key() -> [u8; 32] {
-    let limit = larp_shader::emit::loop_limit();
-    let mut hash = blake3::Hasher::new();
-    for source in larp_shader::sources().iter().copied().chain([LARP_GPU_SHADER_CACHE]) {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    hash.update(LARP_GPU_VERSION.as_bytes());
-    hash.update(&limit.to_le_bytes());
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[
-        u8::from(larp_shader::emit::host_uses_wave32()),
-        u8::from(larp_shader::emit::bvh_fences_enabled()),
-        u8::from(larp_shader::emit::heap_first_lane_enabled()),
-        u8::from(larp_shader::emit::loop_exit()),
-        u8::from(larp_shader::emit::join_edges()),
-    ]);
-    for program in larp_shader::emit::heap_nonuniform_programs() {
-        hash.update(&program.to_le_bytes());
-    }
-    for name in larp_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
-    if let Some(value) = larp_shader::emit::no_live_quads_key() {
-        hash.update(b"LARP_NO_LIVE_QUADS=");
-        hash.update(value.as_bytes());
-        hash.update(&[0]);
-    }
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    *hash.finalize().as_bytes()
-}
-
-/// The converter's input for `container`: [`KEYED`] bytes, then the container.
-pub fn entry_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
-    let wave32 = larp_shader::emit::host_uses_wave32();
-    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
-    let rules = larp_shader::emit::rules_for(container);
-    [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat()
-}
+pub use larp_gpu::shader_cache::{
+    ENTRY, ENTRY_VERSION, KEYED, decode, encode, entry_input, translation_build_key as build_key,
+};
 
 /// The cache entry's converter. `ran` tells a miss from a hit; `why` keeps the translator's
 /// reason when it refuses.
@@ -416,213 +376,6 @@ pub fn translate_into(cache: &Cache, build: &[u8; 32], container: &[u8]) -> Outc
         let _ = std::fs::remove_file(&path);
     }
     Outcome::Failed("cache: the entry does not read back".into(), "the entry written does not read back".into())
-}
-
-const MAGIC: &[u8; 4] = b"VSH1";
-const STAGES: [HwStage; 8] =
-    [HwStage::Ls, HwStage::Hs, HwStage::Es, HwStage::Gs, HwStage::Vs, HwStage::Ps, HwStage::Ms, HwStage::Cs];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// larp-gpu's entry encoding: little-endian words and length-prefixed lists.
-pub fn encode(s: &HostShader) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, s.dxil.len() as u32);
-    out.extend(&s.dxil);
-    word(&mut out, s.user_data.len() as u32);
-    for u in &s.user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.samplers.len() as u32);
-    for sampler in &s.samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, s.static_samplers.len() as u32);
-    for t in &s.static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, s.root_indexed_views.len() as u32);
-    for view in &s.root_indexed_views {
-        for value in [
-            u32::from(view.table_slot),
-            u32::from(view.constant_slot),
-            view.constant_dword,
-            view.byte_offset,
-            u32::from(view.shift),
-        ] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.half_views.len() as u32);
-    for &(slot, dword) in &s.half_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, dword);
-    }
-    word(&mut out, s.half_accesses);
-    for n in s.lds_meetings {
-        word(&mut out, n);
-    }
-    word(&mut out, s.constant_reads.len() as u32);
-    for &(slot, dword, end, computed) in &s.constant_reads {
-        for value in [u32::from(slot), dword, end, computed] {
-            word(&mut out, value);
-        }
-    }
-    word(&mut out, s.slot_views.len() as u32);
-    for &(slot, entry) in &s.slot_views {
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-    }
-    out
-}
-
-/// larp-gpu's entry decoding; `None` for an entry it would not take.
-pub fn decode(bytes: &[u8]) -> Option<HostShader> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_indexed_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_indexed_views.push(RootIndexedView {
-            table_slot: u8::try_from(r.word()?).ok()?,
-            constant_slot: u8::try_from(r.word()?).ok()?,
-            constant_dword: r.word()?,
-            byte_offset: r.word()?,
-            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut half_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let half_accesses = r.word()?;
-    let lds_meetings = [r.word()?, r.word()?];
-    let n = r.word()? as usize;
-    let mut constant_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut slot_views = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-    })
 }
 
 // The title's files
@@ -761,7 +514,7 @@ fn read_index(path: &Path) -> HashMap<PathBuf, (usize, u64, i128)> {
         .collect()
 }
 
-// Play runs, the lock, the stamp (as nativ64-victory's removed prepare had them)
+// Play runs, the lock, the stamp (as the earlier integration's removed prepare had them)
 
 /// Whether `cmdline` (NUL-separated, as /proc gives it) is a play run's: a `nativ64-run` with
 /// `--timeout`.
@@ -1128,7 +881,6 @@ impl Work<'_> {
 }
 
 fn run(args: &[String]) -> u8 {
-    let mut out = Out { last: None };
     let options = match parse(args) {
         Ok(o) => o,
         Err(e) => {
@@ -1136,9 +888,15 @@ fn run(args: &[String]) -> u8 {
             return USAGE;
         }
     };
-    if !crate::selected() {
-        out.line(&format!("refused {}={} is not set: start it with a run's environment", crate::SWITCH, crate::SWITCH_VALUE));
-        return USAGE;
+    run_for_host(options, Host::assume())
+}
+
+/// Prepare with an explicit target, including on a machine without a render node.
+pub fn run_for_host(options: Options, host: Host) -> u8 {
+    let mut out = Out { last: None };
+    if host.vendor.is_none() {
+        out.line("refused cannot identify the selected render node; check the GPU name or PCI address");
+        return REFUSED;
     }
     let cache_dir = crate::cache_dir();
     if let Err(e) = std::fs::create_dir_all(shaders_dir()) {
@@ -1162,8 +920,7 @@ fn run(args: &[String]) -> u8 {
     unsafe { libc::nice(10) };
     let began = Instant::now();
     out.line(&format!(
-        "begin base=larp pipelines={} jobs={} report={}",
-        options.pipelines,
+        "begin base=larp jobs={} report={}",
         options.jobs,
         if options.report { "yes" } else { "no" }
     ));
@@ -1180,20 +937,11 @@ fn run(args: &[String]) -> u8 {
         Ok(c) => c,
         Err(e) => return finish(&mut out, Status::Failed, &counts, Some(&format!("the shader cache: {e:#}"))),
     };
-    let host = Host::assume();
     host.apply();
     let build = build_key();
     let key: String = build[..8].iter().map(|b| format!("{b:02x}")).collect();
     out.line(&format!("host {} key={key}", host.describe()));
-    if host.amd {
-        out.line("note an AMD card: if it is an RDNA 2 card, the run keys its translations apart and makes them itself");
-    }
-    if options.pipelines != "none" {
-        out.line(&format!(
-            "note no pipelines on the larp base (--pipelines {}): a pipeline needs the card; a run keeps those it makes",
-            options.pipelines
-        ));
-    }
+
     // The files.
     let paths = if !options.paths.is_empty() {
         options.paths.clone()
@@ -1324,13 +1072,12 @@ fn run(args: &[String]) -> u8 {
     });
     let stamp = format!(
         "# nativ64-run --prepare: the last prepare that did all it was asked\n\
-         base=larp\nbinary={}\nbinary_size={size}\nbinary_mtime={mtime}\nkey={key}\nhost={}\npipelines={}\n\
+         base=larp\nbinary={}\nbinary_size={size}\nbinary_mtime={mtime}\nkey={key}\nhost={}\n\
          shaders_found={}\nshaders_translated={}\nshaders_there={}\nshaders_failed={}\nshaders_failed_before={}\n\
          shaders_duplicates={}\nshaders_unreadable={}\nshaders_replaced={}\nshaders_replaced_without_translation={}\n\
          pipelines_made=0\npipelines_there=0\npipelines_failed=0\nseconds={:.0}\nfinished={now}\n",
         binary.display(),
         host.describe(),
-        options.pipelines,
         counts.found,
         counts.translated,
         counts.there,
@@ -1355,20 +1102,24 @@ mod tests {
     #[test]
     fn options() {
         let a = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        let o = parse(&a("--pipelines used")).unwrap();
-        assert_eq!((o.pipelines.as_str(), o.report, o.list, o.paths.len()), ("used", false, false, 0));
-        let o = parse(&a("--pipelines=none --jobs 3 --list /a b")).unwrap();
+        let o = parse(&[]).unwrap();
+        assert_eq!((o.report, o.list, o.paths.len()), (false, false, 0));
+        let o = parse(&a("--jobs 3 --list /a b")).unwrap();
         assert_eq!((o.jobs, o.report, o.list), (3, true, true));
         assert_eq!(o.paths, [PathBuf::from("/a"), PathBuf::from("b")]);
-        assert!(parse(&a("--pipelines some")).is_err());
+        assert!(parse(&a("--pipelines used")).is_err());
         assert!(parse(&a("--jobs 0")).is_err());
         assert!(parse(&a("--validate")).is_err());
     }
 
     #[test]
     fn host_from_the_cards() {
-        let nv = Card { vendor: 0x10de, name: "NVIDIA Corporation GB202 [GeForce RTX 5090]".into() };
-        let amd = Card { vendor: AMD, name: "Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]".into() };
+        let nv = Card { vendor: 0x10de, device: 0x2b85, name: "NVIDIA Corporation GB202 [GeForce RTX 5090]".into() };
+        let amd = Card { vendor: AMD, device: 0x7550, name: "Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]".into() };
+        assert_eq!(prime_address("pci-0000_05_00_0!").as_deref(), Some("0000:05:00.0"));
+        assert_eq!(prime_address("pci-0000_05_00_0"), None);
+        let older = Card { vendor: AMD, device: 0x73bf, name: "Radeon RX 6800 XT".into() };
+        assert_eq!(Host::of(&[amd.clone(), older], Some("Radeon"), None, None).vendor, None);
         let h = Host::of(std::slice::from_ref(&nv), None, None, None);
         assert_eq!((h.vendor, h.amd, h.wave, h.views), (Some(0x10de), false, 32, PORTABLE_VIEWS));
         // NVIDIA runs no waves of 64 and caps its heap: both variables change nothing
@@ -1382,6 +1133,7 @@ mod tests {
         // no filter: not known which card the run takes, none of AMD's forms
         let u = Host::of(&both, None, Some("64"), None);
         assert_eq!((u.vendor, u.amd, u.wave, u.views), (None, false, 32, PORTABLE_VIEWS));
+        assert_eq!((h.physical_max_wave, a.physical_max_wave, u.physical_max_wave), (32, 64, 0));
         assert!(u.describe().starts_with("card unknown "));
         let ids = "# c\n10de  NVIDIA Corporation\n\t2b84  GB202 [x]\n\t2b85  GB202 [GeForce RTX 5090]\n\t\t1043 8945  sub\n10df  Other\n";
         assert_eq!(pci_name(ids, 0x10de, 0x2b85), "NVIDIA Corporation GB202 [GeForce RTX 5090]");
@@ -1417,15 +1169,4 @@ mod tests {
         assert!(!is_play_cmdline(b"nativ64-runner\0--timeout\0"));
     }
 
-    /// The key and the encoding are copies of larp-gpu's `shader_cache.rs`: when that file
-    /// changes, `build_key`, `entry_input`, `translate_into`, `encode` and `decode` must be
-    /// compared with it again, and this digest updated.
-    #[test]
-    fn larp_gpu_shader_cache_is_the_one_copied() {
-        assert_eq!(
-            blake3::hash(LARP_GPU_SHADER_CACHE.as_bytes()).to_hex()[..16].to_owned(),
-            "2234ecc48f78816d",
-            "larp-gpu's shader_cache.rs changed: check the copies in prepare.rs against it"
-        );
-    }
 }

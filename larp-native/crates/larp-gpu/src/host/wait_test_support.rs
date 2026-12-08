@@ -3,6 +3,10 @@ use std::time::Duration;
 
 use super::*;
 
+thread_local! {
+    pub(crate) static FAIL_OWN_SIGNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) struct QueueGate(ID3D12Fence, Sender<()>);
 
 impl QueueGate {

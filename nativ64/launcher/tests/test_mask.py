@@ -6,7 +6,7 @@ import unittest
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from helpers import TempHome  # noqa: E402
+from helpers import close_window, TempHome  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402
 
 from nativ64_launcher import cli, gui  # noqa: E402
@@ -88,10 +88,7 @@ class Shown(TempHome):
                 gui.open_path = real
             self.assertEqual(opened, [f"{self.home}/state/run-1"])
         finally:
-            w.timer.stop()
-            w.close()
-            w.deleteLater()
-            APP.processEvents()
+            close_window(w)
 
     def test_print_env_keeps_real_paths(self):
         core, _ = self.core()

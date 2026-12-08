@@ -12,7 +12,7 @@ import unittest
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-from helpers import TempHome, fake_name, wait_for  # noqa: E402
+from helpers import close_window, TempHome, fake_name, wait_for  # noqa: E402
 
 from nativ64_launcher import cli, procs  # noqa: E402
 from nativ64_launcher import prepare as prep  # noqa: E402
@@ -25,8 +25,8 @@ FAKE_PREPARE = r'''#!{python}
 import os, signal, sys, time
 mode = os.environ.get("FAKE_PREPARE", "done")
 args = sys.argv[1:]
-assert args[:1] == ["--prepare"], args
-pipelines = args[args.index("--pipelines") + 1] if "--pipelines" in args else "used"
+assert args == ["--prepare"], args
+pipelines = "none"
 stop = []
 signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
 def say(t):
@@ -79,10 +79,7 @@ class PrepareHome(TempHome):
         # A repository of its own, so that the default engine's (larp's) binary is a file of
         # the test's.
         repo = self.root / "repo"
-        played = self.paths.played_set
         self.paths.repo = repo
-        self.paths.played_set.parent.mkdir(parents=True)
-        self.paths.played_set.write_bytes(played.read_bytes())
         self.binary = self.paths.larp_binary
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"#!/bin/sh\n# a play binary\nexit 0\n")
@@ -168,9 +165,9 @@ class Stamp(TempHome):
 
 class Cli(PrepareHome):
     def test_prepare_shows_its_progress_and_returns_its_code(self):
-        code, out = self.run_cli("--prepare", "--pipelines", "all")
+        code, out = self.run_cli("--prepare")
         self.assertEqual(code, 0, out)
-        self.assertIn("prepare: begin shaders=40 pipelines=all jobs=2", out)
+        self.assertIn("prepare: begin shaders=40 pipelines=none jobs=2", out)
         self.assertIn("prepare: shaders 40/40 translated=39 there=0 failed=1", out)
         self.assertIn("prepare: end done", out)
         self.assertIn("err: a library line", out)
@@ -182,7 +179,7 @@ class Cli(PrepareHome):
 
     def test_stop_stops_a_prepare_and_play_waits_for_it(self):
         self.mode("hold")
-        self.c.prepare("used")
+        self.c.prepare()
         self.assertTrue(wait_for(lambda: self.preparer.procs()))
         self.assertTrue(wait_for(lambda: "pipelines 20/20" in self.preparer.log.read_text()))
         self.assertEqual(self.c.runner.title_up(), [], "a prepare is not a title")
@@ -192,7 +189,7 @@ class Cli(PrepareHome):
         with self.assertRaises(RunError):
             self.c.play()
         with self.assertRaises(prep.PrepareError):
-            self.c.prepare("used")
+            self.c.prepare()
         code, out = self.run_cli("--stop")
         self.assertEqual(code, 0, out)
         self.assertIn("SIGTERM sent to the prepare", out)
@@ -244,10 +241,7 @@ class Window(PrepareHome):
         if rec and self.c.runner.running(rec):
             self.c.runner.stop(rec, kill=True)
             wait_for(lambda: not self.c.runner.running(rec))
-        self.w.timer.stop()
-        self.w.close()
-        self.w.deleteLater()
-        self.pump(timeout=0.1)
+        close_window(self.w)
         super().tearDown()
 
     def pump(self, pred=lambda: False, timeout=10.0):

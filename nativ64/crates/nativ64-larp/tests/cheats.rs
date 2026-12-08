@@ -12,6 +12,8 @@
 //! The set, the cheats' queue and the menu are state of the process, so the tests take one lock.
 
 mod common;
+#[path = "cheats/script.rs"]
+mod script;
 
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -38,6 +40,7 @@ const SRC_SEEN: u32 = RAN + 0x48;
 const KIND_SEEN: u32 = RAN + 0x4C;
 const FLAGS_SEEN: u32 = RAN + 0x50;
 const ADDS: u32 = RAN + 0x54;
+const REPLACE_HANDLE_MASK: u32 = RAN + 0x78;
 const FREED: u32 = RAN + 0x58;
 /// The player ped (its handle at +0x9C), the inventory the title's lookup gives, the list the
 /// transaction's listing allocates.
@@ -65,6 +68,12 @@ fn store_imm(at: u32, cell: u32, value: u32) -> Vec<u8> {
 fn code() -> PatchSet {
     let t = table();
     let mut code: Vec<(u32, Vec<u8>)> = Vec::new();
+    let phases = larp_game::hooks::hooks(HASH).unwrap().render_phases_create.unwrap();
+    let mut stub = phases.entry.to_vec();
+    stub.extend([0x5f, 0x5e, 0x41, 0x5e, 0x41, 0x5f, 0xc3]); // undo pushes; ret
+    code.push((phases.rva as u32, stub));
+    code.extend(t.transition_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
+    code.extend(t.player_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
     // the update: sub rsp, 28h; call reader; mov al, 1; add rsp, 28h; ret (the title's bytes)
     let update = t.tick.rva as u32 - 4;
     let mut u = vec![0x48, 0x83, 0xEC, 0x28];
@@ -128,6 +137,9 @@ fn code() -> PatchSet {
     c.extend([0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5E, 0xC3]);
     code.push((cf, c));
     code.extend(money_code());
+    code.extend(t.position_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
+    code.extend(t.speed_evidence.iter().map(|&(at, bytes)| (at as u32, bytes.to_vec())));
+    script::seed(&mut code);
     PatchSet {
         name: "cheat code".into(),
         patches: code.into_iter().map(|(rva, c)| Patch::new(format!("code at +{rva:#x}"), rva, &vec![0; c.len()], &c)).collect(),
@@ -171,6 +183,9 @@ fn money_code() -> Vec<(u32, Vec<u8>)> {
     store(&mut c, r, &[0x89, 0x05], ITEM_SEEN + 4);
     store(&mut c, r, &[0x48, 0x8D, 0x05], LIST); // lea rax, [LIST]
     c.extend([0x48, 0x89, 0x41, 0x28]); // mov [rcx + 0x28], rax
+    // A replacement during transaction preparation, when the test asks for it.
+    store(&mut c, r, &[0x8B, 0x05], REPLACE_HANDLE_MASK); // mov eax, [mask]
+    store(&mut c, r, &[0x31, 0x05], PED + table().player_handle_at as u32); // xor [handle], eax
     c.extend(POPS);
     code.push((r, c));
     // add: its entry | the inventory, the transaction's vtable, source and other hash, the
@@ -230,12 +245,18 @@ fn image() -> u64 {
                 loader::take_tally();
                 // the host's switch (NATIV64_CHEATS=1 does this in `hooks::install`)
                 hle_cheats::switch_on();
-                loader::with_patcher(p, || hooks::cheats(HASH, base as usize));
+                // Dispatch-only stub: inject the reviewed identity at this seam.
+                // The synthetic walk is NOT evidence of read-only behaviour.
+                loader::with_patcher(p, || {
+                    hooks::render_phases_create(HASH, base as usize);
+                    hooks::cheats(HASH, base as usize, Some(hooks::REVIEWED_SHA256));
+                });
                 let t = loader::take_tally();
-                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (0, 0, 1, 0));
+                assert_eq!((t.detours, t.replaced, t.patches, t.refused), (2, 0, 1, 0));
             }),
         );
         let base = img.base();
+        assert!(common::check_placed(base, img.size(), &common::script_site()).is_some());
         // the image stays mapped for the process: its code is called after this
         std::mem::forget(img);
         // a player: a ped whose handle (+0x9C) is 5
@@ -270,7 +291,9 @@ fn item(key: &str) -> usize {
 fn lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     image();
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    frame(); // publish the fixture's current player before the keyboard makes picks
+    guard
 }
 
 #[test]
@@ -318,6 +341,119 @@ fn a_picked_cheat_runs_once_at_the_next_update_and_nothing_runs_unpicked() {
         assert_eq!(ran(), index, "{key}");
         assert_eq!(unsafe { cell::<u64>(HASH_SEEN).read_volatile() }, hash, "{key}");
     }
+}
+
+#[test]
+fn losing_the_player_discards_the_whole_backlog() {
+    let _l = lock();
+    let slot = cell::<usize>(table().player as u32);
+    let ped = unsafe { slot.read_volatile() };
+    let before = hle_cheats::runs();
+    hle_cheats::request(item("wanted_up")).unwrap();
+    hle_cheats::request(item("wanted_down")).unwrap();
+    unsafe { slot.write_volatile(0) };
+    frame();
+    assert_eq!(hle_cheats::request(item("noon")), Err(hle_cheats::Refusal::WorldChanged));
+    unsafe { slot.write_volatile(ped) };
+    frame();
+    frame();
+    assert_eq!(hle_cheats::runs(), before);
+    hle_cheats::request(item("wanted_down")).unwrap();
+    frame();
+    assert_eq!(hle_cheats::runs(), before + 1);
+}
+
+#[test]
+fn replacing_the_handle_in_place_expires_a_pick() {
+    let _l = lock();
+    let handle = cell::<u32>(PED + table().player_handle_at as u32);
+    let old = unsafe { handle.read_volatile() };
+    let before = hle_cheats::runs();
+    hle_cheats::request(item("wanted_up")).unwrap();
+    unsafe { handle.write_volatile(old ^ (1 << 22)) }; // same slot and pool, different generation
+    frame();
+    unsafe { handle.write_volatile(old) };
+    frame();
+    assert_eq!(hle_cheats::runs(), before);
+}
+
+#[test]
+fn neighbouring_stores_preserve_the_pick_and_clock_draft() {
+    let _l = lock();
+    let dir = std::env::temp_dir().join(format!("clock-neighbour-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    settings::load(dir.join("settings.ini"));
+    let before = hle_cheats::runs();
+    press(68);
+    press(105);
+    for _ in 0..item("clock_picker") { press(108); }
+    unsafe { cell::<[i32; 3]>(table().clock as u32).write_volatile([11, 45, 0]) };
+    press(28);
+    hle_cheats::request(item("wanted_up")).unwrap();
+    for _ in 0..3 {
+        for value in 0..32 { unsafe { cell::<u32>(0xAB56D54).write_volatile(value) }; }
+        frame();
+        assert_eq!(hle_cheats::runs(), before + 1);
+        assert!(text().contains("Draft 11:45 (same day)"));
+    }
+    press(1);
+    press(68);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_session_restart_expires_same_entity_drafts_and_confirmed_time() {
+    let _l = lock();
+    let dir = std::env::temp_dir().join(format!("clock-world-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    settings::load(dir.join("settings.ini"));
+    let slot = cell::<usize>(table().player as u32);
+    let ped = unsafe { slot.read_volatile() };
+    let phases = larp_game::hooks::hooks(HASH).unwrap().render_phases_create.unwrap();
+    let restart: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(image() + phases.rva as u64) };
+    let seen = cell::<[i32; 3]>(CLOCK_SEEN);
+    unsafe {
+        cell::<[i32; 3]>(table().clock as u32).write_volatile([11, 45, 0]);
+        seen.write_volatile([-1; 3]);
+    }
+    let before = hle_cheats::runs();
+    press(68);
+    press(105);
+    for _ in 0..item("clock_picker") { press(108); }
+    for session_restart in [true, false] {
+        for stage in 0..3 {
+            press(28); // waiting for a sample, editing, or already queued
+            if stage > 0 {
+                frame();
+                assert!(text().contains("Draft 11:45 (same day)"));
+            }
+            if stage == 2 { press(28); }
+            // No cheat reader during this transition. All endpoint values,
+            // including the handle and the clock's rollover bit, match.
+            if session_restart {
+                restart();
+                assert_eq!(hle_cheats::request(item("noon")), Err(hle_cheats::Refusal::WorldChanged));
+            } else {
+                unsafe { slot.write_volatile(0); slot.write_volatile(ped); }
+            }
+            frame();
+            if session_restart {
+                assert!(!text().contains("Waiting for the title clock") && !text().contains("Draft "));
+                assert!(text().contains("Previous pick discarded"));
+                assert_eq!(unsafe { seen.read_volatile() }, [-1; 3]);
+                assert_eq!(hle_cheats::runs(), before);
+            } else if stage < 2 {
+                assert!(text().contains("Draft 11:45 (same day)"));
+                press(1); // discard this draft before opening the next one
+            } else {
+                frame();
+                assert_eq!(unsafe { seen.read_volatile() }, [11, 45, 0]);
+                assert_eq!(hle_cheats::runs(), before + 1);
+            }
+        }
+    }
+    press(68);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -397,6 +533,7 @@ fn f10_opens_the_menu_and_enter_on_the_cheats_page_queues_the_row_picked() {
     for _ in 0..3 {
         press(108);
     }
+    assert!(text().contains(hle_cheats::Refusal::Unavailable.text()), "reason on selection");
     press(28);
     let t = text();
     assert!(t.contains(hle_cheats::Refusal::Unavailable.text()), "{t}");
@@ -425,6 +562,7 @@ fn f10_opens_the_menu_and_enter_on_the_cheats_page_queues_the_row_picked() {
     glue::on_key(KeyEvent::Key { code: 68, down: true });
     glue::on_key(KeyEvent::Focus(false));
     assert!(settings::is_open());
+    glue::on_key(KeyEvent::Focus(true));
     press(68);
     assert!(!settings::is_open());
     let _ = std::fs::remove_dir_all(&dir);
@@ -442,6 +580,7 @@ fn the_table_is_the_titles() {
         eprintln!("no title executable: nothing compared");
         return;
     };
+    assert_eq!(hooks::source_sha256(&data), Some(hooks::REVIEWED_SHA256));
     let pe = nativ64_loader::Pe::parse(&data).unwrap();
     assert_eq!(pe.size_of_image, common::BUILD.1);
     let at = |rva: usize, len: usize| -> &[u8] {
@@ -453,6 +592,18 @@ fn the_table_is_the_titles() {
     const PREFERRED: u64 = 0x1_4000_0000;
     let t = table();
     assert_eq!(at(t.tick.rva, 5), t.tick.bytes);
+    for &(rva, bytes) in t.transition_evidence {
+        assert_eq!(at(rva, bytes.len()), bytes, "world predicate at +{rva:#x}");
+    }
+    for &(rva, bytes) in t.position_evidence {
+        assert_eq!(at(rva, bytes.len()), bytes, "position at +{rva:#x}");
+    }
+    for &(rva, bytes) in t.speed_evidence {
+        assert_eq!(at(rva, bytes.len()), bytes, "speed at +{rva:#x}");
+    }
+    for &(rva, bytes) in t.player_evidence {
+        assert_eq!(at(rva, bytes.len()), bytes);
+    }
     for f in t.cheats {
         assert_eq!(at(f.rva, f.entry.len()), f.entry, "cheat {}", f.index);
         let slot = u64::from_le_bytes(at(t.dispatch + 8 * f.index, 8).try_into().unwrap());
@@ -505,6 +656,7 @@ fn money_goes_through_the_titles_money_pickup_path_once_per_pick() {
     frame();
     assert_eq!(adds(), before + 2);
     unsafe { handle.write_volatile(5) };
+    frame();
     // no player: dropped
     let player = cell::<u64>(table().player as u32);
     let ped = unsafe { player.read_volatile() };
@@ -514,4 +666,350 @@ fn money_goes_through_the_titles_money_pickup_path_once_per_pick() {
     unsafe { player.write_volatile(ped) };
     frame();
     assert_eq!(adds(), before + 2);
+}
+
+#[test]
+fn a_handle_change_during_money_preparation_refuses_add_and_frees_the_list() {
+    let _l = lock();
+    let before = unsafe { cell::<u32>(ADDS).read_volatile() };
+    let handle = cell::<u32>(PED + table().player_handle_at as u32);
+    let old = unsafe { handle.read_volatile() };
+    unsafe {
+        cell::<u64>(FREED).write_volatile(0);
+        cell::<u32>(REPLACE_HANDLE_MASK).write_volatile(1 << 22);
+    }
+    hle_cheats::request(item("cash_10k")).unwrap();
+    frame();
+    let after = unsafe { handle.read_volatile() };
+    unsafe {
+        cell::<u32>(REPLACE_HANDLE_MASK).write_volatile(0);
+        handle.write_volatile(old);
+    }
+    assert_eq!(after, old ^ (1 << 22));
+    assert_eq!(unsafe { cell::<u32>(ADDS).read_volatile() }, before);
+    assert_eq!(unsafe { cell::<u64>(FREED).read_volatile() }, image() + u64::from(LIST));
+}
+
+#[test]
+fn changed_image_evidence_refuses_only_the_affected_features() {
+    let name = "changed_image_evidence_refuses_only_the_affected_features";
+    if let Some(scenario) = common::scenario() {
+        let (rva, offset) = match scenario.as_str() {
+            "script guard" => (0x4504480, 15), // last byte beyond displaced prologue
+            "ped ID" => (0x45044ca, 9),
+            "frame ID" => (0x3e85725, 2),
+            "inventory" | "digest" => (0x3e8a2d0, 0),
+            "move" => (0x3c137e5, 2),
+            "waypoint" => (0x44be48a, 2),
+            "position" => (0x3501D6, 4),
+            "speed" => (0x4e40aa0, 7), // plain vs interpolated physics branch
+            "repair" => (0x4a94170, 13), // negative-argc branch
+            "guid" => (0x3e8a258, 3), // embedded ID
+            "record" => (larp_game::cheats::script::HANDLERS[larp_game::cheats::script::Native::Item as usize].pdata as u32, 0), // .pdata bounds
+            _ => unreachable!(),
+        };
+        let _image = common::load(&common::title_shaped(), Provider::new(move |patcher| {
+            let mut seeds = code();
+            let digest = if scenario == "digest" {
+                // All mapped slices match, but the file that supplied them does not.
+                patcher.source().and_then(hooks::source_sha256)
+            } else {
+                seeds.patches.iter_mut().find(|p| p.rva == rva).unwrap().write[offset] ^= 1;
+                Some(hooks::REVIEWED_SHA256)
+            };
+            patcher.apply(&seeds).unwrap();
+            let base = patcher.base();
+            hle_cheats::switch_on();
+            loader::with_patcher(patcher, || {
+                hooks::render_phases_create(HASH, base as usize);
+                hooks::cheats(HASH, base as usize, digest);
+            });
+            if matches!(scenario.as_str(), "digest" | "script guard" | "ped ID" | "frame ID") {
+                let site = common::script_site();
+                assert_eq!(patcher.bytes(site.rva, site.expect.len()).unwrap(), site.expect.as_slice());
+                for key in ["repair_vehicle", "pocket_cash", "bookmarks"] {
+                    assert_eq!(hle_cheats::available(item(key)), Err(hle_cheats::Refusal::Unavailable));
+                }
+            }
+            if matches!(scenario.as_str(), "repair" | "digest") {
+                assert_eq!(hle_cheats::request(item("repair_vehicle")), Err(hle_cheats::Refusal::Unavailable));
+            }
+            if matches!(scenario.as_str(), "move" | "digest") {
+                assert_eq!(hle_cheats::available(item("bookmarks")), Err(hle_cheats::Refusal::Unavailable));
+            }
+            if scenario == "move" { hidden_bookmarks_do_not_open_or_rewrite_the_file(); }
+            if scenario == "waypoint" { assert!(hle_cheats::available(item("bookmarks")).is_ok()); }
+            if matches!(scenario.as_str(), "position" | "speed" | "digest") {
+                assert_eq!(larp_gpu::overlay::perf::vehicle_speed_text().as_deref(), Some("unverified build/path"));
+            }
+            if matches!(scenario.as_str(), "inventory" | "guid" | "record" | "digest") {
+                assert_eq!(hle_cheats::request(item("pocket_cash")), Err(hle_cheats::Refusal::Unavailable));
+            }
+            assert!(hle_cheats::available(item("noon")).is_ok());
+        }));
+    } else {
+        for scenario in ["script guard", "ped ID", "frame ID", "inventory", "guid", "record", "digest", "repair", "speed", "position", "move", "waypoint"] {
+            let out = common::in_child(name, scenario, &[("NATIV64_SPEEDOMETER", "1")]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+#[test]
+fn no_dispatch_without_session_and_player_boundary_evidence() {
+    let name = "no_dispatch_without_session_and_player_boundary_evidence";
+    if let Some(scenario) = common::scenario() {
+        let _image = common::load(&common::title_shaped(), Provider::new(move |p| {
+            let mut seeds = code();
+            let mut break_at = |rva| seeds.patches.iter_mut().find(|p| p.rva == rva).unwrap().write[0] ^= 1;
+            let reason = match scenario.as_str() {
+                "session" => {
+                    break_at(larp_game::hooks::hooks(HASH).unwrap().render_phases_create.unwrap().rva as u32);
+                    hle_cheats::Refusal::NotHooked
+                }
+                "player" => {
+                    break_at(table().player_evidence[0].0 as u32);
+                    hle_cheats::Refusal::UnverifiedPlayer
+                }
+                "transition" => {
+                    break_at(0x51ed083);
+                    hle_cheats::Refusal::UnverifiedPlayer
+                }
+                "handle" => {
+                    break_at(0x4F1535B); // constructor no longer packs the reviewed sequence
+                    hle_cheats::Refusal::UnverifiedPlayer
+                }
+                _ => unreachable!(),
+            };
+            p.apply(&seeds).unwrap();
+            let base = p.base();
+            p.apply(&dispatch(base)).unwrap();
+            hle_cheats::switch_on();
+            loader::with_patcher(p, || {
+                hooks::render_phases_create(HASH, base as usize);
+                hooks::cheats(HASH, base as usize, Some(hooks::REVIEWED_SHA256));
+            });
+            assert_eq!(hle_cheats::available(item("noon")), Err(reason));
+        }));
+    } else {
+        for scenario in ["session", "player", "handle", "transition"] {
+            let out = common::in_child(name, scenario, &[]);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+#[test]
+fn clock_draft_previews_both_days_and_only_enter_queues_a_copy() {
+    let _l = lock();
+    let dir = std::env::temp_dir().join(format!("clock-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    settings::load(dir.join("settings.ini"));
+    let clock = cell::<[i32; 3]>(table().clock as u32);
+    let seen = || unsafe { cell::<[i32; 3]>(CLOCK_SEEN).read_volatile() };
+    unsafe { clock.write_volatile([23, 59, 0]); cell::<[i32; 3]>(CLOCK_SEEN).write_volatile([-1; 3]); }
+    let runs = hle_cheats::runs();
+    press(68);
+    press(105);
+    for _ in 0..item("clock_picker") { press(108); }
+    assert!(text().contains("Pick a clock time  choose time"));
+    press(28);
+    frame(); // the requested clock snapshot, not a call to the setter
+    assert!(text().contains("Draft 23:59 (same day)"));
+    press(103);
+    assert!(text().contains("Draft 00:00 (next day)"));
+    press(106);
+    assert!(text().contains("Draft 01:00 (next day)"), "not the next page");
+    press(1);
+    assert!(text().contains("[Cheats]") && !text().contains("Draft"));
+    frame();
+    assert_eq!(seen(), [-1; 3]);
+    press(28);
+    frame();
+    press(103);
+    press(28);
+    press(108); // change row before the title gets the request
+    assert_eq!(seen(), [-1; 3]);
+    frame();
+    assert_eq!(seen(), [0, 0, 0]);
+    frame();
+    assert_eq!(hle_cheats::runs(), runs + 1);
+    press(103);
+    press(28);
+    frame();
+    press(28); // 23:59:00, same day when shown
+    unsafe { clock.write_volatile([23, 59, 1]) };
+    frame();
+    assert!(text().contains("Clock not set"));
+    assert_eq!(seen(), [0, 0, 0], "do not silently advance the date");
+    press(106);
+    assert!(!text().contains("[Cheats]"), "arrow browses tabs again");
+    press(68);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_held_confirm_is_not_replayed_after_focus_loss_or_a_full_queue() {
+    let _l = lock();
+    let dir = std::env::temp_dir().join(format!("confirm-menu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    settings::load(dir.join("settings.ini"));
+    glue::on_key(KeyEvent::Focus(true));
+    press(68);
+    press(105);
+    let enter = |down| glue::on_key(KeyEvent::Key { code: 28, down });
+    for full in [false, true] {
+        let before = hle_cheats::runs();
+        if full {
+            for _ in 0..cheats::Queue::LIMIT { hle_cheats::request(item("wanted_up")).unwrap(); }
+        }
+        enter(true);
+        if full { assert!(text().contains(hle_cheats::Refusal::Busy.text())); }
+        frame();
+        enter(true); // repeat, now with space in the queue
+        glue::on_key(KeyEvent::Focus(false));
+        glue::on_key(KeyEvent::Focus(true));
+        glue::on_key(KeyEvent::Held(28)); // held when focus returned
+        enter(true); // repeated down, still not a press
+        enter(false);
+        for _ in 0..=cheats::Queue::LIMIT { frame(); }
+        let expected = if full { cheats::Queue::LIMIT as u32 } else { 1 };
+        assert_eq!(hle_cheats::runs() - before, expected);
+        press(28);
+        frame();
+        assert_eq!(hle_cheats::runs() - before, expected + 1, "fresh press still works");
+    }
+    let before = hle_cheats::runs();
+    glue::on_key(KeyEvent::Focus(false)); // Enter pressed elsewhere
+    glue::on_key(KeyEvent::Focus(true));
+    glue::on_key(KeyEvent::Held(28));
+    frame();
+    assert_eq!(hle_cheats::runs(), before);
+    glue::on_key(KeyEvent::Focus(false)); // Enter released elsewhere
+    glue::on_key(KeyEvent::Focus(true)); // absent from this snapshot
+    press(28);
+    frame();
+    assert_eq!(hle_cheats::runs(), before + 1);
+    press(68);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn speedometer_samples_only_current_vehicle_data_on_the_title_tick() {
+    let name = "speedometer_samples_only_current_vehicle_data_on_the_title_tick";
+    let Some(scenario) = common::scenario() else {
+        for (case, env) in [("off", None), ("invalid", Some("true")), ("metric", Some("1")), ("imperial", Some("mph"))] {
+            let env: Vec<_> = env.map(|v| ("NATIV64_SPEEDOMETER", v)).into_iter().collect();
+            let out = common::in_child(name, case, &env);
+            assert!(out.status.success(), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    let _l = lock();
+    let text = larp_gpu::overlay::perf::vehicle_speed_text;
+    if matches!(scenario.as_str(), "off" | "invalid") {
+        assert_eq!(text(), None);
+        return;
+    }
+    let stopped = Some(if scenario == "imperial" { "0 mph" } else { "0 km/h" });
+    assert_eq!(text().as_deref(), Some("—"), "not in a vehicle");
+    // Two live entities at index zero in different pools. The script ID is NOT a u32 handle.
+    let ped_pool = 0xb060000;
+    let car_pool = ped_pool + 0x100;
+    let vehicle = car_pool + 0x100;
+    let ped_component = vehicle + 0x200;
+    let storage = ped_component + 0x1000;
+    let address = |rva: u32| cell::<u8>(rva) as usize;
+    let put = |at, rva| unsafe { cell::<usize>(at).write_unaligned(address(rva)) };
+    let set = |at, value| unsafe { cell::<u32>(at).write_unaligned(value) };
+    for (pool, which, entity) in [(ped_pool, 3, PED), (car_pool, 4, vehicle)] {
+        put(0xabbe7c0 + 8 * which, pool);
+        put(pool, entity);
+        set(pool + 8, 0x100);
+        put(pool + 0x28, pool + 0x60);
+        set(pool + 0x30, 1);
+        set(pool + 0x60, 1 | (7 << 17));
+        set(entity + 0x9c, (7 << 22) | which << 17);
+    }
+    set(vehicle + 0x30, 2);
+    set(0xabbeecc, 0x48);
+    put(0xabbeed8, storage);
+    put(0xabbeee8, storage + 0x100);
+    put(storage + 0x570, ped_component);
+    set(storage + 0x578, 0x900);
+    put(ped_component + 8, PED + 3);
+    set(ped_component + 0x10, 0x20);
+    put(ped_component + 0x898, vehicle);
+    let pool = 0xabbf3b0 + 4 * 0x238;
+    set(pool + 0x14, 2);
+    put(pool + 0x20, storage + 0x600);
+    put(pool + 0x30, storage + 0x700);
+    unsafe { cell::<u8>(pool + 0x77).write(1); }
+    put(storage + 0x710, storage + 0x780);
+    put(storage + 0x700, storage + 0x800);
+    set(storage + 0x708, 0x40);
+    put(storage + 0x808, vehicle + 3); // tagged owner
+    put(vehicle + 0x38, storage + 0xa00);
+    put(storage + 0xa28, storage + 0xb00);
+    frame();
+    assert_eq!(text().as_deref(), Some("—"), "first position has no independent check");
+    // Real time between the two title ticks; all quantitative acceptance tests use an injected clock.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    frame();
+    assert_eq!(text().as_deref(), stopped);
+    set(car_pool + 0x60, 1 | (8 << 17)); // stale handle still in vehicle; pool slot reused
+    for _ in 0..3 { assert_eq!(text().as_deref(), stopped, "drawing does not resample"); }
+    frame();
+    assert_eq!(text().as_deref(), Some("—"));
+    set(car_pool + 0x60, 1 | (7 << 17));
+    // With no primary vector the native uses the other source at +0xd0.
+    put(storage + 0xa20, storage + 0xc00);
+    unsafe { cell::<usize>(storage + 0xa28).write_unaligned(0); }
+    frame();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    frame();
+    assert_eq!(text().as_deref(), stopped);
+    let phases = larp_game::hooks::hooks(HASH).unwrap().render_phases_create.unwrap();
+    let restart: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(image() + phases.rva as u64) };
+    restart();
+    assert_eq!(text().as_deref(), Some("—"), "session start clears the cached number before another tick");
+    frame();
+    assert_eq!(text().as_deref(), Some("—"), "same vehicle but no sample in the new session yet");
+    set(storage + 0xa18, 0x20 << 16); // interpolation flag at body+0x1a
+    frame();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    frame();
+    assert_eq!(text().as_deref(), Some("—"), "never interpret packed physics as direct velocity");
+}
+
+#[test]
+fn a_loading_screen_or_character_switch_discards_the_pick_even_with_the_same_ped() {
+    let _l = lock();
+    let state = 0x76d4a40;
+    for (mode, flag) in [(0, 0x7453ed0), (0, state + 0x48), (3, state + 0x188),
+                         (4, state + 0x1f8), (5, state + 0x2c8)] {
+        hle_cheats::request(item("health")).unwrap();
+        let before = hle_cheats::runs();
+        unsafe { cell::<u32>(state).write_volatile(mode); cell::<u8>(flag).write_volatile(1); }
+        frame();
+        assert_eq!(hle_cheats::request(item("health")), Err(hle_cheats::Refusal::WorldChanged));
+        unsafe { cell::<u8>(flag).write_volatile(0); cell::<u32>(state).write_volatile(0); }
+        frame();
+        assert_eq!(hle_cheats::runs(), before);
+    }
+}
+
+fn hidden_bookmarks_do_not_open_or_rewrite_the_file() {
+    let dir = std::env::temp_dir().join(format!("hidden-bookmarks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cheats-bookmarks.ini");
+    let saved = "next=10\n9=1,2,3\n";
+    std::fs::write(&path, saved).unwrap();
+    settings::load(dir.join("settings.ini"));
+    press(68); press(105); press(103); // wrap to last visible row
+    assert!(!text().contains("Bookmarks"));
+    press(28);
+    assert!(!text().contains("Save current position"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    press(68); std::fs::remove_dir_all(dir).unwrap();
 }

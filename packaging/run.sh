@@ -15,7 +15,6 @@ launcher="$here/nativ64/launcher/nativ64-launcher"
 # What the launcher and the run script find here (each only when not set already).
 export NATIV64_RUN_TITLE=${NATIV64_RUN_TITLE:-$here/scripts/run-title.sh}
 export NATIV64_VKD3D_ROOT=${NATIV64_VKD3D_ROOT:-$here/lib/vkd3d}
-export NATIV64_TREE=${NATIV64_TREE:-larp}
 export LARP_SHADER_REPLACE=${LARP_SHADER_REPLACE:-$here/nativ64/target/shader-replace}
 export LARP_DXCOMPILER=${LARP_DXCOMPILER:-$here/lib/dxc/libdxcompiler.so}
 
@@ -79,8 +78,7 @@ ldd_clean() {
 self_check() {
     echo "Checking $here (no game files are read)"
     local bin
-    for bin in nativ64/target/larp/release/nativ64-run nativ64/target/larp-diag/release/nativ64-run \
-               nativ64/target/vk/release/nativ64-run; do
+    for bin in nativ64/target/larp/release/nativ64-run nativ64/target/larp-diag/release/nativ64-run; do
         [[ -e $here/$bin ]] || { [[ $bin == */larp/* ]] && fail "$bin is missing"; continue; }
         ldd_clean "$here/$bin"
         # With no executable named it prints its usage and exits 64: it starts, nothing more.

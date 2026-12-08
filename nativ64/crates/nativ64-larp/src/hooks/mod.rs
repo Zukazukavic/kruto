@@ -9,10 +9,12 @@
 
 #[allow(clippy::module_inception)]
 mod hooks;
+mod upscaler;
 pub mod copyback;
 pub mod heap_events;
 pub mod mips;
 pub mod pieces;
+pub mod range_allocator;
 
 pub use self::hooks::*;
 
@@ -36,10 +38,10 @@ fn table_key() -> &'static str {
 /// Places larp's hook sets in the image at `base`, in larp's order, with one line per set.
 /// Call inside [`loader::with_patcher`] for that image, before any title code runs. `check`
 /// is the build check of the image (`glue::check_build`): on an error nothing is placed. Left
-/// out: subrender (seam spec 2.2), the upscaler (compiled, not installed), and the sets
-/// nativ64-victory has its own of (prompts, dualsense, mousehook, ultrawide). A fatal set
+/// out: subrender (seam spec 2.2) and the sets
+/// the earlier integration has its own of (prompts, dualsense, mousehook, ultrawide). A fatal set
 /// that is not placed ends the process with its message, as larp's start does.
-pub fn install(base: usize, check: Result<(), String>) {
+pub(crate) fn install(base: usize, check: Result<(), String>, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool) {
     if let Err(why) = check {
         eprintln!("nativ64-larp: {why}: no hook set is placed");
         return;
@@ -67,6 +69,13 @@ pub fn install(base: usize, check: Result<(), String>) {
     done("constant_uploads", Ok(""), QUIET);
     capacities(hash, base);
     done("capacities", Ok(""), QUIET);
+    if range_source_matches {
+        // The source SHA-256 and mapped build both match; no guest code runs here.
+        unsafe { range_allocator::place(base) };
+        done("range_allocator", Ok(""), QUIET);
+    } else {
+        skipped("range_allocator", "source PE SHA-256 does not match 1.0.2.1");
+    }
     fatal("pieces", pieces::install(hash, base));
     // larp's `--stream-budget` is not offered: the title's own budget.
     fatal("stream_pager", stream_pager(hash, base, None));
@@ -85,7 +94,7 @@ pub fn install(base: usize, check: Result<(), String>) {
     done("descriptor_tables", Ok(""), QUIET);
     wcheap_final(hash, base);
     done("wcheap_final", Ok(""), QUIET);
-    // The upscaler (run.rs:192, `dlss`) is compiled and not installed (`LARP_UPSCALER=off`).
+    upscaler::install(hash, base, check_only);
     view_pool_free(hash, base);
     done("view_pool_free", Ok(""), QUIET);
     output_size(base);
@@ -101,7 +110,7 @@ pub fn install(base: usize, check: Result<(), String>) {
     // As larp-native's run.rs places it: after rain_height_range, and only with the switch on.
     if cheats_on() {
         hle::cheats::switch_on();
-        cheats(hash, base);
+        cheats(hash, base, cheat_digest);
         done("cheats", Ok("cheats on (NATIV64_CHEATS=1): the Cheats page is in the F10 menu"), QUIET);
     } else {
         skipped("cheats", "cheats off (NATIV64_CHEATS is not 1): no Cheats page, the title's code unchanged");
@@ -120,6 +129,20 @@ pub fn install(base: usize, check: Result<(), String>) {
     done("heap_events", Ok(""), QUIET);
     RAN.store(true, std::sync::atomic::Ordering::Release);
 }
+
+/// SHA-256 of the file supplied to `Image::load`, not a reopened path or
+/// relocated memory. Use the host OpenSSL implementation, no subprocess.
+pub fn source_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    #[link(name = "crypto")]
+    unsafe extern "C" { fn SHA256(input: *const u8, len: usize, out: *mut u8) -> *mut u8; }
+    let mut digest = [0; 32];
+    let result = unsafe { SHA256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
+    (!result.is_null()).then_some(digest)
+}
+
+pub const REVIEWED_SHA256: [u8; 32] = [
+    0xe9, 0x50, 0x20, 0xb2, 0xfa, 0x4a, 0x72, 0x1d, 0xb3, 0xdf, 0x59, 0xfd, 0xec, 0xf7, 0x56, 0x21, 0x73, 0x0a, 0xc5, 0x59, 0xd8, 0x83, 0x52, 0x52, 0xf6, 0xc3, 0xb6, 0x58, 0xd5, 0xa0, 0x89, 0x93
+];
 
 /// `NATIV64_CHEATS=1`: the settings menu's Cheats page and its hook (`hle::cheats`). Off
 /// otherwise.

@@ -20,7 +20,7 @@
 //! null buffer (the next present, after an initial commit and configure, maps it again).
 //! xdg-shell forbids that first buffer before the first configure is acked, and the ack happens
 //! in `poll_events`: a swap chain made by another library on our surface (vkd3d-proton's, for
-//! nativ64-victory) calls `wait_configured` first, which pumps the queue until it has been.
+//! the earlier integration) calls `wait_configured` first, which pumps the queue until it has been.
 //! The compositor's size hint (`xdg_toplevel.configure`) becomes `WM_SIZE`; the swapchain
 //! picks its extent from `client_size`. Server-side decorations are requested when
 //! `xdg-decoration` is offered, otherwise the window has none. Focus comes from the
@@ -29,8 +29,7 @@
 //! A content surface (`content_surface`, for a swap chain made outside nativ64, such as
 //! vkd3d-proton's) changes that for its window: the swap chain presents to a desynchronized
 //! `wl_subsurface` of the toplevel, whose `wp_viewport` scales its buffers into the
-//! aspect-fit rectangle of the client size (the rectangle nativ64's own presentation blits
-//! into, `aspect_fit`), placed at the fit offset; the toplevel's own surface shows a 1x1
+//! aspect-fit rectangle of the client size, placed at the fit offset; the toplevel's own surface shows a 1x1
 //! black `wl_shm` buffer stretched to the client size by its own viewport, so the window is
 //! the client size whatever size the swap chain has, and the bars are black. The toplevel is
 //! mapped by that buffer, attached only once the first configure is acked. Every configure
@@ -116,7 +115,7 @@
 //! mouse go since the last capturing click. The first capture comes the same way, without a
 //! click (Darner's).
 
-use crate::backend::vk::present::aspect_fit;
+use super::aspect_fit;
 use nativ64::gameinput;
 use nativ64::windowing::{
     Msg, RawSurface, WindowBackend, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE,
@@ -1860,7 +1859,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 for c in keys.as_chunks::<4>().0 {
                     let code = u32::from_ne_bytes(*c);
                     apply_key(&mut st.input.pressed, code, true);
-                    super::key_event(super::KeyEvent::Key { code, down: true });
+                    super::key_event(super::KeyEvent::Held(code));
                 }
                 st.publish_keys();
             }

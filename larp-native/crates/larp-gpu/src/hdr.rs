@@ -7,10 +7,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
-};
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
@@ -22,9 +19,32 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
+}
+
+/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
+/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
+fn asked_on(value: &str) -> bool {
+    value.trim() == "1"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_on;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -110,22 +130,80 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
-    let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
-    if want_hdr {
-        if ok {
-            tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
-        } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+/// Encodings understood by the presentation shader. The discriminants are
+/// used in its root constants, not DXGI colour-space codes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub(crate) enum Encoding { Sdr, Pq, ScRgb }
+
+impl Encoding {
+    /// Preferred encoding, not evidence that a fresh chain accepted it.
+    pub(crate) fn initial(format: DXGI_FORMAT) -> Self {
+        if format == DXGI_FORMAT_R16G16B16A16_FLOAT { Self::ScRgb } else { Self::Sdr }
+    }
+
+    pub(crate) fn from_dxgi(space: DXGI_COLOR_SPACE_TYPE) -> Option<Self> {
+        match space {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 => Some(Self::Sdr),
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => Some(Self::Pq),
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 => Some(Self::ScRgb),
+            _ => None,
         }
     }
+
+    fn dxgi(self) -> DXGI_COLOR_SPACE_TYPE {
+        match self {
+            Self::Sdr => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            Self::Pq => DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            Self::ScRgb => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        }
+    }
+}
+
+/// Record the requested encoding only if DXGI applied it. On a failed
+/// reconfiguration draws must continue targeting the previous colour space.
+pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, previous: Option<Encoding>) -> windows::core::Result<Encoding> {
+    let requested = if format == DXGI_FORMAT_R10G10B10A2_UNORM && display_info().is_some() {
+        Encoding::Pq
+    } else { Encoding::initial(format) };
+    let actual = negotiate(requested, previous, |space| unsafe { swap_chain.SetColorSpace1(space.dxgi()) })?;
+    HDR_ACTIVE.store(actual == Encoding::Pq, Ordering::Relaxed);
+    if actual != requested {
+        tracing::warn!(?requested, ?actual, "swap chain: colour space change refused");
+    } else if actual == Encoding::Pq {
+        tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+    }
+    Ok(actual)
+}
+
+fn negotiate(requested: Encoding, previous: Option<Encoding>, mut set: impl FnMut(Encoding) -> windows::core::Result<()>) -> windows::core::Result<Encoding> {
+    match set(requested) {
+        Ok(()) => Ok(requested),
+        Err(_) if previous.is_some() => Ok(previous.unwrap()),
+        Err(_) if requested != Encoding::Sdr => set(Encoding::Sdr).map(|()| Encoding::Sdr),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn a_refused_colour_space_change_keeps_the_chains_previous_encoding() {
+    for from in [Encoding::Sdr, Encoding::Pq, Encoding::ScRgb] {
+        for to in [Encoding::Sdr, Encoding::Pq, Encoding::ScRgb] {
+            assert_eq!(negotiate(to, Some(from), |_| Err(windows::core::Error::empty())).unwrap(), from);
+            assert_eq!(negotiate(to, Some(from), |_| Ok(())).unwrap(), to);
+        }
+    }
+}
+
+#[test]
+fn fresh_fp16_refusal_requires_an_accepted_fallback() {
+    let mut calls = Vec::new();
+    let requested = Encoding::initial(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    let encoding = negotiate(requested, None, |space| {
+        calls.push(space);
+        if space == Encoding::Sdr { Ok(()) } else { Err(windows::core::Error::empty()) }
+    }).unwrap();
+    assert_eq!(calls, [Encoding::ScRgb, Encoding::Sdr]);
+    assert_eq!(encoding, Encoding::Sdr);
+    assert!(negotiate(requested, None, |_| Err(windows::core::Error::empty())).is_err());
 }

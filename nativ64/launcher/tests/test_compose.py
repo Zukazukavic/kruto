@@ -20,25 +20,17 @@ class Defaults(TempHome):
         self.assertFalse(self.paths.victory_settings.exists())
         got = core.compose(RUN)
         self.assertEqual(got.errors, [])
-        self.assertEqual((got.set["NATIV64_VICTORY_HOST"], got.source["NATIV64_VICTORY_HOST"]), ("larp", "default"))
         self.assertEqual(got.set["NATIV64_D3D12"], "larp")
         self.assertEqual(got.set["NATIV64_RUN"], str(self.paths.larp_binary))
-        self.assertIn("VICTORY_XG_CONSOLE_DEFAULTS", got.unset)
-        self.assertEqual(set(got.unset) - {"VICTORY_XG_CONSOLE_DEFAULTS"}, {"NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET"})
+        self.assertEqual(set(got.unset), {"NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET", "VICTORY_XG_CONSOLE_DEFAULTS"})
         lib = self.paths.vkd3d / "prefix-diag2" / "lib"
         self.assertEqual(got.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
         self.assertEqual(got.vkd3d_prefix, "prefix-diag2")
         self.assertTrue(got.hang_watch)
-        self.assertEqual(got.set["VICTORY_CAPTURE"], f"{RUN}/frames")
-        self.assertEqual(got.set["VICTORY_MENU_FILE"], str(self.paths.victory_settings))
+        self.assertEqual(got.set["LARP_CAPTURE"], f"{RUN}/frames")
+        self.assertNotIn("VICTORY_MENU_FILE", got.set)
+        self.assertNotIn("VICTORY_THIN", got.set)
         self.assertEqual(core.differences(got), [])
-
-    def test_table_defaults_agree_with_the_played_set(self):
-        played = dict(compose.read_played_set(self.paths.played_set))
-        for s in load_table().switches:
-            if s.var in played:
-                self.assertEqual(s.default, played[s.var], s.var)
-
 
 class DriverCache(TempHome):
     def test_a_run_gets_the_titles_own_driver_cache(self):
@@ -54,43 +46,191 @@ class DriverCache(TempHome):
         compose.make_driver_cache({})  # no variable: nothing to make
 
 
+class UpscalerOptions(TempHome):
+    def assert_options(self, choices, typed):
+        core = Core(self.paths)
+        for profile in core.presets.profiles():
+            core.store.apply_snapshot(core.presets.get(profile))
+            self.assertTrue(choices.keys().isdisjoint(core.compose(RUN).environ({})), profile)
+        for key, offered in choices.items():
+            with self.subTest(key=key):
+                switch = core.table.by_id(key)
+                self.assertEqual((switch.group, switch.default), ("engine", ""))
+                self.assertEqual([c.value for c in switch.choices], ["", *offered])
+                self.assertEqual(switch.free, key in typed)
+                for value in [*offered, *([typed[key]] if key in typed else [])]:
+                    core.store.set(key, value)
+                    self.assertEqual(core.compose(RUN).set[key], value)
+                core.store.set(key, "")
+                self.assertEqual(core.compose(RUN).environ({key: "inherited"})[key], "inherited")
+
+    def test_native_super_resolution_options(self):
+        self.assert_options({
+            "LARP_UPSCALER_SCALE": ["1", "0.77", "0.6666667", "0.58", "0.5", "0.33333334"],
+            "LARP_SHARPENING": ["0", *(f"0.{i}" for i in range(1, 10)), "1"],
+            "LARP_DLSS_PRESET": ["0", *"ABCDEFGHIJKLMNO"],
+            "LARP_DLSS_JITTER": ["normal", "negate"],
+            "LARP_DLSS_PATH": [],
+            "LARP_FSR_AUTO_EXPOSURE": ["1", "0"],
+            "LARP_FSR_PRE_EXPOSURE": ["0.5", "1", "2"],
+            "LARP_DLSS_VK_TRACE": ["0", "1"],
+        }, {"LARP_UPSCALER_SCALE": "0.71", "LARP_SHARPENING": "0.45",
+            "LARP_DLSS_PATH": "/opt/my models:/opt/ngx", "LARP_FSR_PRE_EXPOSURE": "0.125"})
+
+    def test_motion_vector_frame_generation_options(self):
+        self.assert_options({
+            "LARP_FRAME_GENERATOR": ["mvfg"],
+            "LARP_FRAME_GENERATION": ["off", "2x", "3x", "4x", "5x", "6x"],
+            "LARP_FG_HUDLESS": ["1", "0"],
+            "LARP_FG_PACE_MADE": ["1", "0"],
+            "LARP_MVFG_OFF": ["nogap", "noedge", "noshade", "nocore", "noboth", "nofringe", "mvflip"],
+        }, {"LARP_MVFG_OFF": "nofringe,mvflip"})
+
+
 class Composition(TempHome):
+    def test_dlss_keeps_other_vkd3d_flags_and_disables_descriptor_heap(self):
+        core = Core(self.paths)
+        for saved in (False, True):
+            if saved:
+                core.store.set("LARP_UPSCALER", "off")
+            off = core.compose(RUN)
+            self.assertNotIn("LARP_UPSCALER", off.environ({}))
+            self.assertEqual(off.environ({"LARP_UPSCALER": "dlss"})["LARP_UPSCALER"], "dlss")
+        core.store.set("LARP_UPSCALER", "dlss")
+        for extra, expected in (
+            ("", "fault,no_descriptor_heap"),
+            ("VKD3D_CONFIG=fault,breadcrumbs,custom", "fault,breadcrumbs,custom,no_descriptor_heap"),
+            ("VKD3D_CONFIG=no_descriptor_heap,fault", "no_descriptor_heap,fault"),
+            ("-u VKD3D_CONFIG", "no_descriptor_heap"),
+        ):
+            with self.subTest(extra=extra):
+                core.store.set_many({}, extra=extra)
+                env = core.compose(RUN).environ({})
+                self.assertEqual(env["LARP_UPSCALER"], "dlss")
+                self.assertEqual(env["VKD3D_CONFIG"], expected)
+        core.store.set_many({}, extra="LARP_UPSCALER=off VKD3D_CONFIG=fault,custom")
+        self.assertEqual(core.compose(RUN).set["VKD3D_CONFIG"], "fault,custom")
+
+    def test_fsr_disables_descriptor_heap_without_replacing_other_flags(self):
+        core = Core(self.paths)
+        self.assertIsNotNone(core.table.by_id("LARP_UPSCALER").choice_for("fsr"))
+        for profile in core.presets.profiles():
+            core.store.apply_snapshot(core.presets.get(profile))
+            self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}), profile)
+        for setting, extra, expected in (
+            ("fsr", "-u VKD3D_CONFIG", "no_descriptor_heap"),
+            ("fsr", "VKD3D_CONFIG=fault", "fault,no_descriptor_heap"),
+            ("off", "LARP_UPSCALER=fsr VKD3D_CONFIG=fault,breadcrumbs", "fault,breadcrumbs,no_descriptor_heap"),
+            ("off", "VKD3D_CONFIG=fault", "fault"),
+        ):
+            with self.subTest(setting=setting, extra=extra):
+                core.store.set_many({"LARP_UPSCALER": setting}, extra=extra)
+                c = core.compose(RUN)
+                self.assertEqual(c.set["VKD3D_CONFIG"], expected)
+                if "no_descriptor_heap" in expected:
+                    self.assertEqual(c.source["VKD3D_CONFIG"], "upscaler")
+
+    def test_descriptor_heap_uses_the_effective_upscaler(self):
+        core = Core(self.paths)
+        core.store.apply_snapshot(core.presets.get("diagnostics"))
+        config = "fault,breadcrumbs"
+        for inherited, extra, native in (
+            (" FsR ", "", True), ("1", "", True), ("2", "", True),
+            ("off", "LARP_UPSCALER=1", True), ("off", "LARP_UPSCALER=2", True),
+            ("auto", "", True),  # larp probes DLSS for an automatic selection
+            ("dlss", "LARP_UPSCALER=0", False), ("2", "-u LARP_UPSCALER", False),
+            ("3", "", False), ("DittoSR", "", False),
+        ):
+            with self.subTest(inherited=inherited, extra=extra):
+                core.store.set_many({}, extra=extra)
+                env = core.compose(RUN).environ({"LARP_UPSCALER": inherited})
+                self.assertEqual(env["VKD3D_CONFIG"], config + (",no_descriptor_heap" if native else ""))
+
+    def test_resolution_leaves_the_default_alone_and_honors_overrides(self):
+        core = Core(self.paths)
+        key = "LARP_RESOLUTION"
+        switch = core.table.by_id(key)
+        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160"])
+        for profile in core.presets.profiles():
+            core.store.apply_snapshot(core.presets.get(profile))
+            self.assertNotIn(key, core.compose(RUN).environ({}), profile)
+        core.store.set(key, "2560x1440")
+        self.assertEqual(core.compose(RUN).set[key], "2560x1440")
+        core.store.set_many({key: ""}, extra="")
+        self.assertEqual(core.compose(RUN).environ({key: "1920x1080"})[key], "1920x1080")
+        core.store.set_many({}, extra="LARP_RESOLUTION=3840x2160")
+        self.assertEqual(core.compose(RUN).environ({key: "1920x1080"})[key], "3840x2160")
+
+    def test_window_title_unless_the_extra_line_sets_it(self):
+        core = Core(self.paths)
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.0.0")
+        core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
+
     def test_settings_file_lines_apply_and_menu_lines_do_not(self):
         self.paths.victory_settings.parent.mkdir(parents=True)
         self.paths.victory_settings.write_text(
-            "# comment\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_AMBIENT=1\r\nVICTORY_AMBIENT_AIR=\r\n"
+            "# comment\r\nVICTORY_MENU_DLSS=quality\r\nVICTORY_DSP_GAIN=1\r\nVICTORY_REFRESH_CHECK=\r\n"
             " VICTORY_SOMETHING = 7 \r\nNOT_VICTORY=1\r\n")
         c = Core(self.paths).compose(RUN)
-        self.assertEqual(c.set["VICTORY_AMBIENT"], "1")
-        self.assertNotIn("VICTORY_AMBIENT_AIR", c.set)
-        self.assertIn("VICTORY_AMBIENT_AIR", c.unset)
-        self.assertEqual(c.set["VICTORY_SOMETHING"], "7")
+        self.assertEqual(c.set["VICTORY_DSP_GAIN"], "1")
+        self.assertNotIn("VICTORY_REFRESH_CHECK", c.set)
+        self.assertIn("VICTORY_REFRESH_CHECK", c.unset)
+        self.assertNotIn("VICTORY_SOMETHING", c.set)
         self.assertNotIn("VICTORY_MENU_DLSS", c.set)
         self.assertNotIn("NOT_VICTORY", c.set)
 
-    def test_ultrawide_reaches_the_run_only_when_chosen(self):
-        core = Core(self.paths)
-        self.assertNotIn("VICTORY_ULTRAWIDE", core.compose(RUN).set)
-        core.store.set("VICTORY_ULTRAWIDE", "3440x1440")
-        self.assertEqual(core.compose(RUN).set["VICTORY_ULTRAWIDE"], "3440x1440")
+    def test_win32_shim_still_reads_legacy_library_overrides(self):
+        self.paths.victory_settings.parent.mkdir(parents=True)
+        self.paths.victory_settings.write_text("VICTORY_DXGI_LIBRARY=/dxgi.so\nVICTORY_DXCOMPILER=/dxc.so\n")
+        env = Core(self.paths).compose(RUN).set
+        self.assertEqual((env["VICTORY_DXGI_LIBRARY"], env["VICTORY_DXCOMPILER"]), ("/dxgi.so", "/dxc.so"))
 
-    def test_view_finish_guard_is_turned_off_only_when_chosen(self):
+    def test_extra_engine_assignments_cannot_select_an_invalid_runner(self):
         core = Core(self.paths)
-        self.assertNotIn("VICTORY_VIEW_FINISH_GUARD", core.compose(RUN).set)
-        core.store.set("VICTORY_VIEW_FINISH_GUARD", "0")
-        self.assertEqual(core.compose(RUN).set["VICTORY_VIEW_FINISH_GUARD"], "0")
+        for value in ("", "victory", "LARP", "larp"):
+            with self.subTest(value=value):
+                core.store.set_many({}, extra=f"NATIV64_D3D12={value} OTHER=kept")
+                c = core.compose(RUN)
+                self.assertEqual(c.set["NATIV64_D3D12"], "larp")
+                self.assertEqual(c.set["OTHER"], "kept")
+                self.assertEqual(len(c.warnings), int(value != "larp"))
+                if c.warnings:
+                    self.assertIn(f"NATIV64_D3D12={value}", c.warnings[0])
 
-    def test_a_typed_stream_budget_reaches_the_run(self):
+    def test_xg_layout_override_is_dropped(self):
+        var = "VICTORY_XG_CONSOLE_DEFAULTS"
+        self.paths.victory_settings.parent.mkdir(parents=True)
+        self.paths.victory_settings.write_text(f"{var}=1\n")
         core = Core(self.paths)
-        self.assertNotIn("VICTORY_STREAM_BUDGET_MB", core.compose(RUN).set)
-        core.store.set("VICTORY_STREAM_BUDGET_MB", "1800")
-        self.assertEqual(core.compose(RUN).set["VICTORY_STREAM_BUDGET_MB"], "1800")
+        for extra in ("", f"{var}=1"):
+            with self.subTest(extra=extra):
+                core.store.set_many({}, extra=extra)
+                c = core.compose(RUN)
+                self.assertIn(var, c.unset)
+                self.assertNotIn(var, c.environ({var: "1"}))
+                warnings = c.warnings
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(f"{var}=1", warnings[0])
+                self.assertEqual(c.notes, warnings)
 
-    def test_root_sizes_reach_the_run(self):
+    def test_captures_use_the_larp_bundle(self):
         core = Core(self.paths)
-        self.assertNotIn("VICTORY_ROOT_SIZES", core.compose(RUN).set)
-        core.store.set("VICTORY_ROOT_SIZES", "check")
-        self.assertEqual(core.compose(RUN).set["VICTORY_ROOT_SIZES"], "check")
+        folder = f"{RUN}/frames"
+        expected = {"LARP_CAPTURE": folder, "LARP_CAPTURE_WORLD": "1", "LARP_CAPTURE_BEFORE_WORLD": "0",
+                    "LARP_CAPTURE_WORLD_EVERY": "64", "LARP_CAPTURE_FRAMES": "150,300,600,1200"}
+        c = core.compose(RUN)
+        self.assertEqual({k: v for k, v in c.set.items() if k.startswith(("LARP_CAPTURE", "VICTORY_CAPTURE"))}, expected)
+        core.store.set("captures", "off")
+        self.assertFalse(any(k.startswith("LARP_CAPTURE") for k in core.compose(RUN).set))
+
+    def test_extra_line_can_override_or_unset_capture_variables(self):
+        core = Core(self.paths)
+        core.store.set_many({}, extra="LARP_CAPTURE=/custom -u LARP_CAPTURE_FRAMES")
+        c = core.compose(RUN)
+        self.assertIn("LARP_CAPTURE_FRAMES", c.unset)
+        self.assertEqual(c.set["LARP_CAPTURE"], "/custom")
+        self.assertIn("LARP_CAPTURE=/custom    [extra]", core.differences(c))
 
     def test_own_switches_and_bundles(self):
         core = Core(self.paths)
@@ -103,13 +243,13 @@ class Composition(TempHome):
         self.assertEqual(c.set["NATIV64_WINDOW"], "windowed")
         self.assertNotIn("VKD3D_PREFIX", c.set)
         self.assertIn("/prefix-diag2s/lib/libvkd3d-proton-d3d12core.so", c.set["LD_PRELOAD"])
-        self.assertFalse(any(k.startswith("VICTORY_CAPTURE") for k in c.set))
+        self.assertFalse(any(k.startswith("LARP_CAPTURE") for k in c.set))
         self.assertFalse(c.hang_watch)
         self.assertIn("VKD3D_CONFIG", c.unset)
         diffs = core.differences(c)
         text = "\n".join(diffs)
         for part in ("NATIV64_WINDOW=windowed", "prefix-diag2s", "hang watcher off", "-u VKD3D_CONFIG",
-                     "VICTORY_CAPTURE not set"):
+                     f"LARP_CAPTURE not set (default LARP_CAPTURE={RUN}/frames)"):
             self.assertIn(part, text)
         self.assertFalse(self.paths.victory_settings.exists(), "no VICTORY_* switch was changed")
 
@@ -157,7 +297,7 @@ class Composition(TempHome):
         env = c.environ({"NATIV64_INPUT_SCRIPT": "x", "KEEP": "1", "VICTORY_THIN": "0"})
         self.assertNotIn("NATIV64_INPUT_SCRIPT", env)
         self.assertEqual(env["KEEP"], "1")
-        self.assertEqual(env["VICTORY_THIN"], "1")
+        self.assertEqual(env["VICTORY_THIN"], "0")
 
 
 if __name__ == "__main__":

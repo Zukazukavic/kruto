@@ -1,22 +1,9 @@
 """Prepare: `nativ64-run --prepare` with the environment of the next run.
 
 The program translates the title's shaders into the larp base's shader cache, without the
-title (see `nativ64-run --prepare` in the nativ64-larp crate). Only the larp base has a
-prepare: the Native Vulkan engine has none yet, and the old base's Direct3D 12 engine, whose
-prepare also made host pipelines, was removed on 2026-12-06. This module starts it detached, as a run is started: a bash
-wrapper writes its output to <state>/launcher/prepare.log and appends `exit N`, and
-current-prepare.json remembers the wrapper. Its lines all begin with `prepare: `; the
-forms read here are those the program documents.
-
-The program holds <base>-cache/prepare.lock while it runs and writes its pid there; at
-the end of a prepare that did all it was asked it writes <base>-cache/prepare-stamp.txt
-(key=value lines naming the binary by path, size and modification time). The base is the
-chosen engine's: larp-cache with the larp base. Its stamp has a `host=` key, the card it
-translated for (its name in pci.ids). A stamp with a `host=` that does not hold the run's
-NATIV64_GPU was made for another card; a stamp without one (the old base's) cannot tell.
-
-So the launcher keeps its own record of the card: when a prepare it started ends with
-everything done, it writes the prepare's NATIV64_GPU into <base>-cache/prepare-card.txt. A
+title. The runner holds larp-cache/prepare.lock and writes prepare-stamp.txt there
+when it finishes. The stamp identifies the runner and card. After a prepare ends with
+everything done, the launcher writes the prepare's NATIV64_GPU into larp-cache/prepare-card.txt. A
 record of another card than the run's means not prepared; no record means NVIDIA's name, the
 card of every prepare before the Graphics card setting. Each card needs its own prepare: the
 translated shaders of both cards stay side by side, but the host pipeline library and
@@ -37,11 +24,10 @@ from pathlib import Path
 from typing import Callable
 
 from . import procs
-from .compose import INPUT_VARS, LARP, RUN_NATIVE_GPU, Composed, make_driver_cache
+from .compose import INPUT_VARS, RUN_NATIVE_GPU, Composed, make_driver_cache
 from .paths import Paths
 from .runs import WRAPPER
 
-PIPELINES = ("used", "all", "none")
 
 # Exit codes of the program.
 DONE, FAILED, STOPPED, REFUSED, USAGE = 0, 3, 4, 5, 64
@@ -188,30 +174,21 @@ class PrepareError(Exception):
     pass
 
 
-class PrepareSkipped(PrepareError):
-    """Not an error: the chosen engine has no prepare step. Shown as a line, not a failure."""
-
-
 @dataclass
 class PrepareRecord:
     wrapper_pid: int
     wrapper_start: int
     started: float
-    pipelines: str
     log: str
     card: str = ""  # the prepare's NATIV64_GPU
-    base: str = "victory"
+    base: str = "larp"  # Older records may refer to a different cache.
 
 
 class Preparer:
-    def __init__(self, paths: Paths, *, command: list[str] | None = None, process_name: str = procs.TITLE,
-                 base: Callable[[], str] | None = None):
+    def __init__(self, paths: Paths, *, command: list[str] | None = None, process_name: str = procs.TITLE):
         self.paths = paths
         self.command = command  # None: the run's binary
         self.name = process_name
-        # The chosen engine's renderer base, "larp" or "victory" (Core sets it; Native Vulkan,
-        # the only engine on the old base, has no prepare).
-        self.base: Callable[[], str] = base or (lambda: LARP)
         # The run's NATIV64_GPU, for the stamp's card (Core sets it; None: not checked).
         self.card: Callable[[], str | None] = lambda: None
         self._children: list[subprocess.Popen] = []
@@ -219,12 +196,7 @@ class Preparer:
 
     @property
     def cache(self) -> Path:
-        return self.paths.cache(self.base())
-
-    def binary(self, base: str | None = None) -> Path:
-        """The binary a prepare of the base is for (the stamp names it)."""
-        base = base or self.base()
-        return self.paths.larp_binary if base == LARP else self.paths.host_binary
+        return self.paths.state / "larp-cache"
 
     @property
     def lock(self) -> Path:
@@ -248,7 +220,10 @@ class Preparer:
 
     def current(self) -> PrepareRecord | None:
         try:
-            return PrepareRecord(**json.loads(self.current_file.read_text(encoding="utf-8")))
+            record = json.loads(self.current_file.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                record.pop("pipelines", None)  # Older running prepares.
+            return PrepareRecord(**record)
         except (FileNotFoundError, ValueError, TypeError):
             return None
 
@@ -262,14 +237,14 @@ class Preparer:
         rec = self.current()
         return bool(self.procs()) or (rec is not None and procs.alive(rec.wrapper_pid, rec.wrapper_start))
 
-    def card_file(self, base: str | None = None) -> Path:
-        return self.paths.cache(base or self.base()) / "prepare-card.txt"
+    def card_file(self) -> Path:
+        return self.cache / "prepare-card.txt"
 
-    def prepared_for(self, base: str | None = None) -> str:
+    def prepared_for(self) -> str:
         """The card (NATIV64_GPU) of the base's last prepare the launcher saw end well; with no
         record, NVIDIA's (every prepare before the Graphics card setting was for it)."""
         try:
-            return self.card_file(base).read_text(encoding="utf-8").strip() or self.paths.card_name("nvidia")
+            return self.card_file().read_text(encoding="utf-8").strip() or self.paths.card_name("nvidia")
         except OSError:
             return self.paths.card_name("nvidia")
 
@@ -277,7 +252,7 @@ class Preparer:
         """Writes the card record of the last prepare this launcher started, once it has ended
         with everything done and written its stamp."""
         rec = self.current()
-        if rec is None or not rec.card or self._settled == rec.started:
+        if rec is None or rec.base != "larp" or not rec.card or self._settled == rec.started:
             return
         if procs.alive(rec.wrapper_pid, rec.wrapper_start):
             return
@@ -285,11 +260,11 @@ class Preparer:
         if read_progress(Path(rec.log)).exit != DONE:
             return
         try:
-            if (self.paths.cache(rec.base) / "prepare-stamp.txt").stat().st_mtime < rec.started - 1:
+            if self.stamp.stat().st_mtime < rec.started - 1:
                 return  # no stamp of this prepare
         except FileNotFoundError:
             return
-        path = self.card_file(rec.base)
+        path = self.card_file()
         try:
             if path.read_text(encoding="utf-8").strip() == rec.card:
                 return
@@ -309,22 +284,19 @@ class Preparer:
 
     def unprepared(self) -> bool:
         self.settle()
-        base = self.base()
         card = self.card()
-        return unprepared(self.binary(base), read_stamp(self.paths.cache(base) / "prepare-stamp.txt"), card,
-                          self.prepared_for(base) if card else None)
+        return unprepared(self.paths.larp_binary, read_stamp(self.stamp), card,
+                          self.prepared_for() if card else None)
 
     def other_card(self) -> bool:
-        """Whether the chosen engine's last prepare was for another card than the run's."""
+        """Whether the last prepare was for another card than the run's."""
         self.settle()
         card = self.card()
         stamp = read_stamp(self.stamp)
         return bool(card and stamp) and (other_card(stamp, card) or self.prepared_for() != card)
 
-    def start(self, composed: Composed, pipelines: str = "used", base_env: dict | None = None,
+    def start(self, composed: Composed, *, base_env: dict | None = None,
               run_up: bool = False) -> PrepareRecord:
-        if pipelines not in PIPELINES:
-            raise PrepareError(f"--pipelines {pipelines}: one of {', '.join(PIPELINES)}")
         if run_up:
             raise PrepareError("a run is up: prepare once it has ended")
         if self.running():
@@ -338,8 +310,7 @@ class Preparer:
             # run-native.sh's default: the shader cache's key holds the card (the larp base's
             # by its vendor), so the prepare must name the card the run will.
             env["NATIV64_GPU"] = RUN_NATIVE_GPU
-        base = self.base()
-        program = self.command or [env.get("NATIV64_RUN") or str(self.binary())]
+        program = self.command or [env.get("NATIV64_RUN") or str(self.paths.larp_binary)]
         if self.command is None and not os.access(program[0], os.X_OK):
             raise PrepareError(f"no play binary at {program[0]}")
         self.paths.own_state.mkdir(parents=True, exist_ok=True)
@@ -349,13 +320,13 @@ class Preparer:
             os.replace(log, log.with_name(log.name + ".1"))
         make_driver_cache(env)
         wrapper = subprocess.Popen(
-            ["bash", "-c", WRAPPER, "nativ64-prepare", str(log), *program, "--prepare", "--pipelines", pipelines],
+            ["bash", "-c", WRAPPER, "nativ64-prepare", str(log), *program, "--prepare"],
             cwd=self.paths.game if self.paths.game.is_dir() else None, env=env, start_new_session=True,
             close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._children.append(wrapper)
         info = procs.read(wrapper.pid)
-        rec = PrepareRecord(wrapper.pid, info.start if info else 0, time.time(), pipelines, str(log),
-                            env["NATIV64_GPU"], base)
+        rec = PrepareRecord(wrapper.pid, info.start if info else 0, time.time(), str(log),
+                            env["NATIV64_GPU"])
         self.current_file.write_text(json.dumps(asdict(rec)) + "\n", encoding="utf-8")
         return rec
 

@@ -6,6 +6,7 @@ import os
 import re
 from pathlib import Path
 
+from . import DISPLAY_NAME
 from .paths import LAUNCHER_DIR, Paths
 
 NAME = "nativ64-launcher.desktop"
@@ -23,7 +24,7 @@ def text(script: Path) -> str:
         "[Desktop Entry]",
         "Type=Application",
         "Version=1.5",
-        "Name=nativ64 launcher",
+        f"Name={DISPLAY_NAME}",
         "Comment=Pick settings and start the native Linux port",
         f"Exec={_exec_arg(str(script))}",
         f"Path={_exec_arg(str(script.parent))}",

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+once_cell = "1"
 blake3.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
@@ -17,7 +18,7 @@ anyhow.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_Graphics_Direct3D",
@@ -29,6 +30,7 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -40,6 +42,8 @@ cc = "1"
 larp-shader = { workspace = true, features = ["host"] }
 
 [features]
+# Read-only observation of mip publication for the HLE queue-close tests.
+mip-test-probes = []
 default = ["linux-dxgi-forward"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = ["win32-linux/diagnostics"]
@@ -56,6 +60,7 @@ workspace = true
 # Linux against native vkd3d-proton (`--cfg larp_linux_d3d12`, set by the
 # checkout's `linux-native.toml`): the Win32 functions the host path calls.
 [target.'cfg(larp_linux_d3d12)'.dependencies]
+ash = "0.38"
 win32-linux = { path = "../win32-linux", default-features = false }
 
 # The windowless device tests (`src/gputest.rs`): the DXGI that nativ64-larp links, in a test

@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -145,18 +145,20 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    pressure: bool,
+    placed: Option<Arc<AtomicU64>>,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, pressure: false, placed: None });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn look() -> MutexGuard<'static, Look> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return l;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -164,20 +166,55 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
-    l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.heaps = resident_heaps();
+    l.placed = None;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    // Refuse new holds while reclaiming to the low watermark.
+    let desired = pressure_request(l.figures, l.pressure);
+    l.pressure = desired != 0;
+    crate::hold::set_pressure(l.pressure);
+    // Credit outstanding releases once per budget sample. Both holds draw
+    // from one relief request, rather than each flushing for the same bytes.
+    let pending = crate::heaphold::retiring_bytes() + crate::hold::retiring_bytes();
+    RELIEF.store(desired.saturating_sub(pending), Relaxed);
+    l
+}
+
+/// Whether the card's use plus the reserve is past the target: what the
+/// kept mip textures are dropped for (`crate::mips` `Store::trim`), and
+/// what lets go of the released textures held (`crate::hold`). No figures:
+/// no.
+pub(crate) fn pressed(figures: Option<Figures>) -> bool {
+    figures.is_some_and(|f| f.used.saturating_add(f.reserve()) > f.target())
+}
+
+fn pressure_request(figures: Option<Figures>, active: bool) -> u64 {
+    let Some(f) = figures else { return 0 };
+    if !active && !pressed(figures) { return 0; }
+    let low = f.target() - f.target() / 16;
+    f.used.saturating_add(f.reserve()).saturating_sub(low)
+}
+
+static RELIEF: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn relief() -> u64 { RELIEF.load(Relaxed) }
+pub(crate) fn relieving(bytes: u64) {
+    if bytes != 0 {
+        let _ = RELIEF.fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(bytes)));
+    }
+}
+
+fn resident_heaps() -> u64 {
+    crate::heaphold::resident_bytes(crate::texheap::bytes().map_or(0, |[heaps, _]| heaps))
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -228,9 +265,10 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let (figures, at_look) = { let l = look(); (l.figures, l.heaps) };
+    let Some(f) = figures else { return true };
+    let grown = resident_heaps().saturating_sub(at_look);
+    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -239,13 +277,42 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+fn may_place(bytes: u64) -> Option<Placement> {
+    let mut l = look();
+    let Some(f) = l.figures else { return Some(Placement(None, bytes)) };
+    let epoch = l.placed.get_or_insert_with(Default::default);
+    reserve_placement(epoch, f.used, f.budget / 10 * 8, bytes)
+        .then(|| Placement(Some(epoch.clone()), bytes))
+}
+
+/// The counter belongs to one sample. A failure after a new sample can
+/// only refund the old counter, never a successful newer allocation.
+struct Placement(Option<Arc<AtomicU64>>, u64);
+impl Drop for Placement {
+    fn drop(&mut self) {
+        if let Some(epoch) = &self.0 { epoch.fetch_sub(self.1, Relaxed); }
     }
-    may
+}
+
+impl Placement {
+    fn allocate<T>(mut self, local: &AtomicU64, cap: u64, refused: impl FnOnce(), make: impl FnOnce() -> Option<T>) -> Option<T> {
+        if !reserve_placement(local, 0, cap, self.1) { refused(); return None; }
+        let made = make();
+        if made.is_some() { self.0 = None; } else { local.fetch_sub(self.1, Relaxed); }
+        made
+    }
+}
+
+pub(crate) fn place<T>(bytes: u64, local: &AtomicU64, cap: u64, refused: impl FnOnce(), make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let Some(reservation) = may_place(bytes) else { refused(); return None; };
+    reservation.allocate(local, cap, refused, make)
+}
+
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed.fetch_update(Relaxed, Relaxed, |current| {
+        let next = current.checked_add(bytes)?;
+        (next <= limit.checked_sub(used)?).then_some(next)
+    }).is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -275,9 +342,6 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
-
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -303,6 +367,37 @@ pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
 }
 
+/// The card's bytes by class ([`CLASSES`]), from its bytes by pool `pools`,
+/// the free space of the layer's heaps `free`, the kept mip textures'
+/// bytes `kept`, the bytes of the released textures held (`crate::hold`)
+/// as streamed textures' pieces and as texture objects', and the card's use
+/// `used` (what no pool names is with the required).
+///
+/// The kept textures and the held pieces are a cache, taken out of the
+/// streamed pool they are in; the held objects are a cache taken out of the
+/// pools of texture objects (committed, or in the alias pool's heaps). Each
+/// is taken from its own pool, not from a class that holds others too (the
+/// title's streaming holds geometry as well), and the held objects by what
+/// the hold says they are, not by what was left of the pieces.
+fn by_class(pools: &[(Pool, u64)], free: u64, kept: u64, held: [u64; 2], used: u64) -> [u64; CLASSES.len()] {
+    let of = |wanted: &[Pool]| pools.iter().filter(|(p, _)| wanted.contains(p)).map(|&(_, b)| b).sum::<u64>();
+    let streamed = of(&[Pool::Streamed]);
+    let kept = kept.min(streamed);
+    let held_placed = held[0].min(streamed - kept);
+    let held_objects = held[1].min(of(&[Pool::Textures, Pool::AliasPool]));
+    let mut by = [0u64; CLASSES.len()];
+    for &(pool, bytes) in pools {
+        by[class(pool) as usize] += bytes;
+    }
+    // (Streamed is the title's streaming, the objects' pools the required.)
+    by[class(Pool::Streamed) as usize] -= kept + held_placed;
+    by[class(Pool::Textures) as usize] -= held_objects;
+    by[Class::Cache as usize] += kept + held_placed + held_objects + free;
+    let named: u64 = by.iter().sum();
+    by[Class::Required as usize] += used.saturating_sub(named);
+    by
+}
+
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
 /// `kept` bytes of kept textures and the account `a`; the counts are since
 /// the last call.
@@ -312,17 +407,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let Some(f) = figures() else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
     };
-    let mut by = [0u64; CLASSES.len()];
-    for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
-        by[class(pool) as usize] += bytes;
-    }
-    // The kept textures are the streamed pool's cache; the heaps' free
-    // space is nobody's.
-    let kept = kept.min(by[Class::TitleDemand as usize]);
-    by[Class::TitleDemand as usize] -= kept;
-    by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
-    let named: u64 = by.iter().sum();
-    by[Class::Required as usize] += f.used.saturating_sub(named);
+    let [held_n, held, held_placed] = crate::hold::held();
+    // The streamed textures' heaps the allocator let go and the layer holds
+    // (`crate::heaphold`) are in no pool: free space of a cache, as the
+    // layer's heaps' own.
+    let held_heaps = crate::heaphold::held_bytes(crate::texheap::bytes().map_or(0, |[heaps, _]| heaps));
+    let by = by_class(
+        &a.largest(crate::hostmem::Place::Card),
+        a.free[crate::hostmem::Place::Card as usize] + held_heaps,
+        kept,
+        [held_placed, held.saturating_sub(held_placed)],
+        f.used,
+    );
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
@@ -333,14 +429,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         is with the required; the cache has {held_n} released textures held, {} MB, and {} MB of heaps let go by the \
+         allocator held){heaps}; since the last line: {} of \
+         {} looks over the target, {} kept textures dropped for it ({} MB), {} textures placed in a heap made past it, {} \
+         given a heap of their own; of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        mb(held),
+        mb(held_heaps),
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
@@ -351,4 +450,109 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Class, Figures, Pool, by_class, pressed};
+
+    const MB: u64 = 1 << 20;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    /// The released textures held (`crate::hold`) go, and none is held,
+    /// once the use plus the reserve passes the target: on the RTX 5090 of
+    /// the #1181 crash (a budget of 25.9 GB, 12.8 GB in use) they stay.
+    #[test]
+    fn the_hold_is_pressed_once_the_use_with_the_reserve_passes_the_target() {
+        let budget = 25_900 * MB;
+        let f = figures(budget, 0).unwrap();
+        assert!(!pressed(figures(budget, 12_800 * MB)));
+        let edge = f.target() - f.reserve();
+        assert!(!pressed(figures(budget, edge)), "at the target with the reserve");
+        assert!(pressed(figures(budget, edge + 1)));
+        assert!(!pressed(None), "no figures: nothing is said");
+        // An 8 GB card with 7 GB in use.
+        assert!(pressed(figures(7_600 * MB, 7_000 * MB)));
+    }
+
+    #[test]
+    fn pressure_relief_has_separate_entry_and_exit_thresholds() {
+        let budget = 8192 * MB;
+        let f = figures(budget, 0).unwrap();
+        let high = f.target() - f.reserve();
+        let low = high - f.target() / 16;
+        let request = |used, active| super::pressure_request(figures(budget, used), active);
+        assert_eq!(request(high, false), 0);
+        assert_eq!(request(high + 1, false), high + 1 - low);
+        assert_eq!(request(low + MB, true), MB);
+        assert_eq!(request(low, true), 0);
+    }
+
+    /// The held textures are taken from the pools they are in: pieces from
+    /// the streamed pool (not from geometry, in the same class), objects
+    /// from the texture objects' pools by the hold's own split (not by what
+    /// was left of the pieces), so no other pool's bytes are called a cache.
+    #[test]
+    fn held_textures_are_a_cache_taken_from_their_own_pools() {
+        let pools = [(Pool::Streamed, 100 * MB), (Pool::Geometry, 500 * MB), (Pool::Textures, 300 * MB), (Pool::Copies, 50 * MB)];
+        let used = 1_000 * MB;
+        // 40 MB kept, 80 MB of pieces and 30 MB of objects held: of the
+        // pieces only the 60 MB the streamed pool has left are its.
+        let by = by_class(&pools, 0, 40 * MB, [80 * MB, 30 * MB], used);
+        assert_eq!(by[Class::Cache as usize], (40 + 60 + 30) * MB);
+        assert_eq!(by[Class::TitleDemand as usize], 500 * MB, "geometry is all the streaming left");
+        assert_eq!(by[Class::Required as usize], (300 - 30 + 50) * MB, "the objects' pool less the held, and what no pool names");
+        assert_eq!(by[Class::Placeable as usize], 50 * MB);
+        assert_eq!(by.iter().sum::<u64>(), used);
+        // Objects held past what the objects' pools hold are not taken from
+        // another pool of the required class.
+        let pools = [(Pool::Textures, 10 * MB), (Pool::FedHeap, 200 * MB)];
+        let by = by_class(&pools, 0, 0, [0, 50 * MB], 210 * MB);
+        assert_eq!(by[Class::Cache as usize], 10 * MB);
+        assert_eq!(by[Class::Required as usize], 200 * MB);
+    }
+}
+
+#[cfg(test)]
+mod placement_budget_tests {
+    use super::*;
+
+    #[test]
+    fn failed_placements_refund_both_limits_in_the_original_epoch() {
+        let old = Arc::new(AtomicU64::new(0));
+        let new = Arc::new(AtomicU64::new(0));
+        let local = AtomicU64::new(0);
+        let reserve = |epoch: &Arc<AtomicU64>| {
+            assert!(reserve_placement(epoch, 0, 20, 10));
+            Placement(Some(epoch.clone()), 10)
+        };
+        assert_eq!(reserve(&old).allocate(&local, 9, || (), || Some(())), None);
+        assert_eq!((old.load(Relaxed), local.load(Relaxed)), (0, 0));
+        assert_eq!(reserve(&old).allocate(&local, 20, || panic!(), || {
+            reserve(&new).allocate(&local, 20, || panic!(), || Some(())).unwrap();
+            None::<()>
+        }), None);
+        assert_eq!((old.load(Relaxed), new.load(Relaxed), local.load(Relaxed)), (0, 10, 10));
+    }
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                barrier.wait();
+                reserve_placement(&placed, 16, 24, 8)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
+    }
 }

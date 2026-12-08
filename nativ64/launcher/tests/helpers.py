@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import random
-import shutil
 import string
 import sys
 import tempfile
@@ -89,12 +88,8 @@ class TempHome(unittest.TestCase):
         return game
 
     def fake_repo(self) -> Path:
-        """A launcher checkout of its own, with the played set, so no real binary is found."""
+        """A launcher checkout of its own, so no real binary is found."""
         repo = self.root / "checkout" / "nativ64"
-        played = repo / "crates" / "nativ64-victory" / "played-set.env"
-        if not played.exists():
-            played.parent.mkdir(parents=True)
-            shutil.copy(paths_mod.REPO_DIR / "crates" / "nativ64-victory" / "played-set.env", played)
         self.paths.repo = repo
         return repo
 
@@ -124,6 +119,15 @@ class TempHome(unittest.TestCase):
         self.runners.append(runner)
         # (A prepare of a name of its own: a real prepare on this computer is not the test's.)
         return Core(self.paths, runner=runner, preparer=Preparer(self.paths, process_name="fkp-" + name[6:])), name
+
+
+def close_window(window) -> None:
+    """Destroy the window and its polling timers before the fixture removes its files."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    window.close()
+    window.deleteLater()
+    # These tests pump events without exec(), so deferred deletes need explicit delivery.
+    QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
 
 def wait_for(pred, timeout: float = 10.0, step: float = 0.05):

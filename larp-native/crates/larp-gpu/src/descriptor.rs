@@ -66,9 +66,16 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    /// Which heap this is, of every heap made ([`SERIALS`]): a heap made
+    /// later at a destroyed one's address has another, so what a list's
+    /// state keeps of the heap it bound is not taken for the new one's.
+    serial: u64,
 }
+
+/// The heaps made so far ([`Heap::serial`]).
+static SERIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
@@ -76,6 +83,11 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Which heap this is, of every heap made: never another's, never 0.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -85,6 +97,10 @@ impl Heap {
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_owner().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn host_owner(&self) -> Option<&std::sync::Arc<host::HostHeap>> {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
@@ -102,7 +118,7 @@ impl Heap {
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
-                Some(h)
+                Some(std::sync::Arc::new(h))
             })
             .as_ref()
     }
@@ -140,13 +156,14 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(),
+        serial: SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize, u64)>> = std::sync::RwLock::new(Vec::new());
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
 /// recording thread asks at every descriptor the title writes, and a lock's
@@ -156,24 +173,41 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// list may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize, u64)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize, u64)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
     let read = Box::leak(Box::new(heaps.clone()));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
+/// Serial copied into the published directory. Reading a fill's generation
+/// needs no borrowed pointer into a heap that the title may have destroyed.
+pub(crate) fn heap_serial_at(handle: u64) -> u64 {
+    // SAFETY: published directories live for the run.
+    unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+        .and_then(|heaps| heaps.iter().find(|&&(a, b, _, _)| (a..b).contains(&handle)))
+        .map_or(0, |h| h.3)
+}
+
+#[cfg(test)]
+pub(crate) fn test_view_heap_at(start: u64) -> Box<Heap> {
+    let mut heap = test_view_heap();
+    heap.start = start;
+    shader_heaps_change(|hs| hs.push((start, heap.end(), std::ptr::from_ref(heap.as_ref()) as usize, heap.serial())));
+    heap
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
+    let &(_, _, at, _) = heaps
         .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+        .find(|&&(start, end, _, _)| (start..end).contains(&handle))?;
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -227,6 +261,17 @@ pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
 }
 
+/// Serialize the hold decision and tag clear with any last mirror of the old record.
+pub(crate) fn classify_free(handle: u64, clear: impl FnOnce(bool)) {
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.apart(index, || clear(host.made_buffer(index, handle)));
+    } else {
+        clear(false);
+    }
+}
+
 /// The title gave the view slot at `handle` back to its pool of single
 /// views (`desc_view_pool_free`), with no device call, and the first word
 /// of the slot's record, where our tag is, was cleared for it
@@ -240,7 +285,7 @@ pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.buffer_slot_freed(index);
+        host.buffer_slot_freed(index, !crate::slotfree::buffer_held(handle));
     }
 }
 
@@ -256,10 +301,10 @@ pub fn view_slot_freed(handle: u64) {
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
 /// here, so in other slots, and the old targets' memory stayed.
-pub(crate) fn view_slot_returning(handle: u64) {
+pub(crate) fn view_slot_returning(handle: u64, held_buffer: bool) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
+        && (held_buffer || host.keeps(index))
     {
         mirror_now(handle);
     }
@@ -310,12 +355,16 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// `heap`, if that heap still exists and its host heap is the one the slots
+/// were taken from (`generation`, `host::HostHeap::generation`): a heap
+/// made later at a destroyed one's address is not given slots it did not
+/// hand out.
+pub(crate) fn release_dynamic(heap: usize, generation: u64, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if heaps.iter().any(|&(_, _, h, _)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && host.generation() == generation
     {
         host.release(first, n);
     }
@@ -324,7 +373,13 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h, _)| h != at));
+        // Both caches are keyed by the HostHeap's address, which a later
+        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        if let Some(Some(host)) = self.host.get() {
+            crate::draw::forget_heap(host);
+            crate::memory::forget_heap(host);
+        }
     }
 }
 
@@ -456,6 +511,12 @@ pub(crate) enum View {
 }
 
 impl View {
+    /// Whether it is a sampler's record: a view heap's slot refuses one
+    /// (`host::make_view`).
+    pub(crate) fn is_sampler(&self) -> bool {
+        matches!(self, View::Sampler(_) | View::ConsoleSampler(_))
+    }
+
     /// Whether the view reads buffer memory (constant buffers, buffer views
     /// of resources or of memory): such views get host slots only for
     /// draws. So does an unordered-access view of a texture the title
@@ -1248,6 +1309,15 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
+///
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1258,7 +1328,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
@@ -1836,10 +1906,11 @@ pub(crate) extern "win64" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        serial: SERIALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        shader_heaps_change(|heaps| heaps.push((start, start + size, at, heap.serial())));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
