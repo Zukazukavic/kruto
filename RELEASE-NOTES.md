@@ -23,7 +23,10 @@ Frame-rate cap offers 30, 40, 60, 120 and
 
 Resolution now sets the swap chain size as well as the scene output. Upscaler offers Off
 (the game's own upscaler), DLSS through NGX on NVIDIA RTX cards, or FidelityFX FSR 3.1.6
-on any vendor's card. Both native upscalers are experimental.
+on any vendor's card. Both native upscalers are experimental and can run slower than the
+game's own upscaler, which renders at the same two thirds of each dimension as the Quality
+presets. On the RTX 5090, 4K with the game's upscaler ran faster than 4K with DLSS Quality.
+Start with the plain presets.
 With either one, select MVFG and a multiplier to generate frames from the game's motion vectors.
 
 ### Changes from upstream larp

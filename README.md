@@ -67,7 +67,12 @@ with a 60 fps cap. The RTX 5090 runs at 1080p and 1440p used the build from just
   level, the weather, the clock, money and a handful of vehicles. It is off by default.
 - Larp is the only renderer. The launcher includes twelve [hardware presets](#choosing-settings-for-your-hardware)
   and a `diagnostics` profile. The Help tab opens the guide.
-- DLSS and FSR are experimental. Some HUD elements keep their original resolution.
+- DLSS and FSR are experimental and can run slower than the game's own upscaler. The plain
+  presets and the 1440p and 4K DLSS and FSR presets all render at two thirds of each output
+  dimension, and DLSS and FSR then spend extra GPU time on their own pass. On the RTX 5090,
+  4K with the game's upscaler ran faster than 4K with DLSS Quality. On the RX 9070 XT, 1440p
+  with and without FSR came out within 1 fps of each other. Some HUD elements keep their
+  original resolution.
 - With DLSS or FSR selected, choose MVFG and a multiplier to generate frames from motion
   vectors. This does not change the simulation rate. MVFG is separate from Smooth Motion.
 
@@ -228,6 +233,10 @@ switch defaults. The plain presets leave Upscaler off, so the game renders at tw
 each output dimension and upscales the result.
 The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. All NVIDIA
 presets enable the driver's Smooth Motion. The AMD presets leave it off.
+
+Start with the plain preset for your card and screen. DLSS and FSR are experimental and can
+cost frames instead of adding them. Switch to a DLSS or FSR preset if it looks better to you,
+and go back if the frame rate drops.
 
 DLSS needs an NVIDIA RTX card. FSR 3.1 works on any card. With either one, Upscaler render
 scale sets the fraction of each output dimension to draw. Larp rounds the result to a
