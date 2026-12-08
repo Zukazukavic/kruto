@@ -79,7 +79,8 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 - PipeWire or PulseAudio.
 - Python 3.11 or newer for the launcher, and PySide6 for its window. The command line works
   without PySide6.
-- RAM: plan for 32 GB or more. Nobody has measured the minimum.
+- 16 GB of graphics memory and 32 GB of RAM or more. See
+  [Graphics memory and RAM](#graphics-memory-and-ram).
 
 ## Use the release
 
@@ -244,8 +245,30 @@ priorities. Frame captures and the refresh check stay off.
 | `LARP_HOLD_HEAPS_S=600` | Keeps empty streamed texture heaps mapped for up to 600 seconds so late reads don't hit unmapped memory. |
 | `LARP_QUAD_VARIANT_STRICT=1` | Skips a draw if its quad mask variant isn't ready rather than drawing it unmasked. |
 
-`NATIV64_MEMORY_MAX` caps a run at 48 GB by default. With less RAM, remove `LARP_KEEP_ALL=1`
-from Extra variables. Expect more hitches the first time the game uses a pipeline.
+### Graphics memory and RAM
+
+These numbers are peaks from play runs on the two tested cards. Larp keeps texture memory up
+to a target just under the driver's budget, so the amount it uses grows with the card.
+
+| Card memory | What the runs used | Advice |
+| --- | --- | --- |
+| 32 GB (RTX 5090) | 13 to 17.5 GB at 1080p, 1440p and 4K | Any preset |
+| 16 GB (RX 9070 XT) | 14.8 GB at 1440p with FSR, no fault in 14 minutes | 1080p or 1440p, or 4K with FSR or DLSS |
+| 16 GB (RX 9070 XT) | 14.5 GB at 4K without FSR, GPU fault after 10 minutes | Avoid `AMD 4K` on a 16 GB card |
+| Less than 16 GB | Not tested | Start with a 1080p preset |
+
+When the card runs short, larp drops the holds that protect textures the game has released
+but may still read. That's the likely cause of the 4K fault. On a 16 GB AMD card, use
+`AMD 4K FSR` or a 1440p preset instead of `AMD 4K`.
+
+With the presets' `LARP_KEEP_ALL=1`, the game process used 13 to 22 GB of RAM in most runs
+and up to 31 GB in long ones. `NATIV64_MEMORY_MAX` caps a run at 48 GB by default.
+
+- 64 GB of RAM: use the presets as they are.
+- 32 GB: remove `LARP_KEEP_ALL=1` from Extra variables. That saves about 11 GB. Expect more
+  hitches the first time the game uses a pipeline. Not tested.
+- Less than 32 GB: not tested.
+
 Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
 extra line, remove it before changing the cap.
 
@@ -260,6 +283,8 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 ## Known issues
 
 - Some hitches remain when the title meets a pipeline for the first time.
+- `AMD 4K` (4K without FSR) crashed with a GPU fault after 10 minutes on the 16 GB RX 9070 XT,
+  when graphics memory ran short. Use `AMD 4K FSR` or 1440p on 16 GB cards.
 - Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
   smaller amounts of RAM and other distributions may have problems.
 

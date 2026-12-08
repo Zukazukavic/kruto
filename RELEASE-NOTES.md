@@ -58,4 +58,7 @@ With either one, select MVFG and a multiplier to generate frames from the game's
   shaders ahead of time.
 - Some hitches remain when the title meets a pipeline for the first time.
 - Keeping every pipeline in memory costs about 11 GB of RAM.
+- `AMD 4K` (4K without FSR) crashed with a GPU fault after 10 minutes on the 16 GB RX 9070 XT
+  when graphics memory ran short. `AMD 1440p FSR` ran 14 minutes without one. Use FSR or
+  1440p on 16 GB AMD cards. The README lists memory advice for each setting.
 - Only the two cards above have been tried.
