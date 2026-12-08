@@ -6,6 +6,13 @@ This repository does not hold game files and it does not explain how to get or d
 
 The port has been tested on one machine with two graphics cards (see [Tested on](#tested-on)).
 
+Jump to:
+
+- [Use the release](#use-the-release) or [build from source](#build-from-source)
+- [Point it at your game files](#point-it-at-your-game-files)
+- [Choose settings for your hardware](#choosing-settings-for-your-hardware)
+- [Known issues](#known-issues)
+
 ## How it works
 
 ```mermaid
