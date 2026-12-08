@@ -52,13 +52,13 @@ Frame rates from the most recent play runs:
 | --- | --- | --- | --- |
 | RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
 | RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
-| RTX 5090 | 3840x2160 | DLSS Quality | 31 |
+| RTX 5090 | 3840x2160 | DLSS Quality | 32 |
 | RX 9070 XT | 2560x1440 | the game's | 51 |
 | RX 9070 XT | 2560x1440 | FSR Quality | 50 |
 | RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see [Known issues](#known-issues)) |
 
 Each figure is the median of larp's 5-second frame-rate samples once the world was drawing,
-with a 60 fps cap. The RTX 5090 runs used the build from just before this release.
+with a 60 fps cap. The RTX 5090 runs at 1080p and 1440p used the build from just before this release.
 
 - larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
   memory in the top left corner. The built-in profiles leave it off. Press F9 to show it.
