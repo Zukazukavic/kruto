@@ -4,6 +4,24 @@
 
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
+/// UTF-16 only when marked; otherwise read UTF-8 lossily so a damaged
+/// comment cannot hide the settings beside it. `File::parse` skips a UTF-8 BOM.
+pub(super) fn decode(bytes: &[u8]) -> String {
+    let (body, unit): (&[u8], fn([u8; 2]) -> u16) = match bytes {
+        [0xff, 0xfe, rest @ ..] => (rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => (rest, u16::from_be_bytes),
+        _ => return String::from_utf8_lossy(bytes).into_owned(),
+    };
+    let (pairs, tail) = body.as_chunks::<2>();
+    let mut text: String = char::decode_utf16(pairs.iter().copied().map(unit))
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    if !tail.is_empty() {
+        text.push(char::REPLACEMENT_CHARACTER);
+    }
+    text
+}
+
 pub(super) struct File {
     lines: Vec<String>,
 }
@@ -50,6 +68,14 @@ impl File {
         File {
             lines: text.trim_start_matches('\u{FEFF}').lines().map(str::to_owned).collect(),
         }
+    }
+
+    /// One-based locations, including comments: a menu save will keep the
+    /// replacement character even when the affected line is not a setting.
+    pub(super) fn damaged_lines(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lines.iter().enumerate().filter_map(|(i, line)| {
+            line.contains(char::REPLACEMENT_CHARACTER).then_some(i + 1)
+        })
     }
 
     /// Lines that are not entries, comments, blank or a section header.
@@ -215,6 +241,30 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_locations_include_comments_keys_and_values() {
+        let file = File::parse(&decode(b"[picture]\n; caf\xe9\nreflex = on\nf\xffo = 0\nx = \xff\xff\n"));
+        assert_eq!(file.damaged_lines().collect::<Vec<_>>(), [2, 4, 5]);
+    }
+
+    #[test]
+    fn settings_decode_utf16_in_both_byte_orders_and_keep_valid_utf8_lines() {
+        let text = "upscaler = fsr\r\n; 日本語🎵\r\n";
+        for (bom, encode) in [
+            ([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xfe, 0xff], u16::to_be_bytes),
+        ] {
+            let mut bytes = bom.to_vec();
+            bytes.extend(text.encode_utf16().flat_map(encode));
+            assert_eq!(decode(&bytes), text);
+            bytes.push(0x10);
+            assert_eq!(decode(&bytes), format!("{text}\u{FFFD}"));
+        }
+        let file = File::parse(&decode(b"; caf\xe9\nreflex = on\n"));
+        assert_eq!(file.entries().next().unwrap().value, "on");
+        assert!(file.text().contains("; caf\u{FFFD}"));
+    }
 
     #[test]
     fn a_byte_order_mark_does_not_hide_the_first_line() {

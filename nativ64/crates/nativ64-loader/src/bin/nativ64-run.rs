@@ -129,7 +129,12 @@ fn main() -> ExitCode {
         nativ64_loader::fault::set_timeout(timeout);
         // After nativ64's fault handlers: the renderer's go on top and chain to them.
         nativ64_larp::install();
-        return match img.run_main() {
+        // SAFETY: this is the image verified by the settings provider. It
+        // remains mapped until both run_main and the LOD fallback return.
+        let result = unsafe {
+            nativ64_larp::hle::settings::with_world_lod(img.base() as usize, || img.run_main())
+        };
+        return match result {
             Ok(code) => ExitCode::from(code as u8),
             Err(e) => {
                 eprintln!("nativ64-run: {path}: {e}");

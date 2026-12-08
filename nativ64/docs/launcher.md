@@ -229,25 +229,27 @@ launcher checks it too.
 Under "vkd3d-proton fault report", "Fault, no descriptor heap" keeps vkd3d-proton on its
 older descriptor path. On radv, the newer path deforms the characters' mouths (run kHqDK7),
 and on NVIDIA it drew red lines where floor and wing textures meet (runs oD0HWn, IbIdJt). All
-six play profiles set it. On the older path the stock builds take at most 1,000,000 views in a
+twelve play profiles set it, even with Upscaler Off. On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
 `prefix-v32-bigheap` take 2^22 views.
 
 ## Built-in profiles
 
-For play, load the profile for your card and output resolution:
+Choose your card and output size. A name without a DLSS or FSR suffix leaves Upscaler
+at Off: the title uses its own upscaler unless you override it in the environment.
+The plain profiles set neither render scale nor sharpening.
 
-| NVIDIA | AMD | Render scale | Window |
+| Output | Title's upscaler | DLSS or FSR | DLSS or FSR render size |
 | --- | --- | --- | --- |
-| NVIDIA 1080p DLSS | AMD 1080p FSR | Native, 1920x1072 to 1920x1080 on the 16-pixel grid | Fullscreen |
-| NVIDIA 1440p DLSS | AMD 1440p FSR | Quality, 1712x960 to 2560x1440 | Fullscreen |
-| NVIDIA 4K DLSS | AMD 4K FSR | Quality, 2560x1440 to 3840x2160 | Fullscreen |
+| 1920x1080 | NVIDIA 1080p, AMD 1080p | NVIDIA 1080p DLSS, AMD 1080p FSR | Native, 1920x1072 on the 16-pixel grid |
+| 2560x1440 | NVIDIA 1440p, AMD 1440p | NVIDIA 1440p DLSS, AMD 1440p FSR | Quality, 1712x960 |
+| 3840x2160 | NVIDIA 4K, AMD 4K | NVIDIA 4K DLSS, AMD 4K FSR | Quality, 2560x1440 |
 
-All six profiles set a 60 fps cap and use the same audio settings. AMD selects Mesa
+All twelve open fullscreen with a 60 fps cap and the same audio settings. AMD selects Mesa
 and its shader cache. NVIDIA selects the NVIDIA driver cache and enables Smooth Motion.
-Sharpening, the DLSS model and frame generation keep their defaults. None of the six
-has been played. The scale choices come from a CPU-bound 1080p run on the RTX 5090.
-At about 50 fps, the GPU needed only 2 ms per frame.
+Sharpening, the DLSS model and frame generation keep their defaults. None of the twelve
+has been played. The DLSS and FSR scale choices come from a CPU-bound 1080p run on the
+RTX 5090. At about 50 fps, the GPU needed only 2 ms per frame.
 
 The "diagnostics" profile starts from the defaults and enables larp
 debug logs and vkd3d-proton fault breadcrumbs. Select the card after loading it. The

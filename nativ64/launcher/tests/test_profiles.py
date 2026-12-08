@@ -21,16 +21,17 @@ from nativ64_launcher.settings import PROFILES, Presets, check_profiles, load_pr
 
 RUN = "/RUN-DIR"
 CARD = compose.CARD_ID
-UPSCALED = {
-    f"{card} {label} {provider}": (card, resolution, provider.lower(), scale)
+PLAY_PROFILES = {
+    f"{card} {label}{suffix}": (card, resolution, provider.lower() if suffix else None, scale if suffix else None)
     for card, provider in (("NVIDIA", "DLSS"), ("AMD", "FSR"))
+    for suffix in ("", f" {provider}")
     for label, resolution, scale in (("1080p", "1920x1080", "1"),
                                      ("1440p", "2560x1440", "0.6666667"),
                                      ("4K", "3840x2160", "0.6666667"))
 }
-PROFILES_IN_ORDER = ["diagnostics", *UPSCALED]
+PROFILES_IN_ORDER = ["diagnostics", *PLAY_PROFILES]
 PROFILE_CARDS = {"diagnostics": "NVIDIA",
-                 **{name: card for name, (card, *_) in UPSCALED.items()}}
+                 **{name: card for name, (card, *_) in PLAY_PROFILES.items()}}
 CARDS = {"NVIDIA": ("nvidia", "RTX 5090"), "AMD": ("amd", "RX 9070")}
 LARP_EXTRAS = ["LARP_KEEP_ALL=1",
                "LARP_NULL_RETURNED_SLOTS=1", "LARP_HOLD_RELEASED_S=60", "LARP_HOLD_HEAPS_S=600",
@@ -63,7 +64,7 @@ class TheFile(unittest.TestCase):
 
     def test_each_play_profile_says_it_has_not_run(self):
         profiles = load_profiles()
-        for name in UPSCALED:
+        for name in PLAY_PROFILES:
             self.assertIn("Not yet played", profiles[name].about, name)
 
     def test_each_value_or_group_has_a_comment_line_above_it(self):
@@ -86,23 +87,6 @@ class TheFile(unittest.TestCase):
     def test_no_value_rests_on_a_guess(self):
         body = PROFILES.read_text().split("\n[[profile]]\n", 1)[1]
         self.assertNotIn("guess", body)
-
-    def test_play_settings_and_diagnostics(self):
-        profiles = load_profiles()
-        common = {"NATIV64_CONSOLE_MODE": "series-x", "NATIV64_APU_MAP_ONE_ARG": "1",
-                  "NATIV64_XAPU_WORKER": "1", "NATIV64_THREAD_PRIORITY": "1", "captures": "off",
-                  "VICTORY_REFRESH_CHECK": "0", "LARP_FRAME_RATE": "60", "VKD3D_CONFIG": "fault,no_descriptor_heap",
-                  "NATIV64_WINDOW": "fullscreen", "NATIV64_WINDOW_SIZE": ""}
-        for name, (card, resolution, provider, scale) in UPSCALED.items():
-            with self.subTest(name=name):
-                expected = common | {CARD: card.lower(), "LARP_RESOLUTION": resolution,
-                                     "LARP_UPSCALER": provider, "LARP_UPSCALER_SCALE": scale}
-                if card == "NVIDIA":
-                    expected["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
-                self.assertEqual(profiles[name].values, expected)
-                self.assertEqual(profiles[name].extra.split(), LARP_EXTRAS)
-        self.assertEqual(profiles["diagnostics"].values, {CARD: "nvidia", "VKD3D_CONFIG": "fault,breadcrumbs"})
-        self.assertEqual(profiles["diagnostics"].extra, "LARP_LOG=debug")
 
     def test_no_wave_rdna_card_memory_or_radv_variable_on_amd(self):
         for name, x in load_profiles().items():
@@ -192,11 +176,29 @@ class InTheList(TempHome):
         super().setUp()
         self.with_xdg()
 
+    def test_play_settings_and_diagnostics(self):
+        profiles = Core(self.paths).presets.all()
+        common = {"NATIV64_CONSOLE_MODE": "series-x", "NATIV64_APU_MAP_ONE_ARG": "1",
+                  "NATIV64_XAPU_WORKER": "1", "NATIV64_THREAD_PRIORITY": "1", "captures": "off",
+                  "VICTORY_REFRESH_CHECK": "0", "LARP_FRAME_RATE": "60", "VKD3D_CONFIG": "fault,no_descriptor_heap",
+                  "NATIV64_WINDOW": "fullscreen", "NATIV64_WINDOW_SIZE": ""}
+        for name, (card, resolution, provider, scale) in PLAY_PROFILES.items():
+            with self.subTest(name=name):
+                expected = common | {CARD: card.lower(), "LARP_RESOLUTION": resolution}
+                if provider:
+                    expected.update(LARP_UPSCALER=provider, LARP_UPSCALER_SCALE=scale)
+                if card == "NVIDIA":
+                    expected["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
+                self.assertEqual(profiles[name]["values"], expected)
+                self.assertEqual(profiles[name]["extra"].split(), LARP_EXTRAS)
+        self.assertEqual(profiles["diagnostics"]["values"], {CARD: "nvidia", "VKD3D_CONFIG": "fault,breadcrumbs"})
+        self.assertEqual(profiles["diagnostics"]["extra"], "LARP_LOG=debug")
+
     def test_listed_with_the_users_presets_and_marked(self):
         core = Core(self.paths)
         core.presets.save("mine", core.store.snapshot())
-        self.assertEqual(core.presets.names(), sorted(["mine", *PROFILES_IN_ORDER], key=str.casefold))
-        self.assertEqual([n for n in core.presets.names() if core.presets.is_builtin(n)], sorted(PROFILES_IN_ORDER, key=str.casefold))
+        self.assertEqual(core.presets.names(), [*PROFILES_IN_ORDER, "mine"])
+        self.assertEqual([n for n in core.presets.names() if core.presets.is_builtin(n)], PROFILES_IN_ORDER)
         self.assertFalse(core.presets.is_builtin("mine"))
         self.assertEqual(set(core.presets.all()), {"mine", *PROFILES_IN_ORDER})
         self.assertEqual(list(json.loads(self.paths.presets.read_text())), ["mine"], "no built-in in the user's file")
@@ -229,15 +231,16 @@ class InTheList(TempHome):
             if card == "AMD":
                 self.assertFalse([k for k in c.set if k.startswith(("NVPRESENT_", "__GL_"))], name)
 
-    def test_upscaled_profiles_compose(self):
+    def test_play_profiles_compose(self):
         core = Core(self.paths)
-        for name, (card, resolution, provider, scale) in UPSCALED.items():
+        for name, (card, resolution, provider, scale) in PLAY_PROFILES.items():
             with self.subTest(name=name):
                 core.store.apply_snapshot(core.presets.get(name))
                 env = core.compose(RUN).environ({})
                 self.assertEqual(env["LARP_RESOLUTION"], resolution)
-                self.assertEqual(env["LARP_UPSCALER"], provider)
-                self.assertEqual(env["LARP_UPSCALER_SCALE"], scale)
+                self.assertEqual(env.get("LARP_UPSCALER"), provider)
+                self.assertEqual(env.get("LARP_UPSCALER_SCALE"), scale)
+                self.assertNotIn("LARP_SHARPENING", env)
                 self.assertEqual(env["LARP_FRAME_RATE"], "60")
                 self.assertIn("no_descriptor_heap", env["VKD3D_CONFIG"].split(","))
                 self.assertEqual(env.get("NVPRESENT_ENABLE_SMOOTH_MOTION"), "1" if card == "NVIDIA" else None)
@@ -282,7 +285,7 @@ class Cli(TempHome):
         labels.update({"AMD 1080p FSR": "yours, in place of the built-in", "Mine": "yours"})
         width = max(map(len, labels))
         self.assertEqual(out.getvalue().splitlines(),
-                         [f"{name:<{width}}  {labels[name]}" for name in sorted(labels, key=str.casefold)])
+                         [f"{name:<{width}}  {labels[name]}" for name in [*PROFILES_IN_ORDER, "Mine"]])
 
     def test_print_env_matches_play_for_each_profile(self):
         self.fake_larp_binary()
@@ -335,7 +338,7 @@ class Window(TempHome):
         self.s.preset.setCurrentIndex(self.s.preset.findData(name))
 
     def test_built_ins_are_marked_and_cannot_be_deleted(self):
-        self.assertEqual(self.items(), sorted(["Mine", *(f"{n} (built-in)" for n in PROFILES_IN_ORDER)], key=str.casefold))
+        self.assertEqual(self.items(), [*(f"{n} (built-in)" for n in PROFILES_IN_ORDER), "Mine"])
         self.pick("NVIDIA 1080p DLSS")
         self.assertTrue(self.s.load_btn.isEnabled())
         self.assertFalse(self.s.del_btn.isEnabled())

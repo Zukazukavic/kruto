@@ -21,6 +21,9 @@
 use nativ64::chad::{Processor, Processors, Shape, KIND_CONVOLUTION};
 
 mod convolve;
+mod fft;
+
+const BLOCK_SIZE: usize = 1024;
 
 pub use convolve::layout;
 
@@ -87,7 +90,7 @@ impl Processors for Victory {
         if shape.channels != 1 {
             return Err("stereo convolutions are not computed");
         }
-        if shape.frames != 0x400 {
+        if shape.frames != BLOCK_SIZE as u32 {
             return Err("only 1024-frame blocks are computed");
         }
         if response.is_empty() {

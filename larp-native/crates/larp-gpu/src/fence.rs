@@ -261,9 +261,9 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
 
     struct TestFence(This);
     // SAFETY: `Fence` synchronizes all mutable fields via atomics and `Mutex`.
@@ -282,6 +282,24 @@ mod tests {
         fn ptr(&self) -> This {
             self.0
         }
+
+        fn wait_until_blocked(&self, count: usize) {
+            let fence = fence(self.0);
+            let start = std::time::Instant::now();
+            loop {
+                let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                let blocked = waiters.iter().filter(|(_, c)| matches!(c, Completion::Blocking(_))).count();
+                drop(waiters);
+                if blocked == count {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < HANG_GUARD,
+                    "{blocked} waiters blocked after {HANG_GUARD:?}, wanted {count}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     impl Drop for TestFence {
@@ -290,15 +308,62 @@ mod tests {
         }
     }
 
-    fn wait_until_true(flag: &AtomicBool, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while !flag.load(Ordering::Acquire) {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+    /// How long a waiter may take to return once its value is reached
+    /// before the test calls it hung. Only a guard against a hang: the
+    /// first null-event wait in the process makes the host device
+    /// (`crate::host::settle_for_fence`), which a loaded runner has taken
+    /// seconds for, so no test asserts how soon a waiter returns.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
+
+    /// A thread blocked in `SetEventOnCompletion(target, NULL)`.
+    struct Waiter {
+        target: u64,
+        returned: mpsc::Receiver<HRESULT>,
+    }
+
+    impl Waiter {
+        fn spawn(f: &Arc<TestFence>, target: u64) -> Self {
+            let f = Arc::clone(f);
+            let (send, returned) = mpsc::channel();
+            std::thread::spawn(move || {
+                let hr = set_event_on_completion(f.ptr(), target, std::ptr::null_mut());
+                let _ = send.send(hr);
+            });
+            Self { target, returned }
         }
-        true
+
+        /// The call has not returned. Only meaningful once the waiter has
+        /// blocked ([`TestFence::wait_until_blocked`]): before that it
+        /// passes whatever the fence does. A fence that woke it early may
+        /// not have returned yet; [`Self::short_while`] gives it the chance.
+        fn assert_blocked(&self) {
+            assert!(
+                matches!(self.returned.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "the waiter for {} returned before the fence reached it",
+                self.target
+            );
+        }
+
+        /// The call returns S_OK; waits for it.
+        fn assert_returns_ok(&self) {
+            match self.returned.recv_timeout(HANG_GUARD) {
+                Ok(hr) => assert_eq!(hr, S_OK),
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+                    "the waiter for {} still blocked {HANG_GUARD:?} after the fence reached it",
+                    self.target
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("the waiter for {} panicked", self.target)
+                }
+            }
+        }
+
+        /// Time for a waiter woken too early to return, before
+        /// [`Self::assert_blocked`]. A fence that wakes no one early never
+        /// fails on it, however long a thread is held up.
+        fn short_while() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -311,59 +376,35 @@ mod tests {
     #[test]
     fn null_event_blocks_until_set_reaches_target_value() {
         let f = Arc::new(TestFence::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        let f_w = Arc::clone(&f);
-        let done_w = Arc::clone(&done);
-
-        let waiter = std::thread::spawn(move || {
-            let hr = set_event_on_completion(f_w.ptr(), 5, std::ptr::null_mut());
-            done_w.store(true, Ordering::Release);
-            hr
-        });
+        let waiter = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(1);
 
         // Intermediate value below target must not unblock the waiter.
         set(f.ptr(), 3);
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!done.load(Ordering::Acquire));
+        Waiter::short_while();
+        waiter.assert_blocked();
 
         set(f.ptr(), 5);
-        assert!(wait_until_true(&done, Duration::from_secs(2)));
-        assert_eq!(waiter.join().unwrap(), S_OK);
+        waiter.assert_returns_ok();
     }
 
     #[test]
     fn null_event_wakes_multiple_waiters_at_their_respective_thresholds() {
         let f = Arc::new(TestFence::new(0));
-        let done_3 = Arc::new(AtomicBool::new(false));
-        let done_5_a = Arc::new(AtomicBool::new(false));
-        let done_5_b = Arc::new(AtomicBool::new(false));
-
-        let spawn_waiter = |target: u64, flag: &Arc<AtomicBool>| {
-            let f = Arc::clone(&f);
-            let flag = Arc::clone(flag);
-            std::thread::spawn(move || {
-                let hr = set_event_on_completion(f.ptr(), target, std::ptr::null_mut());
-                flag.store(true, Ordering::Release);
-                hr
-            })
-        };
-
-        let w3 = spawn_waiter(3, &done_3);
-        let w5a = spawn_waiter(5, &done_5_a);
-        let w5b = spawn_waiter(5, &done_5_b);
+        let w3 = Waiter::spawn(&f, 3);
+        let w5a = Waiter::spawn(&f, 5);
+        let w5b = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(3);
 
         set(f.ptr(), 3);
-        assert!(wait_until_true(&done_3, Duration::from_secs(2)));
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(!done_5_a.load(Ordering::Acquire));
-        assert!(!done_5_b.load(Ordering::Acquire));
+        w3.assert_returns_ok();
+        Waiter::short_while();
+        w5a.assert_blocked();
+        w5b.assert_blocked();
 
         set(f.ptr(), 5);
-        assert!(wait_until_true(&done_5_a, Duration::from_secs(2)));
-        assert!(wait_until_true(&done_5_b, Duration::from_secs(2)));
-        assert_eq!(w3.join().unwrap(), S_OK);
-        assert_eq!(w5a.join().unwrap(), S_OK);
-        assert_eq!(w5b.join().unwrap(), S_OK);
+        w5a.assert_returns_ok();
+        w5b.assert_returns_ok();
     }
 
     #[test]

@@ -117,12 +117,68 @@ pub mod modules {
 mod tests {
     use super::settings;
 
+    // load() replaces the process-wide settings. Do not overlap manager fixtures.
+    static MANAGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn world_lod_follows_apply_on_idle_frames_and_without_a_condition_hook() {
+        use std::{
+            sync::atomic::{AtomicU32, Ordering::Relaxed},
+            time::{Duration, Instant},
+        };
+        let _lock = MANAGER.lock().unwrap();
+        let path = std::env::temp_dir().join(format!("nativ64-world-lod-{}.ini", std::process::id()));
+        let table = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3)
+            .unwrap()
+            .settings
+            .as_ref()
+            .unwrap();
+        let manager = vec![0u8; table.current_at + larp_game::settings::BLOCK_SIZE + 0x100];
+        let manager_at = manager.as_ptr() as usize;
+        let mut block = vec![0u8; larp_game::settings::BLOCK_SIZE];
+        let two = 2.0f32.to_bits();
+        for (live, choice) in [(true, "2"), (true, "default"), (false, "2")] {
+            std::fs::write(&path, format!("lod_scale = {choice}\n")).unwrap();
+            settings::load(path.clone());
+            settings::hooked(table, live);
+            let cells = [AtomicU32::new(73), AtomicU32::new(0)];
+            settings::lod_scale_rva(Some(4));
+            // SAFETY: cells[1] stands in for the scale global for the entire
+            // scoped run; both settings block and manager span the table fields.
+            unsafe {
+                settings::with_world_lod(cells.as_ptr() as usize, || {
+                    settings::applying(block.as_mut_ptr());
+                    if live {
+                        for clobber in [1.0f32.to_bits(), 0] {
+                            cells[1].store(clobber, Relaxed);
+                            settings::asking(manager_at); // no queued menu change
+                            assert_eq!(
+                                cells[1].load(Relaxed),
+                                if choice == "default" { clobber } else { two }
+                            );
+                        }
+                    } else {
+                        // No asks at all: only the fallback can put back the scale.
+                        let end = Instant::now() + Duration::from_secs(5);
+                        while cells[1].load(Relaxed) != two && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        assert_eq!(cells[1].load(Relaxed), two);
+                    }
+                })
+            };
+            assert_eq!(cells[0].load(Relaxed), 73);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// The settings with no menu input wired (stage 2): the condition of the title's settings
     /// manager's update, asked every frame, gives nothing and reads nothing of the manager.
     /// The manager here is zeroes: its vtable pointer is null, so a call of its set would
     /// fault.
     #[test]
     fn with_no_menu_input_the_managers_condition_gives_nothing() {
+        let _lock = MANAGER.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("nativ64-larp-hle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("larp-settings.ini");

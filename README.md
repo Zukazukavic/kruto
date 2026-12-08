@@ -53,7 +53,7 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 - F10 opens larp's settings menu. With the launcher's "Cheats" setting on
   (`NATIV64_CHEATS=1`) its last page has a few single-player cheats: health, the wanted
   level, the weather, the clock, money and a handful of vehicles. It is off by default.
-- Larp is the only renderer. The launcher includes six [hardware presets](#choosing-settings-for-your-hardware)
+- Larp is the only renderer. The launcher includes twelve [hardware presets](#choosing-settings-for-your-hardware)
   and a `diagnostics` profile. The Help tab opens the guide.
 - DLSS and FSR are experimental. Some HUD elements keep their original resolution.
 - With DLSS or FSR selected, choose MVFG and a multiplier to generate frames from motion
@@ -73,7 +73,9 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 - Your own copy of the title, unpacked: the folder that holds its `MicrosoftGame.config` and
   the executable that file names.
 - x86-64 Linux with a Wayland session. systemd is used to cap a run's memory.
-- A Vulkan GPU with current drivers.
+- A Vulkan GPU with current drivers, Shader Model 6.6 mesh shaders, barycentrics and DirectX
+  ray tracing (DXR). For diagnostics only, `LARP_ALLOW_NO_RT=1` bypasses the DXR check.
+  It does not bypass the mesh shader or barycentrics checks.
 - PipeWire or PulseAudio.
 - Python 3.11 or newer for the launcher, and PySide6 for its window. The command line works
   without PySide6.
@@ -184,17 +186,22 @@ loader, and it refuses to package a file that holds a path of the build machine.
 
 ## Choosing settings for your hardware
 
-Start with the preset for your card and screen. All six open fullscreen. None has been played yet.
-For another card, follow the [card selection instructions](#point-it-at-your-game-files).
+Pick the row for your screen. Each preset selects the named graphics card, opens fullscreen,
+reports a Series X console to the game and sets a 60 fps cap. None of the twelve presets has
+been played yet. For another card, follow the [card selection instructions](#point-it-at-your-game-files).
 
-| Output | NVIDIA RTX | AMD | Render scale |
-| --- | --- | --- | --- |
-| 1920x1080 | `NVIDIA 1080p DLSS` | `AMD 1080p FSR` | Native |
-| 2560x1440 | `NVIDIA 1440p DLSS` | `AMD 1440p FSR` | Quality |
-| 3840x2160 | `NVIDIA 4K DLSS` | `AMD 4K FSR` | Quality |
+| Output | NVIDIA, game upscaler | NVIDIA, DLSS | AMD, game upscaler | AMD, FSR |
+| --- | --- | --- | --- | --- |
+| 1920x1080 | `NVIDIA 1080p` | `NVIDIA 1080p DLSS` | `AMD 1080p` | `AMD 1080p FSR` |
+| 2560x1440 | `NVIDIA 1440p` | `NVIDIA 1440p DLSS` | `AMD 1440p` | `AMD 1440p FSR` |
+| 3840x2160 | `NVIDIA 4K` | `NVIDIA 4K DLSS` | `AMD 4K` | `AMD 4K FSR` |
 
-Resolution sets the output size, including the swap chain. Set Upscaler to Off in any preset
-to use the game's own upscaler, which renders at two thirds of each output dimension.
+Resolution sets the output size, including the swap chain. Loading a preset starts from the
+switch defaults. The plain presets leave Upscaler off, so the game renders at two thirds of
+each output dimension and upscales the result.
+The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. All NVIDIA
+presets enable the driver's Smooth Motion. The AMD presets leave it off.
+
 DLSS needs an NVIDIA RTX card. FSR 3.1 works on any card. With either one, Upscaler render
 scale sets the fraction of each output dimension to draw. Larp rounds the result to a
 16-pixel grid. Native (1.0) uses DLAA or FSR for anti-aliasing only. The other scales are
@@ -205,26 +212,39 @@ In one 1920x1080 run on an RTX 5090, the game ran at about 50 fps but used only 
 of GPU time per frame. The CPU limited the frame rate there. If your GPU has time to spare,
 raise render scale or resolution. On a weaker GPU, lower render scale first, then resolution.
 
-Frame-rate cap defaults to 30 fps in the game. The six presets use 60, the cap used in play
-tests. Try 30 or 40 on a slower CPU. The 120 and 240 fps caps also shorten the game clock's
-smallest step. Neither has been tried.
+Frame-rate cap defaults to 30 fps in the game. Play tests used a 60 fps cap. Try 30 or 40
+on a slower CPU. The 120 and 240 fps caps also shorten the game clock's smallest step.
+Neither has been tried.
 
+All play presets set `VKD3D_CONFIG=fault,no_descriptor_heap`. This keeps fault reports on
+but avoids the descriptor heap path that drew red lines on NVIDIA and deformed mouths on AMD.
+They also enable XMA audio, decode Opus on its own thread and honor the game's thread
+priorities. Frame captures and the refresh check stay off.
+
+| Extra variable in each play preset | What it does |
+| --- | --- |
+| `LARP_KEEP_ALL=1` | Keeps graphics pipelines in RAM for their first draw to avoid a hitch. This takes about 11 GB. |
+| `LARP_NULL_RETURNED_SLOTS=1` | Clears each returned view slot with a matching null descriptor so it no longer points at the old resource. |
+| `LARP_HOLD_RELEASED_S=60` | Keeps released game textures for up to 60 seconds so late reads can still see their contents. |
+| `LARP_HOLD_HEAPS_S=600` | Keeps empty streamed texture heaps mapped for up to 600 seconds so late reads don't hit unmapped memory. |
+| `LARP_QUAD_VARIANT_STRICT=1` | Skips a draw if its quad mask variant isn't ready rather than drawing it unmasked. |
+
+`NATIV64_MEMORY_MAX` caps a run at 48 GB by default. With less RAM, remove `LARP_KEEP_ALL=1`
+from Extra variables. Expect more hitches the first time the game uses a pipeline.
 Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
 extra line, remove it before changing the cap.
 
-The six presets set `LARP_KEEP_ALL=1` to keep every pipeline in memory, about 11 GB of RAM.
-`NATIV64_MEMORY_MAX` caps a run at 48 GB by default. With less RAM, remove `LARP_KEEP_ALL=1`
-from Extra variables. Expect more hitches the first time the game uses a pipeline.
+`diagnostics` is for investigating faults, not for play. It starts from the defaults,
+enables larp debug logs and records command list progress with `VKD3D_CONFIG=fault,breadcrumbs`.
+Select your card after loading it.
 
-A cold start can take about 12 minutes. Prepare translates shaders ahead of time, but the
-driver still builds pipelines on the first run. The game accepts input once they're ready.
-Later runs reuse the cached shaders and pipelines.
+A cold start can take about 12 minutes. On the tested machine, Prepare translated the shaders
+in about 63 seconds on 32 threads. The driver still builds pipelines on the first run. The
+game accepts input once they're ready. Later runs reuse the cached shaders and pipelines.
 
 ## Known issues
 
 - Some hitches remain when the title meets a pipeline for the first time.
-- vkd3d-proton's descriptor heap path draws red lines where surfaces meet on NVIDIA and
-  deforms character mouths on AMD. The six presets disable it (`VKD3D_CONFIG=fault,no_descriptor_heap`).
 - Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
   smaller amounts of RAM and other distributions may have problems.
 

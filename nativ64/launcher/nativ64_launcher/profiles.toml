@@ -36,9 +36,9 @@ card = "nvidia"
 VKD3D_CONFIG = "fault,breadcrumbs"
 
 [[profile]]
-name = "NVIDIA 1080p DLSS"
+name = "NVIDIA 1080p"
 played = false
-about = "DLSS at native scale (DLAA) renders 1920x1072 on the 16-pixel grid for 1920x1080 output. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+about = "Uses the title's own upscaler for 1920x1080 output. Not yet played."
 # Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
 extra = [
   # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
@@ -73,64 +73,74 @@ VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
 VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
 # The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
 NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
-# Native keeps as much of the output resolution as the 16-pixel grid allows.
+# Output size; the title controls its own render scale.
 LARP_RESOLUTION = "1920x1080"
-LARP_UPSCALER = "dlss"
-LARP_UPSCALER_SCALE = "1"
 # A custom size forces a floating window, even in fullscreen mode.
 NATIV64_WINDOW_SIZE = ""
 NATIV64_WINDOW = "fullscreen"
+
+[[profile]]
+name = "NVIDIA 1440p"
+played = false
+about = "Uses the title's own upscaler for 2560x1440 output. Not yet played."
+base = { profile = "NVIDIA 1080p" }
+
+[profile.values]
+card = "nvidia"
+# Same play settings, larger output.
+LARP_RESOLUTION = "2560x1440"
+
+[[profile]]
+name = "NVIDIA 4K"
+played = false
+about = "Uses the title's own upscaler for 3840x2160 output. Not yet played."
+base = { profile = "NVIDIA 1080p" }
+
+[profile.values]
+card = "nvidia"
+# Same play settings, larger output.
+LARP_RESOLUTION = "3840x2160"
+
+[[profile]]
+name = "NVIDIA 1080p DLSS"
+played = false
+about = "DLSS at native scale (DLAA) renders 1920x1072 on the 16-pixel grid for 1920x1080 output. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+base = { profile = "NVIDIA 1080p" }
+
+[profile.values]
+card = "nvidia"
+# Native keeps as much of the output resolution as the 16-pixel grid allows.
+LARP_UPSCALER = "dlss"
+LARP_UPSCALER_SCALE = "1"
 
 [[profile]]
 name = "NVIDIA 1440p DLSS"
 played = false
 about = "DLSS Quality scales a 1712x960 scene to 2560x1440. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
-# Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
-extra = [
-  # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
-  "LARP_KEEP_ALL=1",
-  # Write a matching null descriptor when a view slot is returned. crates/larp-gpu/src/descriptor/host.rs:4395
-  "LARP_NULL_RETURNED_SLOTS=1",
-  # Hold released title textures for up to 60 seconds. crates/larp-gpu/src/hold.rs:35
-  "LARP_HOLD_RELEASED_S=60",
-  # Hold empty streamed texture heaps for up to 600 seconds. crates/larp-gpu/src/heaphold.rs:26
-  "LARP_HOLD_HEAPS_S=600",
-  # Skip a draw if its quad mask variant is missing. crates/larp-gpu/src/draw.rs:135
-  "LARP_QUAD_VARIANT_STRICT=1",
-]
+base = { profile = "NVIDIA 1440p" }
 
 [profile.values]
 card = "nvidia"
-# Frame-rate cap used in gDMNcl.
-LARP_FRAME_RATE = "60"
-# Console and audio settings used in play runs.
-NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
-NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
-NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
-NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
-captures = "off"  # Frame captures: Off
-# by reading the code: the write watch keeps
-# per-page facts for a diagnostics line (crates/nativ64-larp/src/aliases.rs).
-VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
-# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
-# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
-# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
-# 10 minutes under Proton with this setting; not yet seen here.
-VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
-# The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
-NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
 # Quality renders at two thirds of each output dimension.
-LARP_RESOLUTION = "2560x1440"
 LARP_UPSCALER = "dlss"
 LARP_UPSCALER_SCALE = "0.6666667"
-# A custom size forces a floating window, even in fullscreen mode.
-NATIV64_WINDOW_SIZE = ""
-NATIV64_WINDOW = "fullscreen"
 
 [[profile]]
 name = "NVIDIA 4K DLSS"
 played = false
 about = "DLSS Quality scales a 2560x1440 scene to 3840x2160. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+base = { profile = "NVIDIA 4K" }
+
+[profile.values]
+card = "nvidia"
+# Quality renders at two thirds of each output dimension.
+LARP_UPSCALER = "dlss"
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "AMD 1080p"
+played = false
+about = "Uses the title's own upscaler for 1920x1080 output. Not yet played."
 # Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
 extra = [
   # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
@@ -146,7 +156,7 @@ extra = [
 ]
 
 [profile.values]
-card = "nvidia"
+card = "amd"
 # Frame-rate cap used in gDMNcl.
 LARP_FRAME_RATE = "60"
 # Console and audio settings used in play runs.
@@ -158,149 +168,68 @@ captures = "off"  # Frame captures: Off
 # by reading the code: the write watch keeps
 # per-page facts for a diagnostics line (crates/nativ64-larp/src/aliases.rs).
 VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
-# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
-# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
-# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
-# 10 minutes under Proton with this setting; not yet seen here.
+# Run kHqDK7: the descriptor heap path on radv deformed characters' mouths.
 VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
-# The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
-NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
-# Quality renders at two thirds of each output dimension.
-LARP_RESOLUTION = "3840x2160"
-LARP_UPSCALER = "dlss"
-LARP_UPSCALER_SCALE = "0.6666667"
+# Output size; the title controls its own render scale.
+LARP_RESOLUTION = "1920x1080"
 # A custom size forces a floating window, even in fullscreen mode.
 NATIV64_WINDOW_SIZE = ""
 NATIV64_WINDOW = "fullscreen"
+
+[[profile]]
+name = "AMD 1440p"
+played = false
+about = "Uses the title's own upscaler for 2560x1440 output. Not yet played."
+base = { profile = "AMD 1080p" }
+
+[profile.values]
+card = "amd"
+# Same play settings, larger output.
+LARP_RESOLUTION = "2560x1440"
+
+[[profile]]
+name = "AMD 4K"
+played = false
+about = "Uses the title's own upscaler for 3840x2160 output. Not yet played."
+base = { profile = "AMD 1080p" }
+
+[profile.values]
+card = "amd"
+# Same play settings, larger output.
+LARP_RESOLUTION = "3840x2160"
 
 [[profile]]
 name = "AMD 1080p FSR"
 played = false
 about = "FSR at native scale renders 1920x1072 on the 16-pixel grid for 1920x1080 output. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
-# Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
-extra = [
-  # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
-  "LARP_KEEP_ALL=1",
-  # Write a matching null descriptor when a view slot is returned. crates/larp-gpu/src/descriptor/host.rs:4395
-  "LARP_NULL_RETURNED_SLOTS=1",
-  # Hold released title textures for up to 60 seconds. crates/larp-gpu/src/hold.rs:35
-  "LARP_HOLD_RELEASED_S=60",
-  # Hold empty streamed texture heaps for up to 600 seconds. crates/larp-gpu/src/heaphold.rs:26
-  "LARP_HOLD_HEAPS_S=600",
-  # Skip a draw if its quad mask variant is missing. crates/larp-gpu/src/draw.rs:135
-  "LARP_QUAD_VARIANT_STRICT=1",
-]
+base = { profile = "AMD 1080p" }
 
 [profile.values]
 card = "amd"
-# Frame-rate cap used in gDMNcl.
-LARP_FRAME_RATE = "60"
-# Console and audio settings used in play runs.
-NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
-NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
-NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
-NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
-captures = "off"  # Frame captures: Off
-# by reading the code: the write watch keeps
-# per-page facts for a diagnostics line (crates/nativ64-larp/src/aliases.rs).
-VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
-# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
-# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
-# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
-# 10 minutes under Proton with this setting; not yet seen here.
-VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
 # Native keeps as much of the output resolution as the 16-pixel grid allows.
-LARP_RESOLUTION = "1920x1080"
 LARP_UPSCALER = "fsr"
 LARP_UPSCALER_SCALE = "1"
-# A custom size forces a floating window, even in fullscreen mode.
-NATIV64_WINDOW_SIZE = ""
-NATIV64_WINDOW = "fullscreen"
 
 [[profile]]
 name = "AMD 1440p FSR"
 played = false
 about = "FSR Quality scales a 1712x960 scene to 2560x1440. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
-# Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
-extra = [
-  # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
-  "LARP_KEEP_ALL=1",
-  # Write a matching null descriptor when a view slot is returned. crates/larp-gpu/src/descriptor/host.rs:4395
-  "LARP_NULL_RETURNED_SLOTS=1",
-  # Hold released title textures for up to 60 seconds. crates/larp-gpu/src/hold.rs:35
-  "LARP_HOLD_RELEASED_S=60",
-  # Hold empty streamed texture heaps for up to 600 seconds. crates/larp-gpu/src/heaphold.rs:26
-  "LARP_HOLD_HEAPS_S=600",
-  # Skip a draw if its quad mask variant is missing. crates/larp-gpu/src/draw.rs:135
-  "LARP_QUAD_VARIANT_STRICT=1",
-]
+base = { profile = "AMD 1440p" }
 
 [profile.values]
 card = "amd"
-# Frame-rate cap used in gDMNcl.
-LARP_FRAME_RATE = "60"
-# Console and audio settings used in play runs.
-NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
-NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
-NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
-NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
-captures = "off"  # Frame captures: Off
-# by reading the code: the write watch keeps
-# per-page facts for a diagnostics line (crates/nativ64-larp/src/aliases.rs).
-VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
-# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
-# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
-# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
-# 10 minutes under Proton with this setting; not yet seen here.
-VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
 # Quality renders at two thirds of each output dimension.
-LARP_RESOLUTION = "2560x1440"
 LARP_UPSCALER = "fsr"
 LARP_UPSCALER_SCALE = "0.6666667"
-# A custom size forces a floating window, even in fullscreen mode.
-NATIV64_WINDOW_SIZE = ""
-NATIV64_WINDOW = "fullscreen"
 
 [[profile]]
 name = "AMD 4K FSR"
 played = false
 about = "FSR Quality scales a 2560x1440 scene to 3840x2160. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
-# Extras from gDMNcl. Source paths below are in larp-native at 0e2a7849.
-extra = [
-  # Keep graphics pipelines in memory for their first draw. crates/larp-gpu/src/pipeline/make.rs:1246
-  "LARP_KEEP_ALL=1",
-  # Write a matching null descriptor when a view slot is returned. crates/larp-gpu/src/descriptor/host.rs:4395
-  "LARP_NULL_RETURNED_SLOTS=1",
-  # Hold released title textures for up to 60 seconds. crates/larp-gpu/src/hold.rs:35
-  "LARP_HOLD_RELEASED_S=60",
-  # Hold empty streamed texture heaps for up to 600 seconds. crates/larp-gpu/src/heaphold.rs:26
-  "LARP_HOLD_HEAPS_S=600",
-  # Skip a draw if its quad mask variant is missing. crates/larp-gpu/src/draw.rs:135
-  "LARP_QUAD_VARIANT_STRICT=1",
-]
+base = { profile = "AMD 4K" }
 
 [profile.values]
 card = "amd"
-# Frame-rate cap used in gDMNcl.
-LARP_FRAME_RATE = "60"
-# Console and audio settings used in play runs.
-NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
-NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
-NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
-NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
-captures = "off"  # Frame captures: Off
-# by reading the code: the write watch keeps
-# per-page facts for a diagnostics line (crates/nativ64-larp/src/aliases.rs).
-VICTORY_REFRESH_CHECK = "0"  # Refresh check: Off
-# runs oD0HWn and IbIdJt (2026-12-06, merged larp, driver 620.85.02): with vkd3d-proton's
-# descriptor heap the user saw red glowing lines where floor and wing textures meet; without
-# it they are gone (upstream larp #138, vkd3d-proton #3563). Upstream saw a crash after about
-# 10 minutes under Proton with this setting; not yet seen here.
-VKD3D_CONFIG = "fault,no_descriptor_heap"  # vkd3d-proton fault report: Fault, no descriptor heap
 # Quality renders at two thirds of each output dimension.
-LARP_RESOLUTION = "3840x2160"
 LARP_UPSCALER = "fsr"
 LARP_UPSCALER_SCALE = "0.6666667"
-# A custom size forces a floating window, even in fullscreen mode.
-NATIV64_WINDOW_SIZE = ""
-NATIV64_WINDOW = "fullscreen"

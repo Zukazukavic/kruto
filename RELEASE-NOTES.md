@@ -8,14 +8,38 @@ distributions, build from source. You need your own copy of the game files.
 
 ### Launcher and rendering
 
-The launcher has a Help tab, a `diagnostics` profile and six fullscreen presets for
-1080p, 1440p and 4K. The NVIDIA presets use DLSS and the AMD presets use FSR. None of the
-six has been played yet. Frame-rate cap offers 30, 40, 60, 120 and 240 fps. The presets use 60.
+The launcher has a Help tab, a `diagnostics` profile and twelve fullscreen play presets.
+The plain presets leave Upscaler off. The game renders at two thirds of each output
+dimension and upscales the picture itself.
+
+| NVIDIA, game upscaler | NVIDIA, DLSS | AMD, game upscaler | AMD, FSR |
+| --- | --- | --- | --- |
+| `NVIDIA 1080p` | `NVIDIA 1080p DLSS` | `AMD 1080p` | `AMD 1080p FSR` |
+| `NVIDIA 1440p` | `NVIDIA 1440p DLSS` | `AMD 1440p` | `AMD 1440p FSR` |
+| `NVIDIA 4K` | `NVIDIA 4K DLSS` | `AMD 4K` | `AMD 4K FSR` |
+
+None of the twelve presets has been played yet. Frame-rate cap offers 30, 40, 60, 120 and
+240 fps. All play presets use 60.
 
 Resolution now sets the swap chain size as well as the scene output. Upscaler offers Off
 (the game's own upscaler), DLSS through NGX on NVIDIA RTX cards, or FidelityFX FSR 3.1.6
 on any vendor's card. Both native upscalers are experimental.
 With either one, select MVFG and a multiplier to generate frames from the game's motion vectors.
+
+### Changes from upstream larp
+
+- Shader translation used 27% less CPU time for wave32 and 34% less for wave64. Prepare
+  rebuilt the shader cache in about 63 seconds on 32 threads. The translation cache key
+  changed, so existing shaders need translating once more.
+- Reverb now uses a real FFT and runs about four times as fast per audio block.
+- Larp reads settings files marked as UTF-16 and keeps readable settings when a file has
+  damaged text. A warning gives the line number. If the game overwrites an explicit Object
+  detail (LOD) setting, larp restores it.
+- At startup, larp refuses a GPU that reports no Shader Model 6.6 mesh shaders or no
+  barycentrics. It also refuses DXR tier 0. For diagnostics only, `LARP_ALLOW_NO_RT=1`
+  bypasses the DXR refusal, not the other two checks.
+- The renderer makes fewer CPU-side allocations and copies. It reuses scratch buffers for
+  texture uploads and reads pipeline catalog entries without copying them.
 
 ### What works
 

@@ -157,11 +157,13 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 fn look() -> MutexGuard<'static, Look> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Telemetry before host creation must neither create a device nor cache a miss.
+    let Some(host) = crate::host::host_if_initialized() else { return l };
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return l;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,

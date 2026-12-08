@@ -48,17 +48,17 @@ pub(super) fn feed(hash: &mut blake3::Hasher, row_switch: bool, precise_rcp: boo
 }
 
 #[test]
-fn wave_lane_revision_fingerprints_row_off_sources() {
+fn translator_revision_fingerprints_row_off_sources() {
     let mut h = blake3::Hasher::new();
     feed(&mut h, false, false);
-    assert_eq!(h.finalize().to_hex().as_str(), "c96798266520c0dc8bb3604ba75fac015f48dc03eda9c5e19312c9b18eb26997");
+    assert_eq!(h.finalize().to_hex().as_str(), "4230a18a46516442fb5ae422d13e7c4fd6b69749c83b75e7570fb392479b0fd0");
 }
 
 #[test]
-fn wave_lane_revision_fingerprints_row_on_sources() {
+fn translator_revision_fingerprints_row_on_sources() {
     let mut h = blake3::Hasher::new();
     feed(&mut h, true, false);
-    assert_eq!(h.finalize().to_hex().as_str(), "396a741f0821d0625585b0121265e782b6b033cbc58320008197375f5b46bc7d");
+    assert_eq!(h.finalize().to_hex().as_str(), "261988011235a69f8dec7a03b5e5007d0c2c8928dbe5ba006b16346608dc2d6b");
 }
 
 #[test]
@@ -76,8 +76,8 @@ mod rcp_fixture;
 #[test]
 fn reciprocal_cache_input() {
     rcp_fixture::check_modes(
-        "d40b021a484118fa94c1dfcf33b9f55f86bdd851be3aca385c33526ac31b1fa4",
-        "571ed26c987428aedc68279b9ce3045df05aeaa94a8625b913b226921872518b",
+        "e382376ddeee2577a705b3f75855a6e7e50636020c48d934fe97b5270f893b5a",
+        "29f1f978b076c5711e2bd9b44e80b0204c64630517c93152378f3ac55a83aaa7",
         || {
             let build = super::translation_build_key();
             blake3::hash(&super::entry_input(&build, &rcp_fixture::container()))
@@ -92,8 +92,8 @@ mod row_fixture;
 #[test]
 fn pixel_row_cache_input() {
     row_fixture::check_modes(
-        "bfb916c07d92eeeee11463df1899188b52ecdcbdcf3ded3713bcaf1d5e298198",
-        "13cbc24571505af0d363f26df907aaa43518273ddcc5ec21977954036de4f1e1",
+        "f6e1ebedc7045fb3ff1dfe8d878111229026d66d0e1dd39c311adb9d8fef6c5f",
+        "de212ea853cd55adb7cf073b5d57156e9cf7706dfa72868bf727fd23de8ec575",
         || {
             let build = super::translation_build_key();
             blake3::hash(&super::entry_input(&build, &row_fixture::container()))

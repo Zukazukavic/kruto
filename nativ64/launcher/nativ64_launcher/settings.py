@@ -392,7 +392,8 @@ class Presets:
         return out
 
     def names(self) -> list[str]:
-        return sorted(set(self.user()) | set(self.profiles()), key=str.casefold)
+        profiles = self.profiles()
+        return [*profiles, *sorted(self.user().keys() - profiles.keys(), key=str.casefold)]
 
     def save(self, name: str, snap: dict) -> None:
         """Saves a preset of the user's (under a built-in's name too: it then takes its place)."""

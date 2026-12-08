@@ -103,6 +103,13 @@ pub(crate) fn install(base: usize, check: Result<(), String>, range_source_match
     done("stream_band_choice", Ok(""), QUIET);
     settings(hash, base);
     done("settings", Ok(""), QUIET);
+    // table_key() alone only checked the mapped headers. Unlike a detour,
+    // a write to this global has no expected instruction bytes to compare.
+    let rva = world_lod_rva(hash, range_source_matches);
+    if rva.is_none() {
+        tracing::warn!("settings: no verified world LOD scale for this image; not held");
+    }
+    hle::settings::lod_scale_rva(rva);
     first_person(hash, base);
     done("first_person", Ok(""), QUIET);
     rain_height_range(hash, base);
@@ -128,6 +135,11 @@ pub(crate) fn install(base: usize, check: Result<(), String>, range_source_match
     heap_events::heap_events(hash, base);
     done("heap_events", Ok(""), QUIET);
     RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn world_lod_rva(hash: &str, exact_source: bool) -> Option<usize> {
+    if !exact_source { return None; }
+    Some(larp_game::hooks::hooks(hash)?.lod_scale?.scale)
 }
 
 /// SHA-256 of the file supplied to `Image::load`, not a reopened path or
@@ -240,6 +252,13 @@ pub fn tls_template_byte(patcher: &Patcher, at: usize) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_lod_addresses_only_the_reviewed_builds_scale_not_its_metres() {
+        assert_eq!(world_lod_rva(table_key(), true), Some(0x0a15_e200));
+        assert_eq!(world_lod_rva(table_key(), false), None);
+        assert_eq!(world_lod_rva("unknown", true), None);
+    }
 
     /// Headers of a PE32+ image whose TLS directory (at 0x1000) names a 16-byte template at
     /// 0x2000, relocated to the buffer's address as the loader leaves it.

@@ -20,6 +20,8 @@
 
 mod bookmarks;
 mod file;
+mod lod;
+pub use lod::with_world_lod;
 mod menu;
 
 use std::path::{Path, PathBuf};
@@ -153,13 +155,15 @@ struct State {
     /// update is hooked (changes at once).
     manager: Option<&'static SettingsManager>,
     live: bool,
+    /// World scale RVA, only for the verified source image.
+    lod_scale: Option<usize>,
     /// The title's first apply was seen.
     applied: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// A change waits for the manager's update: the one thing the update's
-/// hook reads while none does.
+/// A change waits for the manager's update. The frame hook also checks the
+/// world LOD scale before taking this fast path.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -391,8 +395,8 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let text = match std::fs::read(&path) {
+        Ok(bytes) => file::decode(&bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
@@ -427,6 +431,12 @@ pub fn load(path: PathBuf) {
             env: env(def),
         })
         .collect();
+    for line in file.damaged_lines() {
+        tracing::warn!(
+            "settings: {} line {line}: contains U+FFFD (replacement character); a menu save keeps it as UTF-8",
+            path.display()
+        );
+    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -506,6 +516,7 @@ pub fn load(path: PathBuf) {
         book: None, last_position: None,
         manager: None,
         live: false,
+        lod_scale: None,
         applied: false,
     });
 }
@@ -521,6 +532,12 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+pub(crate) fn lod_scale_rva(rva: Option<usize>) {
+    if let Some(s) = state().as_mut() {
+        s.lod_scale = rva;
     }
 }
 
@@ -732,6 +749,9 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod::want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -803,6 +823,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

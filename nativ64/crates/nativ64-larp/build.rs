@@ -24,9 +24,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+#[path = "build_support/shader_sources.rs"]
+mod shader_sources;
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_linux_d3d12)");
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build_support/shader_sources.rs");
     replacements();
 }
 
@@ -49,8 +53,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// The newest include under `dir`, by modification time.
 fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
+    for path in shader_sources::source_files(dir).unwrap_or_else(|e| panic!("{e}")) {
         if path.is_dir() {
             newest_include(&path, newest);
         } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
@@ -125,14 +128,9 @@ fn replacements() {
     println!("cargo::rerun-if-env-changed=NATIV64_LARP_SHADER_REPLACE_AS");
     let named = std::env::var("NATIV64_LARP_SHADER_REPLACE_AS").unwrap_or_else(|_| out.display().to_string());
     println!("cargo::rustc-env=NATIV64_LARP_SHADER_REPLACE={named}");
-    let entries = std::fs::read_dir(&sources).unwrap_or_else(|e| {
-        panic!(
-            "replacement shaders: the sources' folder {} cannot be read ({e}); LARP_SHADERS names \
-             the folder that holds `replace/`",
-            sources.display()
-        )
+    let mut files = shader_sources::source_files(&sources).unwrap_or_else(|e| {
+        panic!("{e}; LARP_SHADERS names the folder that holds `replace/`")
     });
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;

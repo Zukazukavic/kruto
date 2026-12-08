@@ -305,6 +305,27 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
     map.range(..end).rev().take_while(move |(_, o)| o.start + o.len > at).map(|(_, o)| o)
 }
 
+thread_local! {
+    static MEETING_KEYS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn remove_meeting(map: &mut BTreeMap<usize, Arc<Object>>, start: usize, end: usize, keep: Option<&Arc<Object>>) -> Vec<Arc<Object>> {
+    MEETING_KEYS.with_borrow_mut(|keys| {
+        keys.clear();
+        keys.extend(meeting(map, start, end).filter(|o| keep.is_none_or(|k| !Arc::ptr_eq(k, o))).map(|o| o.start));
+        keys.drain(..).filter_map(|s| map.remove(&s)).collect()
+    })
+}
+
+#[test]
+fn range_removals_reuse_keys_and_keep_identical_objects() {
+    let o = Object::new(0x1000, 0x1000, 0, 0, Heap::WcHeap, false, false);
+    let mut map = BTreeMap::from([(o.start, o.clone())]);
+    assert!(remove_meeting(&mut map, o.start, o.start + o.len, Some(&o)).is_empty());
+    assert!(Arc::ptr_eq(&remove_meeting(&mut map, o.start, o.start + o.len, None)[0], &o));
+    assert!(MEETING_KEYS.with_borrow(|keys| keys.is_empty() && keys.capacity() > 0));
+}
+
 /// The class's rule for a creation that allocated `[start, start + len)`
 /// with these bind flags and mem_flags: the heap it lies in, or why it is
 /// left out.
@@ -336,11 +357,7 @@ pub(crate) fn left_out(why: Out) {
 pub(crate) fn created(object: &Arc<Object>) -> Vec<Arc<Object>> {
     let stale: Vec<Arc<Object>> = {
         let mut map = objects_mut();
-        let over: Vec<usize> = meeting(&map, object.start, object.start + object.len)
-            .filter(|o| !Arc::ptr_eq(o, object))
-            .map(|o| o.start)
-            .collect();
-        let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+        let stale = remove_meeting(&mut map, object.start, object.start + object.len, Some(object));
         map.insert(object.start, object.clone());
         ANY.store(true, Relaxed);
         stale
@@ -365,8 +382,7 @@ pub(crate) fn allocated_over(start: usize, len: usize) -> Vec<Arc<Object>> {
         return Vec::new();
     }
     let mut map = objects_mut();
-    let over: Vec<usize> = meeting(&map, start, start + len).map(|o| o.start).collect();
-    let stale: Vec<Arc<Object>> = over.into_iter().filter_map(|s| map.remove(&s)).collect();
+    let stale = remove_meeting(&mut map, start, start + len, None);
     add(STALE, stale.len() as u64);
     stale
 }

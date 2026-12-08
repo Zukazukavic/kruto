@@ -21,11 +21,13 @@
 //! second half of IFFT(sum over k of X[t-k] * H[k]) / 2048. How the hardware
 //! scales its result is not known; `dsp::GAIN` makes up for it.
 
-const N: usize = 2048;
-const B: usize = 1024;
+use super::BLOCK_SIZE as B;
+use super::fft::{self as real, Spectrum};
+
+const N: usize = real::FFT_SIZE;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
-/// A complex radix-2 FFT of 2048 points.
+/// The original complex FFT, used to generate response fixtures and as the test oracle.
 struct Fft {
     cos: Vec<f32>,
     sin: Vec<f32>,
@@ -83,12 +85,10 @@ impl Fft {
 /// One mono convolution stream's state.
 pub(super) struct Convolver {
     /// The response's windows: `parts` blocks of 1024 bins, split re/im.
-    h_re: Vec<f32>,
-    h_im: Vec<f32>,
+    windows: Vec<Spectrum>,
     parts: usize,
     /// The last `parts` input spectra, a ring; `head` is the newest.
-    x_re: Vec<f32>,
-    x_im: Vec<f32>,
+    ring: Vec<Spectrum>,
     head: usize,
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
@@ -110,23 +110,20 @@ impl Convolver {
             blocks -= 1;
         }
         let parts = blocks.max(1);
-        let mut h_re = vec![0f32; parts * B];
-        let mut h_im = vec![0f32; parts * B];
+        let mut windows = vec![Spectrum::ZERO; parts];
         for k in 0..blocks {
             let block = &ir[k * N..(k + 1) * N];
             for bin in 0..B {
                 let (r, i) = (block[2 * bin], block[2 * bin + 1]);
                 // a non-finite value is not response data; leave it out
-                h_re[k * B + bin] = if r.is_finite() { r } else { 0.0 };
-                h_im[k * B + bin] = if i.is_finite() { i } else { 0.0 };
+                windows[k].re[bin] = if r.is_finite() { r } else { 0.0 };
+                windows[k].im[bin] = if i.is_finite() { i } else { 0.0 };
             }
         }
         Some(Self {
-            h_re,
-            h_im,
+            windows,
             parts,
-            x_re: vec![0f32; parts * B],
-            x_im: vec![0f32; parts * B],
+            ring: vec![Spectrum::ZERO; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -147,47 +144,42 @@ impl Convolver {
             0
         };
         self.head = (self.head + 1) % self.parts;
-        let slot = self.head * B;
         if silent {
-            self.x_re[slot..slot + B].fill(0.0);
-            self.x_im[slot..slot + B].fill(0.0);
+            self.ring[self.head] = Spectrum::ZERO;
             if self.quiet >= self.parts {
                 output.fill(0.0);
                 return;
             }
-        } else {
-            let mut re = [0f32; N];
-            let mut im = [0f32; N];
-            for (r, &v) in re.iter_mut().zip(input) {
-                *r = if v.is_finite() { v } else { 0.0 };
-            }
-            fft().run(&mut re, &mut im, false);
-            self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
-            self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
         }
-        // sum over k of X[t-k] * H[k]
-        let mut yr = [0f32; N];
-        let mut yi = [0f32; N];
-        for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
-            let h = k * B;
-            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
+        let plan = real::fft_plan();
+        let mut buf = Spectrum::ZERO;
+        if !silent {
+            let block = input.try_into().expect("one mono block");
+            real::pack_zero_padded_input(block, &mut buf, plan);
+            real::fft1024::<false, true>(&mut buf, plan);
+            real::r2c_unpack(&buf, &mut self.ring[self.head], plan);
+        }
+        for (k, h) in self.windows.iter().enumerate() {
+            let x = &self.ring[(self.head + self.parts - k) % self.parts];
             for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+                let re = x.re[bin] * h.re[bin] - x.im[bin] * h.im[bin];
+                let im = x.re[bin] * h.im[bin] + x.im[bin] * h.re[bin];
+                if k == 0 {
+                    buf.re[bin] = re;
+                    buf.im[bin] = im;
+                } else {
+                    buf.re[bin] += re;
+                    buf.im[bin] += im;
+                }
             }
         }
-        // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
-        for bin in 1..B {
-            yr[N - bin] = yr[bin];
-            yi[N - bin] = -yi[bin];
-        }
-        yi[0] = 0.0;
-        fft().run(&mut yr, &mut yi, true);
+        real::c2r_pack(&mut buf, plan);
+        real::bit_reverse_swap(&mut buf, plan);
+        real::fft1024::<true, false>(&mut buf, plan);
         let scale = gain / N as f32;
-        for (o, &v) in output.iter_mut().zip(&yr[B..]) {
-            *o = v * scale;
+        for (j, pair) in output.chunks_exact_mut(2).enumerate() {
+            pair[0] = buf.re[B / 2 + j] * scale;
+            pair[1] = buf.im[B / 2 + j] * scale;
         }
     }
 }
@@ -216,6 +208,9 @@ pub fn layout(ir: &[f32]) -> Vec<f32> {
     out[blocks * N] = f32::from_bits(TRAILER);
     out
 }
+
+#[cfg(test)]
+mod reference;
 
 #[cfg(test)]
 mod tests {
