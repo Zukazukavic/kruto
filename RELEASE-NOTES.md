@@ -50,6 +50,7 @@ With either one, select MVFG and a multiplier to generate frames from the game's
   | RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
   | RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
   | RTX 5090 | 3840x2160 | DLSS Quality | 31 |
+  | RX 9070 XT | 2560x1440 | the game's | 57 |
   | RX 9070 XT | 2560x1440 | FSR Quality | 50 |
   | RX 9070 XT | 3840x2160 | the game's | 40, then a GPU fault (see Known issues) |
 
@@ -69,6 +70,6 @@ With either one, select MVFG and a multiplier to generate frames from the game's
 - Some hitches remain when the title meets a pipeline for the first time.
 - Keeping every pipeline in memory costs about 11 GB of RAM.
 - `AMD 4K` (4K without FSR) crashed with a GPU fault on the 16 GB RX 9070 XT
-  when graphics memory ran short. `AMD 1440p FSR` ran without one. Use FSR or
+  when graphics memory ran short. `AMD 1440p` and `AMD 1440p FSR` ran without one. Use FSR or
   1440p on 16 GB AMD cards. The README lists memory advice for each setting.
 - Only the two cards above have been tried.
