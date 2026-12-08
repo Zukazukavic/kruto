@@ -8,6 +8,23 @@ It is a beta, tested on one machine with two graphics cards (see [Tested on](#te
 
 ## How it works
 
+```mermaid
+flowchart TD
+    disk["Title files on disk"] --> loader["nativ64-run: map the executable"]
+    loader -->|"Link imports to Linux code"| title["Title x86-64 code in a Linux process"]
+    title -->|"Xbox Direct3D 12"| larp["larp renderer (larp-native/)"]
+    larp -->|"Direct3D 12"| vkd3d["vkd3d-proton, native Linux build"]
+    vkd3d --> vk["Vulkan driver"]
+    vk --> gpu["GPU"]
+    title -.->|"experimental"| direct["Direct Vulkan engine (vulkan-engine/)"]
+    direct -.-> vk
+    title --> host["System services (nativ64/)"]
+    host --> sound["Sound: PipeWire or PulseAudio"]
+    host --> input["Input: gamepad, Wayland keyboard and mouse"]
+    host --> files["Files, memory and threads"]
+    larp --> window["Wayland window (native-d3d12/)"]
+```
+
 An Xbox Series title is an x86-64 executable in the Windows PE format. A PC processor runs
 its code directly. What a PC lacks is everything around it: the console's system libraries,
 its version of Direct3D 12 and its GPU.
