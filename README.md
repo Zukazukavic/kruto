@@ -87,11 +87,26 @@ A tarball built on the tested system needs glibc 2.44 or newer, so it runs only 
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
 older, build from source instead.
 
+Download `nativ64-linux-1.0.0-x86_64.tar.zst` and its `.sha256` file from
+this repository's Releases page into one folder, then:
+
 ```
+sha256sum -c nativ64-linux-1.0.0-x86_64.tar.zst.sha256
 tar -xf nativ64-linux-1.0.0-x86_64.tar.zst
 cd nativ64-linux-1.0.0-x86_64
 ./run.sh --self-check
 ```
+
+From there, the steps are the same as for a source build:
+
+1. [Point it at your game files](#point-it-at-your-game-files) in `~/.config/nativ64-launcher/config.toml`.
+2. Run `./run.sh --check`. It loads the executable but runs none of it.
+3. Run `./run.sh --prepare` to translate the shaders, which takes about a minute.
+4. Run `./run.sh`, load the [preset](#choosing-settings-for-your-hardware) for your card and
+   screen, and press Play. The first start builds pipelines and can take a while.
+
+Run everything from the unpacked folder. To update, unpack the new tarball next to the old
+one. Settings, caches and saves live in your home folder, so the new version keeps them.
 
 `--self-check` reads no game files. It checks that the binaries start, that every library
 they need is found, and that the Vulkan loader, a Vulkan driver, Wayland and the launcher
@@ -126,7 +141,7 @@ and in the PCI name (`lspci`).
 ## First run
 
 ```
-./run.sh --load-preset "NVIDIA 1080p DLSS"   # or "AMD 1080p FSR"
+./run.sh --load-preset "NVIDIA 1080p"   # or "AMD 1080p", or a DLSS or FSR preset
 ./run.sh --check                       # loads the executable, runs none of it, opens no window
 ./run.sh --prepare                     # translates the shaders ahead of time (optional)
 ./run.sh                               # the launcher's window; press Play
