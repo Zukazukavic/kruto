@@ -29,7 +29,6 @@ With either one, select MVFG and a multiplier to generate frames from the game's
 - A cold start can take about 12 minutes while the pipelines are built, and the title takes
   no input until they are. Later starts are shorter. The launcher's Prepare translates the
   shaders ahead of time.
-- One run on the AMD card crashed after about 8 minutes. We are looking into it.
 - Some hitches remain when the title meets a pipeline for the first time.
 - Keeping every pipeline in memory costs about 11 GB of RAM.
 - Only the two cards above have been tried.

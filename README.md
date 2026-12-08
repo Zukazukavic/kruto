@@ -63,7 +63,6 @@ Known issues:
   pipeline is built. larp holds the input until its pipelines are ready. The launcher's
   Prepare does the shader part ahead of time. Later starts reuse the translated shaders and the
   driver's pipeline cache.
-- One run on the AMD card crashed after about 8 minutes. We are looking into it.
 - Some hitches remain when the title meets a pipeline for the first time.
 - The profiles keep every pipeline in memory (`LARP_KEEP_ALL=1`), about 11 GB of RAM. A run
   is capped at 48 GB (`NATIV64_MEMORY_MAX`).
