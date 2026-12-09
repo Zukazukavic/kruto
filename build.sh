@@ -9,7 +9,7 @@
 # Options:
 #   --no-diagnostics           skip the second nativ64-run with larp's diagnostics
 #   --vkd3d LIST               vkd3d-proton builds to make, comma-separated, or "all"
-#                              (default: diag2; others: diag2s, bigheap, v32-diag2, v32-bigheap)
+#                              (default: player,diag2; others: diag2s, bigheap, v32-diag2, v32-bigheap)
 #
 # Environment:
 #   JOBS=N                     parallel jobs for cargo, ninja and cmake (default: nproc)
@@ -72,7 +72,7 @@ say() { printf '==> %s\n' "$*"; }
 die() { printf 'build.sh: %s\n' "$*" >&2; exit 1; }
 
 WITH_DIAG=1
-VKD3D_BUILDS=diag2
+VKD3D_BUILDS=player,diag2
 
 # 1. Tools
 
@@ -197,11 +197,11 @@ winrs() {
 
 vkd3d_rev() { case $1 in v32-*) echo "$VKD3D_REV_V32" ;; *) echo "$VKD3D_REV_MAIN" ;; esac; }
 vkd3d_patches() {  # the patches of a build, in order
-    case ${1#v32-} in
-        diag2) echo diag2 ;;
-        diag2s) echo diag2 scratch-counts ;;
-        bigheap) echo diag2 bigheap ;;
-        *) die "unknown vkd3d-proton build: $1 (diag2, diag2s, bigheap, v32-diag2, v32-bigheap)" ;;
+    case $1 in
+        player|diag2|v32-diag2) echo diag2 ;;
+        diag2s|v32-diag2s) echo diag2 scratch-counts ;;
+        bigheap|v32-bigheap) echo diag2 bigheap ;;
+        *) die "unknown vkd3d-proton build: $1 (player, diag2, diag2s, bigheap, v32-diag2, v32-bigheap)" ;;
     esac
 }
 
@@ -237,8 +237,10 @@ vkd3d_pristine() {  # vkd3d_pristine <rev>: an unpatched checkout of <rev> with 
 vkd3d_build() {  # vkd3d_build <name>: build/stage/lib/vkd3d/prefix-<name>/lib
     local name=$1 rev pristine src bld inst out stamp p
     rev=$(vkd3d_rev "$name")
-    local patches
-    read -ra patches <<<"$(vkd3d_patches "$name")"
+    local patches patch_list ndebug=false trace=true
+    patch_list=$(vkd3d_patches "$name")
+    read -ra patches <<<"$patch_list"
+    if [[ $name == player ]]; then ndebug=true; trace=false; fi
     stamp="$rev"
     for p in "${patches[@]}"; do
         [[ -f $ROOT/patches/vkd3d-proton/$p.patch ]] || die "no patch patches/vkd3d-proton/$p.patch"
@@ -265,7 +267,7 @@ vkd3d_build() {  # vkd3d_build <name>: build/stage/lib/vkd3d/prefix-<name>/lib
         rm -rf "$bld"
         say "vkd3d-proton $name: meson setup"
         # No path of this machine in the libraries (assert messages carry file names).
-        meson setup "$bld" "$src" --buildtype=release -Db_ndebug=false -Dlibdir=lib -Denable_trace=true \
+        meson setup "$bld" "$src" --buildtype=release -Db_ndebug="$ndebug" -Dlibdir=lib -Denable_trace="$trace" \
             -Dc_args="-ffile-prefix-map=$src=vkd3d-proton -ffile-prefix-map=$bld=vkd3d-build" \
             --prefix="$inst" >"$BUILD/vkd3d/meson-$name.log" 2>&1 \
             || { tail -n 30 "$BUILD/vkd3d/meson-$name.log" >&2; die "meson setup failed (log: build/vkd3d/meson-$name.log)"; }
@@ -539,8 +541,8 @@ main() {
             *) die "unknown argument: $1 (see ./build.sh --help)" ;;
         esac
     done
-    [[ $VKD3D_BUILDS == all ]] && VKD3D_BUILDS=diag2,diag2s,bigheap,v32-diag2,v32-bigheap
-    [[ ,$VKD3D_BUILDS, == *,diag2,* ]] || VKD3D_BUILDS="diag2,$VKD3D_BUILDS"  # the default one, always
+    [[ $VKD3D_BUILDS == all ]] && VKD3D_BUILDS=player,diag2,diag2s,bigheap,v32-diag2,v32-bigheap
+    [[ ,$VKD3D_BUILDS, == *,diag2,* ]] || VKD3D_BUILDS="diag2,$VKD3D_BUILDS"  # link fallback and diagnostics profiles
     check_tools
     if [[ $cmd == check ]]; then
         echo "build.sh: every tool is there"

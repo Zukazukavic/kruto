@@ -107,6 +107,7 @@ fn outputs(c: &XCBConnection, root: Window) -> Result<Vec<(String, Area)>> {
 }
 
 struct Settings {
+    hide_cursor: bool,
     mode: Mode,
     area: Area,
     placed: bool,
@@ -148,6 +149,7 @@ impl Settings {
             }
         }
         Self {
+            hide_cursor: hide_window_cursor(),
             mode,
             area,
             placed,
@@ -297,6 +299,12 @@ impl Server {
                 &attrs.event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
             )?
             .check()?;
+            if self.settings.hide_cursor {
+                let blank = ChangeWindowAttributesAux::new().cursor(self.pointer.cursor);
+                for window in [parent, child] {
+                    c.change_window_attributes(window, &blank)?.check()?;
+                }
+            }
             c.change_property8(
                 PropMode::REPLACE,
                 parent,
@@ -700,7 +708,7 @@ impl X11Backend {
         };
         input.mouse_look = devices.is_some();
         let mut pointer = pointer::Pointer::default();
-        if devices.is_some() {
+        if settings.hide_cursor || devices.is_some() {
             pointer.cursor = pointer::hidden_cursor(&conn, root)?;
         }
         let (wake, reader) = UnixStream::pair()?;

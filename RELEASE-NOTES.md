@@ -1,5 +1,23 @@
 # Release notes
 
+## 1.3.5
+
+- The desktop pointer hides over the game window without locking the mouse. Set
+  `NATIV64_CURSOR=show` to keep it visible.
+- With Upscaler off, choose **Native (full resolution)** under **Render scale (upscaler off)**
+  or load a profile ending in `native`. This sets `LARP_NATIVE_RENDER=1`. At 4K it draws
+  3840x2160 instead of 2560x1440 and keeps TAA2 for anti-aliasing. Restart after changing it.
+- Play profiles leave diagnostics off and load `prefix-player`, the vkd3d-proton build
+  without trace logging or assertions. For crash or freeze reports, load `NVIDIA diagnostics`
+  or `AMD diagnostics`. Both use `prefix-diag2`. See [Reporting a problem](README.md#reporting-a-problem).
+- Linux now chooses which CPUs run the game's threads. Turn on **Apply the title's thread affinity**
+  or set `NATIV64_THREAD_AFFINITY=1` to use the game's CPU masks again. Thread priorities do not change.
+
+### Known issue
+
+The launcher starts on NVIDIA, even on an AMD-only machine. It does not switch on its own.
+On Settings, set **Graphics card** to **AMD** before you press Prepare or Play.
+
 ## 1.3.0
 
 The AMD FSR profiles now select FSR 4 (experimental). This release also adds mouse

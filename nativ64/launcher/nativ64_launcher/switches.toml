@@ -59,13 +59,25 @@ choices = [
 var = "LARP_UPSCALER"
 group = "engine"
 label = "Upscaler"
-description = "Off uses the game's upscaler. DLSS needs an NVIDIA card. FSR 4 falls back to FSR 3.1 if its files are missing or it cannot run on your card. Choose FSR 3.1 to use it directly."
+description = "Off uses the game's upscaler. DLSS needs an NVIDIA card. FSR 4 (experimental) falls back to FSR 3.1 if its files are missing or it cannot run on your card. Choose FSR 3.1 to use it directly."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
   { value = "dlss", label = "DLSS (experimental, NVIDIA only)" },
   { value = "fsr4", label = "FSR 4 (experimental)" },
   { value = "fsr", label = "FSR 3.1" },
+]
+
+[[switch]]
+var = "LARP_NATIVE_RENDER"
+group = "engine"
+label = "Render scale (upscaler off)"
+description = "With Upscaler off, draw at output resolution and keep the game's TAA2 for anti-aliasing. The stock 16:9 scale is two thirds on each axis. Ultrawide already renders at native scale. External upscalers choose their own scale. Restart to change it."
+default = ""
+choices = [
+  { value = "", label = "Use environment (normally off)" },
+  { value = "0", label = "Title default" },
+  { value = "1", label = "Native (full resolution)" },
 ]
 
 [[switch]]
@@ -147,7 +159,7 @@ choices = [
 var = "LARP_SHARPENING"
 group = "engine"
 label = "Upscaler sharpening"
-description = "With DLSS or FSR 3.1, choose a sharpening strength from 0 to 1. Zero turns sharpening off. Leave sharpening off for FSR 4."
+description = "With DLSS or FSR 3.1, choose a sharpening strength from 0 to 1. Zero turns sharpening off. Leave sharpening off for FSR 4 (experimental)."
 default = ""
 free = true
 choices = [
@@ -423,11 +435,12 @@ choices = [
 var = "VKD3D_PREFIX"
 group = "speed"
 label = "vkd3d-proton build"
-description = "Which local vkd3d-proton build the larp base loads (LD_PRELOAD). Picks a folder, not passed to the title. prefix-bigheap is prefix-diag2 whose older descriptor path takes 2^22 views. The larp base asks for 1,000,000 views, which the stock builds serve. The v32 builds carry the same patches on vkd3d-proton 3.2 (16ff748b, 2026-12-04) and are built by nativ64-amd-target's scripts/build-vkd3d-prefix.sh."
-default = "prefix-diag2"
+description = "Which local vkd3d-proton build the larp base loads (LD_PRELOAD). Picks a folder, not passed to the title. prefix-player is prefix-diag2 built without trace logging or assertions, for play; the diagnostics profiles pick prefix-diag2. prefix-bigheap is prefix-diag2 whose older descriptor path takes 2^22 views. The larp base asks for 1,000,000 views, which the stock builds serve. The v32 builds carry the same patches on vkd3d-proton 3.2 (16ff748b, 2026-12-04) and are built by nativ64-amd-target's scripts/build-vkd3d-prefix.sh."
+default = "prefix-player"
 experiment = true
 apply = "vkd3d-prefix"
 choices = [
+  { value = "prefix-player", label = "Player (no trace or assertions)" },
   { value = "prefix-diag2", label = "prefix-diag2" },
   { value = "prefix-diag2s", label = "prefix-diag2s" },
   { value = "prefix-bigheap", label = "prefix-bigheap (AMD card)" },
@@ -439,7 +452,7 @@ choices = [
 var = "NATIV64_CONSOLE_MODE"
 group = "console"
 label = "Console"
-description = "The console the title is told it runs on. It sets the device type, the title's memory and the renderer's model together. On Series S the title should draw its scene at about 1280x720, scale it up with its own upscaler and get less memory. Series S crashed in its one run here (run 28: a divide by zero in the title as it made its 1280x720 targets, 34 seconds in). The same crash at the same place is reported on Windows with this profile and is not fixed there, so it is the title's own."
+description = "The console the title is told it runs on. It sets the device type, the title's memory and the renderer's model together. Series S gets less memory and can pick the title's FidelityFX path instead of TAA2. Series S crashed in its one run here (run 28: a divide by zero in the title as it made its 1280x720 targets, 34 seconds in). The same crash at the same place is reported on Windows with this profile and is not fixed there, so it is the title's own."
 default = ""
 choices = [
   { value = "", label = "Series X (as before)" },
@@ -643,8 +656,8 @@ choices = [
 id = "captures"
 group = "diagnostics"
 label = "Frame captures"
-description = "Requires the diagnostics runner. Saves frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
-default = "on"
+description = "Saves PNG frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
+default = "off"
 apply = "captures"
 choices = [
   { value = "on", label = "On" },
@@ -655,8 +668,8 @@ choices = [
 var = "VICTORY_REFRESH_CHECK"
 group = "diagnostics"
 label = "Refresh check"
-description = "Compares refreshed copies with title memory; a stale block is counted as late, uncopied or lost."
-default = "1"
+description = "Keeps extra write-watch history for each memory page to help diagnose stale GPU data."
+default = "0"
 choices = [
   { value = "1", label = "On" },
   { value = "0", label = "Off", aliases = [""] },
@@ -667,7 +680,7 @@ var = "VKD3D_CONFIG"
 group = "diagnostics"
 label = "vkd3d-proton diagnostics"
 description = "Choose standard logging, add command-list breadcrumbs, or use the older descriptor path."
-default = "fault"
+default = ""
 choices = [
   { value = "fault", label = "Standard" },
   { value = "fault,breadcrumbs", label = "Command-list breadcrumbs" },
@@ -680,7 +693,7 @@ id = "hang-watch"
 group = "diagnostics"
 label = "Hang watcher"
 description = "After 20 seconds without progress in the log, writes every thread's stack to the run folder, twice at most."
-default = "on"
+default = "off"
 apply = "hang-watch"
 choices = [
   { value = "on", label = "On" },
@@ -733,6 +746,17 @@ label = "Sound: Opus decoding on its own thread"
 description = "The game hands Opus packets over for decoding and collects the results later. Off: ours decodes inside that call, on the game's thread. On: the call only queues and a thread of ours decodes, as on the console. Longest wait for a result in a run of 2026-11-30: 4.2 ms."
 default = ""
 experiment = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_THREAD_AFFINITY"
+group = "console"
+label = "Apply the title's thread affinity"
+description = "Off by default because pinning threads hurt performance for some players. Off lets Linux choose the CPUs; the title can still read back the masks it requested. On pins threads to those CPUs."
+default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },

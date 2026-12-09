@@ -79,8 +79,8 @@ class Composed:
     set: dict[str, str] = field(default_factory=dict)
     unset: list[str] = field(default_factory=list)
     source: dict[str, str] = field(default_factory=dict)
-    vkd3d_prefix: str = "prefix-diag2"
-    hang_watch: bool = True
+    vkd3d_prefix: str = "prefix-player"
+    hang_watch: bool = False
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     header: list[str] = field(default_factory=list)  # more comment lines for run.env

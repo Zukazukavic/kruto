@@ -23,11 +23,13 @@ class Defaults(TempHome):
         self.assertEqual(got.set["NATIV64_D3D12"], "larp")
         self.assertEqual(got.set["NATIV64_RUN"], str(self.paths.larp_binary))
         self.assertEqual(set(got.unset), {"NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET", "VICTORY_XG_CONSOLE_DEFAULTS"})
-        lib = self.paths.vkd3d / "prefix-diag2" / "lib"
+        lib = self.paths.vkd3d / "prefix-player" / "lib"
         self.assertEqual(got.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
-        self.assertEqual(got.vkd3d_prefix, "prefix-diag2")
-        self.assertTrue(got.hang_watch)
-        self.assertEqual(got.set["LARP_CAPTURE"], f"{RUN}/frames")
+        self.assertEqual(got.vkd3d_prefix, "prefix-player")
+        self.assertFalse(got.hang_watch)
+        self.assertNotIn("LARP_CAPTURE", got.set)
+        self.assertNotIn("VKD3D_CONFIG", got.set)
+        self.assertEqual(got.set["VICTORY_REFRESH_CHECK"], "0")
         self.assertNotIn("VICTORY_MENU_FILE", got.set)
         self.assertNotIn("VICTORY_THIN", got.set)
         self.assertEqual(core.differences(got), [])
@@ -51,7 +53,7 @@ class UpscalerOptions(TempHome):
         core = Core(self.paths)
         for profile in core.presets.profiles():
             core.store.apply_snapshot(core.presets.get(profile))
-            defaults = choices.keys() if profile == "diagnostics" else choices.keys() - {"LARP_UPSCALER_SCALE"}
+            defaults = choices.keys() - ({"LARP_UPSCALER_SCALE"} if profile.endswith((" DLSS", " FSR")) else set())
             self.assertTrue(defaults.isdisjoint(core.compose(RUN).environ({})), profile)
         for key, offered in choices.items():
             with self.subTest(key=key):
@@ -99,7 +101,7 @@ class Composition(TempHome):
             self.assertEqual(off.environ({"LARP_UPSCALER": "dlss"})["LARP_UPSCALER"], "dlss")
         core.store.set("LARP_UPSCALER", "dlss")
         for extra, expected in (
-            ("", "fault,no_descriptor_heap"),
+            ("", "no_descriptor_heap"),
             ("VKD3D_CONFIG=fault,breadcrumbs,custom", "fault,breadcrumbs,custom,no_descriptor_heap"),
             ("VKD3D_CONFIG=no_descriptor_heap,fault", "no_descriptor_heap,fault"),
             ("-u VKD3D_CONFIG", "no_descriptor_heap"),
@@ -119,7 +121,6 @@ class Composition(TempHome):
             ("off", "Off"), ("dlss", "DLSS (experimental, NVIDIA only)"),
             ("fsr4", "FSR 4 (experimental)"), ("fsr", "FSR 3.1"),
         ])
-        core.store.apply_snapshot(core.presets.get("diagnostics"))
         self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}))
         for setting, extra, expected in (
             ("fsr4", "-u VKD3D_CONFIG", "no_descriptor_heap"),
@@ -137,8 +138,8 @@ class Composition(TempHome):
 
     def test_descriptor_heap_uses_the_effective_upscaler(self):
         core = Core(self.paths)
-        core.store.apply_snapshot(core.presets.get("diagnostics"))
         config = "fault,breadcrumbs"
+        core.store.set("VKD3D_CONFIG", config)
         for inherited, extra, native in (
             (" FsR ", "", True), ("1", "", True), ("2", "", True),
             ("off", "LARP_UPSCALER=1", True), ("off", "LARP_UPSCALER=2", True),
@@ -158,7 +159,6 @@ class Composition(TempHome):
         self.assertEqual(switch.choices[0].label, "No launcher override")
         wide = ["2560x1080", "3440x1440", "5120x1440"]
         self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160", *wide])
-        core.store.apply_snapshot(core.presets.get("diagnostics"))
         self.assertNotIn(key, core.compose(RUN).environ({}))
         default = core.compose(RUN).set
         for size in ["2560x1440", *wide]:
@@ -175,7 +175,7 @@ class Composition(TempHome):
         switch = core.table.by_id(key)
         self.assertEqual((switch.group, switch.default, switch.free), ("engine", "", False))
         self.assertEqual([c.value for c in switch.choices], ["", "30", "40", "60", "120", "240"])
-        for profile in core.presets.profiles().keys() - {"diagnostics"}:
+        for profile in core.presets.profiles():
             with self.subTest(profile=profile):
                 core.store.apply_snapshot(core.presets.get(profile))
                 self.assertEqual(core.compose(RUN).environ({})[key], "60")
@@ -198,7 +198,7 @@ class Composition(TempHome):
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.3.0")
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.3.5")
         core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
         self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
 
@@ -251,6 +251,7 @@ class Composition(TempHome):
 
     def test_captures_use_the_larp_bundle(self):
         core = Core(self.paths)
+        core.store.set("captures", "on")
         folder = f"{RUN}/frames"
         expected = {"LARP_CAPTURE": folder, "LARP_CAPTURE_WORLD": "1", "LARP_CAPTURE_BEFORE_WORLD": "0",
                     "LARP_CAPTURE_WORLD_EVERY": "64", "LARP_CAPTURE_FRAMES": "150,300,600,1200"}
@@ -261,7 +262,7 @@ class Composition(TempHome):
 
     def test_extra_line_can_override_or_unset_capture_variables(self):
         core = Core(self.paths)
-        core.store.set_many({}, extra="LARP_CAPTURE=/custom -u LARP_CAPTURE_FRAMES")
+        core.store.set_many({"captures": "on"}, extra="LARP_CAPTURE=/custom -u LARP_CAPTURE_FRAMES")
         c = core.compose(RUN)
         self.assertIn("LARP_CAPTURE_FRAMES", c.unset)
         self.assertEqual(c.set["LARP_CAPTURE"], "/custom")
@@ -271,22 +272,34 @@ class Composition(TempHome):
         core = Core(self.paths)
         core.store.set("NATIV64_WINDOW", "windowed")
         core.store.set("VKD3D_PREFIX", "prefix-diag2s")
-        core.store.set("captures", "off")
-        core.store.set("hang-watch", "off")
-        core.store.set("VKD3D_CONFIG", "")
+        core.store.set("captures", "on")
+        core.store.set("hang-watch", "on")
+        core.store.set("VKD3D_CONFIG", "fault")
         c = core.compose(RUN)
         self.assertEqual(c.set["NATIV64_WINDOW"], "windowed")
         self.assertNotIn("VKD3D_PREFIX", c.set)
         self.assertIn("/prefix-diag2s/lib/libvkd3d-proton-d3d12core.so", c.set["LD_PRELOAD"])
-        self.assertFalse(any(k.startswith("LARP_CAPTURE") for k in c.set))
-        self.assertFalse(c.hang_watch)
-        self.assertIn("VKD3D_CONFIG", c.unset)
+        self.assertEqual(c.set["LARP_CAPTURE"], f"{RUN}/frames")
+        self.assertTrue(c.hang_watch)
+        self.assertEqual(c.set["VKD3D_CONFIG"], "fault")
         diffs = core.differences(c)
         text = "\n".join(diffs)
-        for part in ("NATIV64_WINDOW=windowed", "prefix-diag2s", "hang watcher off", "-u VKD3D_CONFIG",
-                     f"LARP_CAPTURE not set (default LARP_CAPTURE={RUN}/frames)"):
+        for part in ("NATIV64_WINDOW=windowed", "prefix-diag2s", "hang watcher on", "VKD3D_CONFIG=fault",
+                     f"LARP_CAPTURE={RUN}/frames"):
             self.assertIn(part, text)
         self.assertFalse(self.paths.victory_settings.exists(), "no VICTORY_* switch was changed")
+
+    def test_title_affinity_is_opt_in(self):
+        core = Core(self.paths)
+        key = "NATIV64_THREAD_AFFINITY"
+        switch = core.table.by_id(key)
+        self.assertEqual((switch.group, switch.default), ("console", ""))
+        self.assertNotIn(key, core.compose(RUN).environ({}))
+        core.store.set(key, "1")
+        self.assertEqual(core.compose(RUN).environ({})[key], "1")
+        for profile in core.presets.profiles():
+            core.store.apply_snapshot(core.presets.get(profile))
+            self.assertNotIn(key, core.compose(RUN).environ({}), profile)
 
     def test_frame_generation_is_the_drivers_variable_and_off_by_default(self):
         core = Core(self.paths)

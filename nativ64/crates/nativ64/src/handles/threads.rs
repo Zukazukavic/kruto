@@ -39,6 +39,8 @@ pub struct ThreadState {
     pub(super) exited: bool,
     exit_code: u32,
     priority: i32,
+    // Shared by all handles to this thread; never keyed by a reusable Linux tid.
+    recorded_affinity: Option<u64>,
     suspend: u32,
     /// The start routine has been entered (or the thread was not made by `CreateThread`).
     started: bool,
@@ -57,6 +59,7 @@ fn new_thread(tid: u32, suspend: u32, started: bool) -> Arc<Object> {
             exited: false,
             exit_code: STILL_ACTIVE,
             priority: 0,
+            recorded_affinity: None,
             suspend,
             started,
         }),
@@ -624,33 +627,68 @@ fn get_affinity(tid: u32) -> Option<u64> {
     }
 }
 
-/// Sets the affinity of the thread; returns the previous mask or 0 with the last error set.
-/// `!0` means "all processors of the process".
-pub fn set_affinity(h: Handle, mask: usize) -> usize {
-    let Some(o) = thread_arg(h) else { return 0 };
-    let id = lock(&as_thread(&o).state).tid;
-    let process = get_affinity(std::process::id()).unwrap_or(0);
-    let mask = if mask == usize::MAX {
-        process
-    } else {
-        mask as u64
-    };
-    let prev = get_affinity(id);
-    if mask == 0 || mask & !process != 0 || prev.is_none() {
-        set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
+pub(crate) fn apply_title_affinity() -> bool {
+    static APPLY: OnceLock<bool> = OnceLock::new();
+    *APPLY.get_or_init(|| std::env::var("NATIV64_THREAD_AFFINITY").as_deref() == Ok("1"))
+}
+
+fn apply_affinity(tid: u32, mask: u64) -> bool {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         for i in (0..64usize).filter(|i| mask >> i & 1 == 1) {
             libc::CPU_SET(i, &mut set);
         }
-        if libc::sched_setaffinity(id as i32, std::mem::size_of_val(&set), &set) != 0 {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
+        libc::sched_setaffinity(tid as i32, std::mem::size_of_val(&set), &set) == 0
     }
-    prev.unwrap_or(0) as usize
+}
+
+impl ThreadState {
+    fn affinity(&self) -> Option<u64> {
+        if self.exited {
+            return None;
+        }
+        self.recorded_affinity.or_else(|| get_affinity(self.tid))
+    }
+
+    fn set_affinity(
+        &mut self,
+        mask: usize,
+        apply: bool,
+        write: impl FnOnce(u32, u64) -> bool,
+    ) -> Option<u64> {
+        let process = get_affinity(std::process::id())?;
+        let mask = if mask == usize::MAX {
+            process
+        } else {
+            mask as u64
+        };
+        if mask == 0 || mask & !process != 0 {
+            return None;
+        }
+        let previous = self.affinity()?;
+        if apply {
+            // In this mode Linux remains the source of truth for readback.
+            if !write(self.tid, mask) {
+                return None;
+            }
+        } else {
+            self.recorded_affinity = Some(mask);
+        }
+        Some(previous)
+    }
+}
+
+/// Sets the affinity of the thread; returns the previous mask or 0 with the last error set.
+/// `!0` means "all processors of the process".
+pub fn set_affinity(h: Handle, mask: usize) -> usize {
+    let Some(o) = thread_arg(h) else { return 0 };
+    let mut state = lock(&as_thread(&o).state);
+    state
+        .set_affinity(mask, apply_title_affinity(), apply_affinity)
+        .unwrap_or_else(|| {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            0
+        }) as usize
 }
 
 /// Fills a `GROUP_AFFINITY` (mask, group 0, reserved) with the thread's affinity: the process
@@ -664,8 +702,7 @@ pub unsafe fn get_group_affinity(h: Handle, out: *mut u8) -> i32 {
         return 0;
     }
     let Some(o) = thread_arg(h) else { return 0 };
-    let id = lock(&as_thread(&o).state).tid;
-    let Some(mask) = get_affinity(id) else {
+    let Some(mask) = lock(&as_thread(&o).state).affinity() else {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     };
@@ -892,6 +929,33 @@ mod tests {
     }
 
     #[test]
+    fn affinity_only_writes_with_opt_in() {
+        let mask = get_affinity(std::process::id()).unwrap();
+        let lowest = mask & mask.wrapping_neg();
+        let current = get_affinity(tid()).unwrap();
+        for apply in [false, true] {
+            let o = new_thread(tid(), 0, true);
+            let mut s = lock(&as_thread(&o).state);
+            let mut calls = vec![];
+            assert_eq!(
+                s.set_affinity(lowest as usize, apply, |id, m| {
+                    calls.push((id, m));
+                    true
+                }),
+                Some(current)
+            );
+            if apply {
+                assert_eq!(calls, [(tid(), lowest)]);
+                assert_eq!(s.affinity(), Some(current)); // the mock didn't change Linux
+                assert_eq!(s.set_affinity(lowest as usize, true, |_, _| false), None);
+            } else {
+                assert!(calls.is_empty());
+                assert_eq!(s.affinity(), Some(lowest));
+            }
+        }
+    }
+
+    #[test]
     fn affinity() {
         unsafe {
             let t = GetCurrentThread();
@@ -899,6 +963,11 @@ mod tests {
             let cur = get_affinity(tid()).unwrap() as usize;
             let lowest = 1usize << process.trailing_zeros();
             assert_eq!(SetThreadAffinityMask(t, lowest), cur);
+            let opt_in = std::env::var("NATIV64_THREAD_AFFINITY").as_deref() == Ok("1");
+            assert_eq!(
+                get_affinity(tid()).unwrap() as usize,
+                if opt_in { lowest } else { cur }
+            );
             assert_eq!(SetThreadAffinityMask(t, process), lowest);
             // "All processors".
             assert_eq!(SetThreadAffinityMask(t, usize::MAX), process);
@@ -920,6 +989,8 @@ mod tests {
                 u64::from_le_bytes(old[..8].try_into().unwrap()),
                 process as u64
             );
+            assert_eq!(GetThreadGroupAffinity(t, ga.as_mut_ptr()), 1);
+            assert_eq!(ga, new);
             assert_eq!(SetThreadAffinityMask(t, usize::MAX), lowest);
             new[8] = 1; // group 1 does not exist
             assert_eq!(SetThreadGroupAffinity(t, new.as_ptr(), null_mut()), 0);

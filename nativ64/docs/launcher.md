@@ -25,7 +25,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `nativ64-launcher.desktop` into `~/.local/share/applications` (or
 `$XDG_DATA_HOME/applications`).
 
-The launcher and game windows both show `nativ64 launcher 1.3.0`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.3.5`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The Help tab after Files shows the launcher version, licences and project link.
@@ -45,7 +45,7 @@ The same actions work without the window:
 | `--check` | Runs `run-native.sh --check`, the import check, with the larp binary. It opens no window |
 | `--card nvidia\|amd` | Saves the card for runs and prepares |
 | `--presets` | Lists the presets, yours and the built-in profiles. Each built-in is marked, with whether it has been played |
-| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. It comes before `--card`, so `--load-preset diagnostics --card amd` works |
+| `--load-preset NAME` | Loads a preset or built-in profile, as "Load" does. Quote names with spaces, e.g. `--load-preset "AMD diagnostics"` |
 
 ## Settings page
 
@@ -180,6 +180,11 @@ DLSS is experimental too. None of these choices enables frame generation.
 When the run selects DLSS or FSR, the launcher adds `no_descriptor_heap` to
 `VKD3D_CONFIG` and keeps the other flags. This also applies to an inherited upscaler choice.
 
+Under **Render scale (upscaler off)**, choose **Native (full resolution)**
+(`LARP_NATIVE_RENDER=1`) to keep TAA2 for anti-aliasing only. At 4K with Upscaler off,
+stock TAA2 draws 2560x1440 and native draws 3840x2160. Ultrawide already uses native TAA2 scale.
+DLSS, FSR and DittoSR ignore this switch. Restart after changing it.
+
 **Resolution** sets the game's output size (`LARP_RESOLUTION`). Choose 1920x1080,
 2560x1440 or 3840x2160 for 16:9. For native ultrawide, choose 2560x1080, 3440x1440
 or 5120x1440. The scene fills the wide screen and the HUD stays in a centered 16:9 area
@@ -246,8 +251,9 @@ With Cheats on, **Vehicle speed** adds a speedometer to both sizes of larp's F9 
 Choose km/h or mph in Gameplay; the default is Off. A dash means there is no checked
 reading, including on foot or when the vehicle's motion disagrees with its velocity.
 
-The larp base loads the vkd3d-proton build chosen on the Settings page, `prefix-diag2` by
-default. The run's `run.env` names the engine and the binary in its header, and the run
+The larp base loads the vkd3d-proton build chosen on the Settings page, `prefix-player` by
+default. That build has the same patches as `prefix-diag2` without trace logging or assertions;
+the diagnostics profiles switch to `prefix-diag2`. The run's `run.env` names the engine and the binary in its header, and the run
 folder keeps its `victory-world-` name.
 
 ## Graphics card
@@ -298,16 +304,20 @@ launcher checks it too.
 
 `--card nvidia` or `--card amd` saves the choice from the command line.
 
-All twelve play profiles use the older descriptor path, including profiles with Upscaler Off. On the older path the stock builds take at most 1,000,000 views in a
+The DLSS and FSR profiles use the older descriptor path. The other play profiles leave the descriptor path to vkd3d-proton.
+On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
 `prefix-v32-bigheap` take 2^22 views.
 
 ## Built-in profiles
 
-Choose your card and output size. A name without a DLSS or FSR suffix leaves Upscaler
+Choose your card and output size. A name without a suffix leaves Upscaler
 at Off: the title uses its own upscaler unless you override it in the environment.
-The plain profiles set neither render scale nor sharpening. The three AMD FSR profiles
-select FSR 4 (experimental) and fall back to FSR 3.1 if the sidecar cannot run.
+For full resolution with the title's anti-aliasing, choose the matching `native` profile:
+NVIDIA 1080p native, NVIDIA 1440p native, NVIDIA 4K native, AMD 1080p native,
+AMD 1440p native or AMD 4K native. Each changes only `LARP_NATIVE_RENDER` from
+the plain profile. The GPU draws 2.25 times as many scene pixels.
+The three AMD FSR profiles select FSR 4 (experimental) and fall back to FSR 3.1 if the sidecar cannot run.
 
 | Output | Title's upscaler | DLSS or FSR | DLSS or FSR render size |
 | --- | --- | --- | --- |
@@ -315,16 +325,18 @@ select FSR 4 (experimental) and fall back to FSR 3.1 if the sidecar cannot run.
 | 2560x1440 | NVIDIA 1440p, AMD 1440p | NVIDIA 1440p DLSS, AMD 1440p FSR | Quality, 1712x960 |
 | 3840x2160 | NVIDIA 4K, AMD 4K | NVIDIA 4K DLSS, AMD 4K FSR | Quality, 2560x1440 |
 
-All twelve open fullscreen with a 60 fps cap and the same audio settings. AMD selects Mesa
+All eighteen open fullscreen with a 60 fps cap and the same audio settings. AMD selects Mesa
 and its shader cache. NVIDIA selects the NVIDIA driver cache and enables Smooth Motion.
-Sharpening, the DLSS model and frame generation keep their defaults. None of the twelve
+Sharpening, the DLSS model and frame generation keep their defaults. None of the eighteen
 has been played. The DLSS and FSR scale choices come from a CPU-bound 1080p run on the
 RTX 5090. At about 50 fps, the GPU needed only 2 ms per frame.
 
-The diagnostics profile enables larp debug logging and vkd3d-proton command-list breadcrumbs. Select the card after loading it. The
-profile changes settings, not binaries. To use diagnostics compiled into larp, build
-with `--features larp-diagnostics --target-dir target/larp-diag` and set `NATIV64_RUN`
-in the extra line to that runner's full path.
+Frame captures, write-watch history, vkd3d-proton fault reports and the hang watcher are
+off by default, including in all play profiles.
+
+Linux chooses which CPUs run the title's threads. To use the CPU masks the title asks for,
+turn on **Apply the title's thread affinity** (`NATIV64_THREAD_AFFINITY=1`). This does not
+change thread priorities.
 
 A built-in profile cannot be deleted or changed from the launcher. If you save a preset
 under a built-in's name, your preset takes its place in the list. Delete yours and the
@@ -334,6 +346,19 @@ The profiles are in `launcher/nativ64_launcher/profiles.toml`. A profile can sta
 profile or from a preset of yours. It overrides individual settings and can append extra
 variables. A comment above each value or group of values says where it comes
 from and how sure it is. A test checks every name and value against the settings table.
+
+### Reporting a problem
+
+To report a crash or freeze, load `NVIDIA diagnostics` or `AMD diagnostics`
+for your card and reproduce the problem. Both use the matching 1440p play settings.
+They select the `prefix-diag2` build, turn on captures, write-watch history, the hang watcher
+and fault reports, name GPU objects and trace texture heaps.
+Expect slower play and bigger logs. Send the run's `title.log`, or run
+`nativ64-launcher --zip-logs` to package the latest run's logs without screenshots or saves.
+
+The regular runner saves PNG frames. For render-target and operation dumps, build with
+`--features larp-diagnostics --target-dir target/larp-diag` and set `NATIV64_RUN`
+in the extra line to that runner's full path.
 
 ## Play, Stop and Check
 

@@ -57,10 +57,11 @@ for card, name in found.items():
     print(card, name)
 PY
 }
+detected_nvidia= detected_amd=
 while read -r card name; do
     case $card in
-        nvidia) export NATIV64_CARD_NVIDIA=${NATIV64_CARD_NVIDIA:-$name} ;;
-        amd) export NATIV64_CARD_AMD=${NATIV64_CARD_AMD:-$name} ;;
+        nvidia) detected_nvidia=$name; export NATIV64_CARD_NVIDIA=${NATIV64_CARD_NVIDIA:-$name} ;;
+        amd) detected_amd=$name; export NATIV64_CARD_AMD=${NATIV64_CARD_AMD:-$name} ;;
     esac
 done < <(command -v python3 >/dev/null && detect_cards 2>/dev/null || true)
 
@@ -143,8 +144,13 @@ self_check() {
     else
         note "no graphical display configured: play needs Wayland or X11 unless explicitly headless"
     fi
-    [[ -n ${NATIV64_CARD_NVIDIA:-} ]] && pass "NVIDIA card: ${NATIV64_CARD_NVIDIA}" || note "no NVIDIA card found"
-    [[ -n ${NATIV64_CARD_AMD:-} ]] && pass "AMD card: ${NATIV64_CARD_AMD}" || note "no AMD card found"
+    [[ -z $detected_nvidia ]] || pass "Detected NVIDIA card: $detected_nvidia"
+    [[ -z $detected_amd ]] || pass "Detected AMD card: $detected_amd"
+    if [[ -z $detected_nvidia && -z $detected_amd ]]; then
+        note "No NVIDIA or AMD render node detected. Check your graphics driver."
+    else
+        note "One vendor is enough. Select your card under Settings > Graphics card."
+    fi
     command -v systemd-run >/dev/null && pass "systemd-run (memory bound of a run)" || note "no systemd-run: runs are not memory bounded"
     # The launcher, in a throwaway configuration so that nothing of the user's is touched.
     if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then

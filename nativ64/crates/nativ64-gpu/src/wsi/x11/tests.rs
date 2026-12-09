@@ -65,6 +65,35 @@ fn private_display() {
 }
 
 #[test]
+#[ignore = "private Xvfb window cursor gate"]
+fn window_cursor() -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    private_display();
+    let mut b = X11Backend::with_sink(|_| {})?;
+    b.on_create(7, 640, 480, "Cursor fixture");
+    b.call(|s| {
+        let w = &s.wins[&7];
+        let legacy = std::env::var("NATIV64_CURSOR").as_deref() == Ok("show");
+        let expected = if legacy {
+            x11rb::NONE
+        } else {
+            s.pointer.cursor
+        };
+        if !legacy {
+            assert_ne!(
+                expected,
+                x11rb::NONE,
+                "need a blank cursor even without XI2"
+            );
+        }
+        for id in [w.parent, w.child] {
+            assert!(s.conn.xtest_compare_cursor(id, expected)?.reply()?.same);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "private Xvfb protocol gate"]
 fn protocol() -> Result<()> {
     private_display();

@@ -1,5 +1,9 @@
 //! Host window-system integration: Wayland surfaces and input, and opt-in XCB windows.
 //!
+//! Wayland and X11 hide the desktop cursor over the game even when the pointer is free.
+//! Wayland supplies an arrow for clickable title menus; the map draws its own reticle.
+//! `NATIV64_CURSOR=show` restores the previous uncaptured cursor and Wayland UI arrow behavior.
+//!
 //! A host component that watches keys of its own in the title's window (a renderer's overlay
 //! keys) can set a key observer ([`set_key_observer`]); the backends tell it every key event of
 //! their keyboard, in raw evdev codes, and the keyboard's focus. Without one nothing changes.
@@ -15,7 +19,7 @@ pub mod wayland;
 pub mod x11;
 
 /// Default title for renderer-backed runs. Keep in sync with `nativ64_launcher.WINDOW_TITLE`.
-pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.3.0";
+pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.3.5";
 
 /// What a backend's keyboard does, as the key observer is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

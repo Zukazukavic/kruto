@@ -35,6 +35,9 @@ const PLACED: [(&str, &[(&str, &str)]); 7] = [
 fn config(scenario: &str) -> Config {
     let build = Config::this_build();
     match scenario {
+        "retail native 1440p" | "retail stock 1440p" | "retail stale temporal" => Config {
+            resolution: Some((2560, 1440)), range_allocator: true, ..build
+        },
         "2560x1440" => Config { resolution: Some((2560, 1440)), ..build },
         s if s.starts_with("retail wide ") => {
             let (w,h) = s.split_whitespace().nth(2).unwrap().split_once('x').unwrap();
@@ -153,6 +156,31 @@ fn every_table_applies_where_only_its_expected_bytes_are() {
 }
 
 #[test]
+fn native_render_request_leaves_an_unreviewed_image_untouched() {
+    let out = common::in_child(CHILD_TEST, "unreviewed temporal", &[("LARP_NATIVE_RENDER", "1")]);
+    assert!(out.status.success(), "{}", said(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("title render scale unchanged (native TAA2 patch refused: source PE SHA-256"));
+}
+
+#[test]
+#[ignore = "requires reviewed source PE"]
+fn ordinary_output_changes_only_the_taa2_scale_when_requested() {
+    let path = std::env::var("NATIV64_TITLE_EXE").unwrap_or_default();
+    for (name, title_scale, log_scale) in [("retail native 1440p", "1", "1.0"),
+                                          ("retail stock 1440p", "0", "0.667"),
+                                          ("retail stale temporal", "1", "unchanged")] {
+        let out = common::in_child(CHILD_TEST, name, &[("NATIV64_TITLE_EXE", &path),
+            ("LARP_RESOLUTION", "2560x1440"), ("LARP_UPSCALER", "0"), ("LARP_NATIVE_RENDER", title_scale)]);
+        assert!(out.status.success(), "{name}: {}", said(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<_> = stderr.lines().filter_map(|s| s.strip_prefix("nativ64-larp: title render scale ")).collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(log_scale), "{name}: {}", lines[0]);
+    }
+}
+
+#[test]
 #[ignore = "requires reviewed source PE"]
 fn native_output_owns_all_five_sites_for_each_mode_and_console() {
     let path = std::env::var("NATIV64_TITLE_EXE").unwrap_or_default();
@@ -258,12 +286,16 @@ fn input_hooks_require_the_mapped_build() {
 /// detour observes the pick. No provider probe or FG setup is allowed in this CPU test.
 #[test]
 fn opt_in_with_an_incomplete_binder_only_observes_the_pick() {
-    let out = common::in_child(CHILD_TEST, "missing ffxQuery", &[("LARP_UPSCALER", "dlss")]);
-    assert!(out.status.success(), "{}", said(&out));
-    let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
-    let sr = lines.iter().find(|l| l.name == "upscaler").unwrap();
-    assert_eq!(sr.placed, Some([1, 0, 0]));
-    assert!(sr.line.contains("no bound import ffxQuery"), "{}", sr.line);
+    for provider in ["dlss", "fsr", "dittosr", "3"] {
+        let out = common::in_child(CHILD_TEST, "missing ffxQuery", &[("LARP_UPSCALER", provider), ("LARP_NATIVE_RENDER", "1")]);
+        assert!(out.status.success(), "{provider}: {}", said(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("LARP_NATIVE_RENDER=1 ignored: external upscaler requested"));
+        let lines = common::set_lines(&stderr);
+        let sr = lines.iter().find(|l| l.name == "upscaler").unwrap();
+        assert_eq!(sr.placed, Some([1, 0, 0]));
+        assert!(sr.line.contains("no bound import ffxQuery"), "{}", sr.line);
+    }
 }
 
 /// The child's part of [`every_table_applies_where_only_its_expected_bytes_are`]: nothing when
@@ -322,6 +354,16 @@ fn package_in_a_child_process() {
         seeded.extend(common::of_set(&common::sites(&Config { resolution: Some((3440,1440)), ..config }), "native_output"));
         let bad = if scenario.ends_with("padding") { "settings padding" } else { "frame_reset_cb_output_render_size" };
         *seeded.iter_mut().find(|site| site.name == bad).unwrap().expect.last_mut().unwrap() ^= 1;
+    }
+
+    // Seed stock bytes on ordinary output too. Only the reviewed opt-in case may change them.
+    let mut temporal = common::temporal_site("native_taa2");
+    if scenario == "retail stale temporal" { temporal.expect[0] ^= 1; }
+    if !seeded.iter().any(|site| site.rva == temporal.rva) {
+        seeded.push(temporal.clone());
+        if scenario == "retail native 1440p" {
+            sites.push(temporal);
+        }
     }
 
     // the builder's four imports, bound by the loader's import hook before the provider runs

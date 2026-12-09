@@ -302,6 +302,10 @@ class SettingsPage(QtWidgets.QWidget):
 
     def update_diff(self) -> None:
         c = self.core.compose()
+        # Match the runner after inherited variables and the extra line. Keep the
+        # stored scale choice so switching back to TAA2 restores it.
+        provider = c.environ(os.environ).get("LARP_UPSCALER", "off").strip().lower()
+        self.combos["LARP_NATIVE_RENDER"].setEnabled(provider in {"off", "0"})
         lines = [f"error: {e}" for e in c.errors] + [f"note: {n}" for n in c.notes]
         diffs = self.core.differences(c)
         lines += diffs or ["nothing: the next run uses the defaults"]

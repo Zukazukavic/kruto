@@ -1,6 +1,10 @@
 //! Shared window settings and guest message policy.
 use nativ64::windowing::{Msg, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE, WM_SIZE};
 
+pub(super) fn hide_window_cursor() -> bool {
+    std::env::var("NATIV64_CURSOR").as_deref() != Ok("show")
+}
+
 pub(super) fn makelong(lo: i32, hi: i32) -> isize {
     ((lo as u16 as u32) | ((hi as u16 as u32) << 16)) as isize
 }

@@ -27,7 +27,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.3.0")
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.3.5")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -45,19 +45,19 @@ class Cli(TempHome):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         lines = r.stdout.splitlines()
         self.assertIn("-u NATIV64_INPUT_SCRIPT", lines)
-        self.assertIn("VICTORY_REFRESH_CHECK=1", lines)
-        self.assertIn("LARP_CAPTURE=<run dir>/frames", lines)
+        self.assertIn("VICTORY_REFRESH_CHECK=0", lines)
+        self.assertNotIn("LARP_CAPTURE=<run dir>/frames", lines)
         self.assertFalse(any(line.startswith("VICTORY_MENU_FILE=") for line in lines))
         self.assertFalse((self.root / "state").exists(), "--print-env wrote something")
 
     def test_print_env_resolves_inherited_upscaler_in_diagnostics(self):
         self.fake_larp_binary()
         core = Core(self.paths)
-        core.store.apply_snapshot(core.presets.get("diagnostics"))
+        core.store.apply_snapshot(core.presets.get("AMD diagnostics"))
         with patch.dict(os.environ, {"LARP_UPSCALER": "2"}):
             code, out = self.run_cli("--print-env", core=core)
         self.assertEqual(code, 0, out)
-        self.assertIn("VKD3D_CONFIG=fault,breadcrumbs,no_descriptor_heap", out.splitlines())
+        self.assertIn("VKD3D_CONFIG=fault,no_descriptor_heap", out.splitlines())
 
     def test_config_file_sets_the_game_folder(self):
         self.with_xdg()

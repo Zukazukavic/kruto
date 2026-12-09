@@ -158,13 +158,13 @@ class VictoryFile(TempHome):
 
     def test_back_to_default_removes_the_line_and_empty_means_unset(self):
         core = Core(self.paths)
-        core.store.set("VICTORY_REFRESH_CHECK", "")
-        self.assertEqual(self.read(), "VICTORY_REFRESH_CHECK=\n")
+        # A legacy settings file can contain an explicit unset.
+        self.write("VICTORY_REFRESH_CHECK=\n")
         self.assertEqual(core.store.values()["VICTORY_REFRESH_CHECK"], "")
         self.assertIn("VICTORY_REFRESH_CHECK", core.compose().unset)
-        core.store.set("VICTORY_REFRESH_CHECK", "1")
+        core.store.set("VICTORY_REFRESH_CHECK", "0")
         self.assertEqual(self.read(), "")
-        self.assertEqual(core.store.values()["VICTORY_REFRESH_CHECK"], "1")
+        self.assertEqual(core.store.values()["VICTORY_REFRESH_CHECK"], "0")
 
     def test_aliases_show_as_their_choice_and_stay_untouched(self):
         self.write("VICTORY_REFRESH_CHECK=\n")

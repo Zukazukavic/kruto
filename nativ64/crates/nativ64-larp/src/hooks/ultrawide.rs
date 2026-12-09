@@ -47,12 +47,7 @@ fn profile((w, h): (u32, u32), series_s: bool) -> PatchSet {
             Patch::new("settings padding", PADDING, &[0xcc; 59], &code),
             Patch::new("settings copy", COPY, &STORE, &branch),
             Patch::new("SDR mode", 0x0615_c100, &mode(3840, 2160), &mode(w, h)),
-            Patch::new(
-                "temporal scale",
-                0x028f_1e7e,
-                &(2.0f32 / 3.0).to_le_bytes(),
-                &1f32.to_le_bytes(),
-            ),
+            super::temporal::patch(),
             Patch::new("UI pool", pool, &old, &new),
         ],
     }

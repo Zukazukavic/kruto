@@ -58,7 +58,7 @@ class Default(LarpHome):
     def test_the_default_environment_is_the_larp_bases(self):
         core = Core(self.paths)
         c = core.compose(RUN)
-        lib = self.paths.vkd3d / "prefix-diag2" / "lib"
+        lib = self.paths.vkd3d / "prefix-player" / "lib"
         self.assertEqual(c.set["NATIV64_RUN"], str(self.paths.larp_binary))
         self.assertEqual(c.set["NATIV64_D3D12"], "larp")
         self.assertEqual(c.set["__GL_SHADER_DISK_CACHE_PATH"],

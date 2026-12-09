@@ -89,9 +89,9 @@
 //! key observer (`super::set_key_observer`) is told every key and the focus (`enter`, `leave`,
 //! the seat losing its keyboard), whatever the key map does with them.
 //!
-//! Keyboard and mouse sticks (on unless `NATIV64_KBM=0`, which keeps only the buttons above and
-//! binds no pointer object): W/A/S/D are the left stick, Left Shift / C the left / right stick
-//! clicks, F / R the left / right trigger, handed to `gameinput::set_keyboard_axes` with the
+//! Keyboard and mouse sticks (on unless `NATIV64_KBM=0`, which keeps only the buttons above):
+//! W/A/S/D are the left stick, Left Shift / C the left / right stick clicks, F / R the left /
+//! right trigger, handed to `gameinput::set_keyboard_axes` with the
 //! buttons. Mouse look needs `zwp_relative_pointer_manager_v1` and `zwp_pointer_constraints_v1`
 //! (without them absolute title UI input is still available). A left click in the window
 //! asks for a one-shot pointer lock on the surface under the pointer; once `locked`, the
@@ -99,7 +99,7 @@
 //! mouse buttons are triggers and a stick click (left = right trigger, right = left trigger,
 //! middle = right stick click). The capturing click presses nothing. F10, keyboard `leave`,
 //! `unlocked` (the compositor ends a one-shot lock on focus changes) and destroying the window
-//! end the capture. Confirmed title UI gets an unlocked compositor cursor.
+//! end the capture. Cursor visibility is independent of capture (see the wsi module).
 //!
 //! `NATIV64_CONTROLS=pc` (or a `NATIV64_CONTROLS_INI` file; both need the keyboard/mouse
 //! fallback) replaces the key map above with `gameinput::bindings`' PC one, and while captured
@@ -563,6 +563,7 @@ struct State {
     /// Mouse look (`NATIV64_KBM`): both managers, independent of absolute UI input.
     look: Option<(ZwpRelativePointerManagerV1, ZwpPointerConstraintsV1)>,
     pointer: Option<Pointer>,
+    hide_cursor: bool,
     arrow: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
     key_surface: Option<wl_surface::WlSurface>,
     wins: HashMap<usize, Win>,
@@ -654,6 +655,7 @@ impl WaylandBackend {
             input: Input::new(kbm_enabled()).with_pc(gameinput::bindings::pc()),
             look: None,
             pointer: None,
+            hide_cursor: hide_window_cursor(),
             arrow: None,
             key_surface: None,
             wins: HashMap::new(),
@@ -710,7 +712,7 @@ impl WaylandBackend {
             eprintln!("nativ64-gpu: wayland: NATIV64_KBM=0: keyboard buttons only, no sticks, triggers or mouse");
         }
         // The seat proxy is kept by the queue; its capability events create the keyboard (and
-        // the pointer, for mouse look).
+        // the pointer, for cursor visibility and mouse input).
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
         let _ = queue.roundtrip(&mut state);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1269,8 +1271,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     }
 }
 
-/// The seat's pointer, held only for mouse look: its relative motion, the surface it is over
-/// and the lock while one is asked for or active.
+/// The seat pointer controls the cursor even when mouse input is disabled.
 struct Pointer {
     pointer: wl_pointer::WlPointer,
     relative: Option<ZwpRelativePointerV1>,
@@ -1281,6 +1282,20 @@ struct Pointer {
     session: Option<ui::Session>,
     surface: Option<wl_surface::WlSurface>,
     lock: Option<ZwpLockedPointerV1>,
+}
+
+fn needs_seat_pointer(hide_cursor: bool, mouse_look: bool, menu_input: bool) -> bool {
+    hide_cursor || mouse_look || menu_input
+}
+
+// A menu hit moves widget focus, not a title cursor. The map has its own reticle.
+fn wants_ui_arrow(hide_cursor: bool, mode: Option<ui::Mode>, shown: bool, locked: bool) -> bool {
+    if hide_cursor {
+        mode == Some(ui::Mode::Menu)
+    } else {
+        // Legacy: leave an installed arrow alone until a lock is requested.
+        mode.is_some() || shown && !locked
+    }
 }
 
 impl State {
@@ -1300,7 +1315,13 @@ impl State {
             p.scroll = ScrollFrame::default();
             p.session = session;
         }
-        if session.is_some() && !p.shown {
+        let arrow = wants_ui_arrow(
+            self.hide_cursor,
+            session.map(ui::Session::mode),
+            p.shown,
+            p.lock.is_some(),
+        );
+        if arrow && !p.shown {
             if let Some((surface, buffer)) = &self.arrow {
                 p.pointer.set_cursor(p.serial, Some(surface), 0, 0);
                 surface.attach(Some(buffer), 0, 0);
@@ -1308,7 +1329,7 @@ impl State {
                 surface.commit();
                 p.shown = true;
             }
-        } else if session.is_none() && p.shown && p.lock.is_some() {
+        } else if !arrow && p.shown {
             p.pointer.set_cursor(p.serial, None, 0, 0);
             p.shown = false;
         }
@@ -1449,10 +1470,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             }
             _ => {}
         }
-        // Absolute UI needs only the seat pointer.
+        // Hiding the compositor cursor needs enter serials, not mouse-look extensions.
         let pointer = caps.contains(wl_seat::Capability::Pointer);
         match (pointer, st.pointer.is_some(), &st.look) {
-            (true, false, look) if look.is_some() || st.input.kbm && gameinput::mnk::enabled() => {
+            (true, false, look)
+                if needs_seat_pointer(
+                    st.hide_cursor,
+                    look.is_some(),
+                    st.input.kbm && gameinput::mnk::enabled(),
+                ) =>
+            {
                 let p = seat.get_pointer(qh, ());
                 let relative = look
                     .as_ref()
@@ -1544,6 +1571,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_y,
             } => {
                 if let Some(p) = st.pointer.as_mut() {
+                    if st.hide_cursor {
+                        pointer.set_cursor(serial, None, 0, 0);
+                    }
                     p.serial = serial;
                     p.xy = [surface_x, surface_y];
                     p.shown = false;
@@ -1796,6 +1826,26 @@ impl Dispatch<XdgToplevel, usize> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_hiding_needs_enter_events_even_without_mouse_input() {
+        assert!(needs_seat_pointer(true, false, false));
+        assert!(!needs_seat_pointer(false, false, false));
+        assert!(needs_seat_pointer(false, true, false));
+        assert!(needs_seat_pointer(false, false, true));
+    }
+
+    #[test]
+    fn only_a_clickable_menu_needs_the_wayland_arrow() {
+        use ui::Mode::{Map, Menu};
+        assert!(wants_ui_arrow(true, Some(Menu), false, false));
+        assert!(!wants_ui_arrow(true, Some(Map), true, false));
+        assert!(!wants_ui_arrow(true, None, true, false)); // menu closed before capture
+        assert!(!wants_ui_arrow(true, None, false, false)); // F10
+        assert!(wants_ui_arrow(false, Some(Map), false, false));
+        assert!(wants_ui_arrow(false, None, true, false));
+        assert!(!wants_ui_arrow(false, None, true, true));
+    }
 
     #[test]
     fn states_decode() {

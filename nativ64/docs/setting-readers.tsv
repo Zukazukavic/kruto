@@ -1,6 +1,7 @@
 kind	name	reader
 switch	card	launcher/nativ64_launcher/compose.py:223
 switch	LARP_UPSCALER	../larp-native/crates/larp-gpu/src/dlss.rs:73,961; ../larp-native/crates/larp-gpu/src/dlss.rs:952
+switch	LARP_NATIVE_RENDER	crates/nativ64-larp/src/hooks/mod.rs:61; crates/nativ64-larp/src/hooks/temporal.rs:12
 switch	LARP_RESOLUTION	crates/nativ64-larp/src/hle/settings.rs:198; crates/nativ64-larp/src/hooks/mod.rs:45; crates/nativ64-larp/src/hooks/ultrawide.rs:85
 switch	LARP_HUD_PLACEMENT	crates/nativ64-larp/src/hle/settings.rs:198,321
 switch	LARP_HUD_SCALE	crates/nativ64-larp/src/hle/settings.rs:198,322
@@ -98,6 +99,7 @@ runtime env	NATIV64_PAD_PS5_HIDAPI	crates/nativ64/src/gameinput/sdl.rs:173
 runtime env	NATIV64_PAD_STEAM_HIDAPI	crates/nativ64/src/gameinput/sdl.rs:172
 runtime env	NATIV64_INPUT_SCRIPT	crates/nativ64/src/gameinput.rs:1313
 runtime env	NATIV64_INPUT_SOCKET	crates/nativ64/src/gameinput.rs:1318
+runtime env	NATIV64_CURSOR	crates/nativ64-gpu/src/wsi/policy.rs:5
 runtime env	NATIV64_KBM	crates/nativ64-gpu/src/wsi/wayland.rs:602
 runtime env	NATIV64_LARP_BCPACK	crates/nativ64-larp/src/glue.rs:129
 runtime env	NATIV64_LARP_CARD_BUDGET_MB	crates/nativ64-larp/src/d3d12.rs:92

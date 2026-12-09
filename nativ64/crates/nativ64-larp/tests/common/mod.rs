@@ -228,6 +228,10 @@ pub fn range_sites() -> [Site; 2] {
      patch("range_allocator", "is_free_node", FREE_NODE.rva, FREE_NODE.old, FREE_NODE.new)]
 }
 
+pub fn temporal_site(set: &'static str) -> Site {
+    patch(set, "temporal scale", 0x28f1e7e, &[0xab,0xaa,0x2a,0x3f], &[0,0,0x80,0x3f])
+}
+
 // Independent fixtures for the native mode and its fixed 4K UI layout.
 fn native_sites(w: u32, h: u32, series_s: bool) -> Vec<Site> {
     let size: u32 = match (w,h) {
@@ -245,7 +249,7 @@ fn native_sites(w: u32, h: u32, series_s: bool) -> Vec<Site> {
     code.extend_from_slice(&[0x48,0x89,0x86,0x54,6,0,0,0xc5,0xf8,0x77,0xe9,0xe5,0x18,0x77,0xfc,0xcc,0xcc]);
     vec![
         patch(set, "SDR mode", 0x615c100, &mode(3840,2160), &mode(w,h)),
-        patch(set, "temporal scale", 0x28f1e7e, &[0xab,0xaa,0x2a,0x3f], &[0,0,0x80,0x3f]),
+        temporal_site(set),
         patch(set, "console pool", pool as usize, &old, &new),
         patch(set, "settings copy", 0x1d70b98, &[0xc5,0xfc,0x11,0x86,0x38,6,0,0,0xc5,0xf8,0x77],
             &[0xe9,0xe8,0xe6,0x88,3,0x90,0x90,0x90,0x90,0x90,0x90]),

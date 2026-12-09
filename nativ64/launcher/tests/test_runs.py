@@ -41,7 +41,7 @@ class Play(TempHome):
         self.assertTrue(log.endswith("exit 3\n"))
         env = (d / "run.env").read_text()
         self.assertIn("# differs: VICTORY_DSP_GAIN=1", env)
-        self.assertIn(f"LARP_CAPTURE={d}/frames", env)
+        self.assertNotIn("LARP_CAPTURE=", env)
         self.assertEqual(history.parse_run_env(d / "run.env")[0], "VICTORY_DSP_GAIN=1    [settings file]")
         run = history.load_run(d, core.cache)
         self.assertEqual(run.exit, 3)
@@ -50,7 +50,7 @@ class Play(TempHome):
         self.assertEqual(run.summary["saves"], 1)
         current = json.loads(core.runner.current_file.read_text())
         self.assertEqual(current["dir"], str(d))
-        wait_for(lambda: (d / "watch.log").exists())
+        self.assertFalse((d / "watch.log").exists())
 
     def test_input_variables_never_reach_the_run(self):
         core, name = self.core()
@@ -109,7 +109,7 @@ class Play(TempHome):
 
     def test_hang_watcher_writes_stacks_then_ends(self):
         core, name = self.core(watch_args=["--interval", "0.1", "--still", "0.5", "--dump", "echo", "stacks of {pid}"])
-        core.store.set_many({}, extra="FAKE_MODE=hang")
+        core.store.set_many({"hang-watch": "on"}, extra="FAKE_MODE=hang")
         rec = core.play()
         d = rec.log.parent
         titles = wait_for(lambda: core.runner.titles_of(rec))

@@ -27,8 +27,8 @@ DIST="$ROOT/dist"
 
 die() { printf 'package.sh: %s\n' "$*" >&2; exit 1; }
 
-for f in run.sh nativ64/target/larp/release/nativ64-run lib/vkd3d/prefix-diag2/lib/libvkd3d-proton-d3d12.so \
-         lib/vkd3d/prefix-diag2/lib/libvkd3d-proton-d3d12core.so lib/dxc/libdxcompiler.so \
+for f in run.sh nativ64/target/larp/release/nativ64-run \
+         lib/vkd3d/prefix-{diag2,player}/lib/libvkd3d-proton-{d3d12,d3d12core}.so lib/dxc/libdxcompiler.so \
          nativ64/target/shader-replace nativ64/launcher/nativ64-launcher scripts/run-title.sh; do
     [[ -e $STAGE/$f ]] || die "build/stage/$f is missing: run ./build.sh first"
 done

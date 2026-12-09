@@ -347,9 +347,9 @@ class Vkd3dChoices(CardHome):
     def test_the_build_and_the_flag_are_choices_and_the_defaults_stay(self):
         t = load_table()
         prefix, config = t.by_id("VKD3D_PREFIX"), t.by_id("VKD3D_CONFIG")
-        self.assertEqual([c.value for c in prefix.choices], ["prefix-diag2", "prefix-diag2s", "prefix-bigheap", "prefix-v32-diag2", "prefix-v32-bigheap"])
+        self.assertEqual([c.value for c in prefix.choices], ["prefix-player", "prefix-diag2", "prefix-diag2s", "prefix-bigheap", "prefix-v32-diag2", "prefix-v32-bigheap"])
         self.assertEqual([c.value for c in config.choices], ["fault", "fault,breadcrumbs", "fault,no_descriptor_heap", ""])
-        self.assertEqual((prefix.default, config.default), ("prefix-diag2", "fault"))
+        self.assertEqual((prefix.default, config.default), ("prefix-player", ""))
         self.assertIn("1,000,000", prefix.description)
         self.assertIn("older descriptor path", config.description)
         self.assertIn("command-list breadcrumbs", config.description)
@@ -361,8 +361,8 @@ class Vkd3dChoices(CardHome):
         self.assertEqual((c.set["VKD3D_CONFIG"], c.source["VKD3D_CONFIG"]), ("fault,no_descriptor_heap", "launcher"))
         Core(self.paths).store.defaults()
         c = self.compose("nvidia")
-        self.assertEqual(c.set["VKD3D_CONFIG"], "fault")
-        self.assertIn("/prefix-diag2/lib/", c.set["LD_PRELOAD"])
+        self.assertNotIn("VKD3D_CONFIG", c.set)
+        self.assertIn("/prefix-player/lib/", c.set["LD_PRELOAD"])
 
 
 class DriverCache(CardHome):

@@ -653,9 +653,23 @@ fn placed(w: Work, root: Option<[f32; 4]>, placement: Placement) {
     })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Session(u64);
+pub struct Session {
+    epoch: u64,
+    mode: Mode,
+}
+impl Session {
+    pub fn mode(self) -> Mode {
+        self.mode
+    }
+}
 pub fn session() -> Option<Session> {
-    access(|s, t| (s.current(t) != Mode::Unknown).then_some(Session(s.epoch)))
+    access(|s, t| {
+        let mode = s.current(t);
+        (mode != Mode::Unknown).then_some(Session {
+            epoch: s.epoch,
+            mode,
+        })
+    })
 }
 fn event(key: Session, f: impl FnOnce(&mut Ui, u64)) {
     let arrival = Instant::now();
@@ -668,7 +682,7 @@ fn event(key: Session, f: impl FnOnce(&mut Ui, u64)) {
     } else if !blocked
         && !k.motion.captured
         && k.discarded_at.is_none_or(|cut| arrival > cut)
-        && key.0 == k.ui.epoch
+        && key.epoch == k.ui.epoch
         && k.ui.current(t) != Mode::Unknown
     {
         f(&mut k.ui, t);

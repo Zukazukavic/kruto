@@ -135,7 +135,7 @@ class Window(TempHome):
             close_window(dialog)
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.3.0")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.3.5")
 
     def test_help_is_the_last_tab_with_no_menu_bar(self):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
@@ -166,6 +166,26 @@ class Window(TempHome):
         self.w.settings.defaults_btn.click()
         self.assertEqual(self.w.settings.combos["VICTORY_DSP_GAIN"].currentData(), "")
         self.assertFalse(self.c.paths.victory_settings.read_text().strip())
+
+    def test_native_render_choice_follows_effective_upscaler_without_losing_selection(self):
+        page = self.w.settings
+        native, sr = (page.combos[k] for k in ("LARP_NATIVE_RENDER", "LARP_UPSCALER"))
+        with patch.dict(os.environ, {"LARP_UPSCALER": "0"}):
+            page.refresh()
+            self.assertTrue(native.isEnabled())
+            native.setCurrentIndex(native.findData("1"))
+            for provider in ("dlss", "fsr", "fsr4"):
+                sr.setCurrentIndex(sr.findData(provider))
+                self.assertFalse(native.isEnabled())
+            sr.setCurrentIndex(sr.findData("off"))
+            self.assertTrue(native.isEnabled())
+            self.assertEqual(native.currentData(), "1")
+        with patch.dict(os.environ, {"LARP_UPSCALER": "3"}):
+            page.refresh()
+            self.assertFalse(native.isEnabled())
+            self.c.store.set_many({}, extra="-u LARP_UPSCALER")
+            page.refresh()
+            self.assertTrue(native.isEnabled())
 
     def test_an_outside_change_of_the_file_shows(self):
         self.c.paths.victory_settings.parent.mkdir(parents=True, exist_ok=True)

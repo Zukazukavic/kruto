@@ -6,12 +6,40 @@ This repository does not hold game files and it does not explain how to get or d
 
 The port has been tested on one machine with two graphics cards (see [Tested on](#tested-on)).
 
-Jump to:
+## Quick start
 
-- [Use the release](#use-the-release) or [build from source](#build-from-source)
-- [Point it at your game files](#point-it-at-your-game-files)
-- [Choose settings for your hardware](#choosing-settings-for-your-hardware)
-- [Known issues](#known-issues)
+Use the release tarball. You do not need `build.sh` unless you are building from source.
+
+1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
+
+   ```sh
+   sha256sum -c nativ64-linux-1.3.5-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.3.5-x86_64.tar.zst
+   cd nativ64-linux-1.3.5-x86_64
+   ```
+
+2. Create `~/.config/nativ64-launcher/` if needed. In that folder, write `config.toml`
+   with the path to the folder containing `MicrosoftGame.config`:
+
+   ```toml
+   game_dir = "/path/to/the/game"
+   ```
+
+   This is the only file you need to edit.
+3. Optionally run `./run.sh --self-check`. Its card lines list the NVIDIA and AMD cards it
+   found. One vendor is enough. This check does not choose the card or read any game files.
+4. Run `./run.sh` to open the launcher. On **Settings**, choose **Graphics card** and load
+   a profile for that card and your screen. The launcher starts on NVIDIA, even on an AMD-only
+   machine. It does not switch on its own. Set **Graphics card** to **AMD** and load an AMD
+   profile before you press Prepare or Play. Set the upscaler, render scale, frame cap and diagnostics profiles here.
+   You do not need environment variables.
+5. On **Prepare**, press **Prepare** to translate shaders before playing. This is optional
+   and reduces first-run stutter. Prepare again if you change cards. A message about a
+   previous prepare means the shader cache was for another card, not that yours is wrong.
+6. On **Run**, press **Play**.
+
+See [hardware settings](#choosing-settings-for-your-hardware), [Reporting a problem](#reporting-a-problem)
+or [Known issues](#known-issues). To compile the port yourself, see [Build from source](#build-from-source).
 
 ## How it works
 
@@ -46,7 +74,7 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.3.0 in their titles. Load a hardware
+The launcher and the game window show version 1.3.5 in their titles. Load a hardware
 preset in Settings, or choose each setting yourself. The Help tab opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
@@ -83,23 +111,7 @@ A tarball built on the tested system needs glibc 2.44 or newer, so it runs only 
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
 older, build from source instead.
 
-Download `nativ64-linux-1.3.0-x86_64.tar.zst` and its `.sha256` file from
-this repository's Releases page into one folder, then:
-
-```
-sha256sum -c nativ64-linux-1.3.0-x86_64.tar.zst.sha256
-tar -xf nativ64-linux-1.3.0-x86_64.tar.zst
-cd nativ64-linux-1.3.0-x86_64
-./run.sh --self-check
-```
-
-From there, the steps are the same as for a source build:
-
-1. [Point it at your game files](#point-it-at-your-game-files) in `~/.config/nativ64-launcher/config.toml`.
-2. Run `./run.sh --check`. It loads the executable but runs none of it.
-3. Run `./run.sh --prepare` to translate the shaders, which takes about a minute.
-4. Run `./run.sh`, load the [preset](#choosing-settings-for-your-hardware) for your card and
-   screen, and press Play. The first start builds pipelines and can take a while.
+Follow the [quick start](#quick-start) to set up the launcher.
 
 Run everything from the unpacked folder. To update, unpack the new tarball next to the old
 one. Settings, caches and saves live in your home folder, so the new version keeps them.
@@ -122,7 +134,8 @@ game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
 
 `run.sh` picks the first NVIDIA card and the first AMD card it finds by PCI vendor, and
 `./run.sh --self-check` names them. The launcher's "Graphics card" setting chooses between
-the two. To pick another card, give a part of its name in the same file:
+them. Leave `card_nvidia` and `card_amd` unset unless you have several cards from the
+same vendor. To pick a particular one, give part of its name in the same file:
 
 ```toml
 card_nvidia = "RTX 4080"
@@ -134,7 +147,7 @@ and in the PCI name (`lspci`).
 
 `--game-dir DIR` on the command line overrides `game_dir` for one call.
 
-## First run
+## Command-line options
 
 ```
 ./run.sh --load-preset "NVIDIA 1080p"   # or "AMD 1080p", or a DLSS or FSR preset
@@ -150,58 +163,6 @@ Settings live in `~/.config/nativ64-launcher/`, caches and run logs in
 `./run.sh --zip-logs` packs the newest run's logs for a bug report, with your user name
 masked. [nativ64/docs/launcher.md](nativ64/docs/launcher.md) describes the launcher in full.
 
-## Build from source
-
-`./build.sh check` lists any missing tool with its package name on Arch, Fedora and
-Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
-C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
-Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
-
-```
-git clone <this repository>
-cd <its folder>
-./build.sh
-./run.sh --self-check
-```
-
-`build.sh` does this, and a second run redoes only what changed:
-
-1. installs the pinned Rust toolchain (`rust-toolchain.toml`) with rustup, or checks yours;
-2. downloads the `windows` Rust crates from crates.io and applies
-   `native-d3d12/patches/windows-rs/`;
-3. clones vkd3d-proton at a pinned commit with its submodules, applies
-   `patches/vkd3d-proton/` and builds it (`prefix-diag2`; `--vkd3d all` adds the other builds
-   the launcher offers);
-4. builds dxil-spirv from vkd3d-proton's submodule;
-5. fetches larp's replacement shaders (HLSL) from upstream larp at a pinned commit and checks
-   them against the pinned git tree id;
-6. downloads the DirectX Shader Compiler release v1.9.2609 (checksum pinned), which compiles
-   those shaders;
-7. reads the Linux NGX headers and static library from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS)
-   at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
-   at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
-8. builds `nativ64-run` with larp, and a second one with larp's diagnostics
-   (`--no-diagnostics` skips it);
-9. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
-10. stages everything with the launcher in `build/stage`, laid out as the release.
-
-Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
-`CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
-`LARP_SRC` a local larp clone and `DXC` an existing Linux dxc.
-Set `LARP_DLSS_SDK` to a DLSS checkout
-and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
-DLSS uses driver-installed NGX models. The build does not bundle them. It never downloads or reads game files.
-
-The public source does not generate the FSR 4 (experimental) shader and model binaries.
-Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of its
-`lib/fsr4/assets` directory before running `./build.sh`. The build verifies those files and
-stages them beside the sidecar. Without them the source build still supports FSR 3.1.
-Packaging requires the complete runtime set, not the SDK DLL or the extraction workspace.
-
-`./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
-libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
-loader, and it refuses to package a file that holds a path of the build machine.
-
 ## Choosing settings for your hardware
 
 Pick the row for your screen. Each preset selects the named graphics card, opens fullscreen,
@@ -215,7 +176,13 @@ reports a Series X console to the game and sets a 60 fps cap. For another card, 
 
 Resolution sets the output size, including the swap chain. Loading a preset starts from the
 switch defaults. The plain presets leave Upscaler off, so the game renders at two thirds of
-each output dimension and upscales the result.
+each output dimension and upscales the result on a 16:9 screen.
+
+For full resolution, set **Render scale (upscaler off)** to **Native (full resolution)**
+(`LARP_NATIVE_RENDER=1`) and restart. TAA2 still smooths edges. At 4K the game now draws
+3840x2160 instead of 2560x1440. Ultrawide already draws at full resolution.
+The matching profiles are `NVIDIA 1080p native`, `NVIDIA 1440p native`, `NVIDIA 4K native`,
+`AMD 1080p native`, `AMD 1440p native` and `AMD 4K native`.
 
 For an ultrawide screen, set Resolution to 2560x1080, 3440x1440 or 5120x1440. The scene
 fills the screen and the HUD stays in a centered 16:9 area at its normal size. Radar
@@ -249,7 +216,8 @@ Neither has been tried.
 
 The play presets use `no_descriptor_heap` to avoid a path that drew red lines on NVIDIA
 and deformed mouths on AMD. They also enable XMA audio, decode Opus on its own thread and honor the game's thread
-priorities. Frame captures and the refresh check stay off.
+priorities. Linux chooses which CPUs run the threads. To restore the game's CPU masks, turn on
+**Apply the title's thread affinity** (`NATIV64_THREAD_AFFINITY=1`).
 
 | Extra variable in each play preset | What it does |
 | --- | --- |
@@ -267,6 +235,9 @@ only `DISPLAY` is set, or when the Wayland connection fails. To pick one yoursel
 The game has not been tested on a real Xorg session.
 
 ### Mouse and keyboard
+
+The desktop pointer disappears over the game window without being captured. Set
+`NATIV64_CURSOR=show` to keep it visible.
 
 Turn on **Direct mouse camera** in the launcher (`LARP_MNK=1`). Click the window to capture
 the mouse, and press F10 to let it go. Mouse movement turns the camera and picks a slot on
@@ -338,12 +309,17 @@ None of these has been tried in play yet.
 Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
 extra line, remove it before changing the cap.
 
-`diagnostics` records renderer logs and command list progress. Use it for troubleshooting, not for play.
-Select your card after loading it.
-
 A cold start can take about 12 minutes. On the tested machine, Prepare translated the shaders
 in about 63 seconds on 32 threads. The driver still builds pipelines on the first run. The
 game accepts input once they're ready. Later runs reuse the cached shaders and pipelines.
+
+## Reporting a problem
+
+Play profiles leave diagnostics off and use `prefix-player`, a vkd3d-proton build without
+trace logging or assertions. For crash or freeze reports, load `NVIDIA diagnostics` or
+`AMD diagnostics` and try to reproduce the problem. These profiles use `prefix-diag2` and
+write larger logs. Send the run's `title.log` or use `./run.sh --zip-logs` to pack the logs
+without saves or screenshots. Load your play profile again afterwards.
 
 ## Known issues
 
@@ -363,6 +339,58 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
   `AMD 4K FSR`, `AMD 1440p` or `AMD 1440p FSR` on 16 GB cards.
 - Only the two cards listed under [Tested on](#tested-on) have been tried. Other cards,
   smaller amounts of RAM and other distributions may have problems.
+
+## Build from source
+
+`./build.sh check` lists any missing tool with its package name on Arch, Fedora and
+Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
+C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
+Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
+
+```
+git clone <this repository>
+cd <its folder>
+./build.sh
+./run.sh --self-check
+```
+
+`build.sh` does this, and a second run redoes only what changed:
+
+1. installs the pinned Rust toolchain (`rust-toolchain.toml`) with rustup, or checks yours;
+2. downloads the `windows` Rust crates from crates.io and applies
+   `native-d3d12/patches/windows-rs/`;
+3. clones vkd3d-proton at a pinned commit with its submodules, applies
+   `patches/vkd3d-proton/` and builds `prefix-player` for play and `prefix-diag2` for diagnostics.
+   Use `--vkd3d all` for the other builds the launcher offers;
+4. builds dxil-spirv from vkd3d-proton's submodule;
+5. fetches larp's replacement shaders (HLSL) from upstream larp at a pinned commit and checks
+   them against the pinned git tree id;
+6. downloads the DirectX Shader Compiler release v1.9.2609 (checksum pinned), which compiles
+   those shaders;
+7. reads the Linux NGX headers and static library from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS)
+   at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+   at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
+8. builds `nativ64-run` with larp, and a second one with larp's diagnostics
+   (`--no-diagnostics` skips it);
+9. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
+10. stages everything with the launcher in `build/stage`, laid out as the release.
+
+Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
+`CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
+`LARP_SRC` a local larp clone and `DXC` an existing Linux dxc.
+Set `LARP_DLSS_SDK` to a DLSS checkout
+and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
+DLSS uses driver-installed NGX models. The build does not bundle them. It never downloads or reads game files.
+
+The public source does not generate the FSR 4 (experimental) shader and model binaries.
+Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of its
+`lib/fsr4/assets` directory before running `./build.sh`. The build verifies those files and
+stages them beside the sidecar. Without them the source build still supports FSR 3.1.
+Packaging requires the complete runtime set, not the SDK DLL or the extraction workspace.
+
+`./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
+libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
+loader, and it refuses to package a file that holds a path of the build machine.
 
 ## Repository layout
 

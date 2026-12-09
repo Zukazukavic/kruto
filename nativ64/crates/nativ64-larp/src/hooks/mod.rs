@@ -10,6 +10,7 @@
 #[allow(clippy::module_inception)]
 mod hooks;
 mod upscaler;
+mod temporal;
 pub(crate) mod ultrawide;
 mod mousehook;
 mod menuhook;
@@ -57,6 +58,10 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         return;
     }
     let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
+    let scale = temporal::Scale::select(
+        wide.is_some(), crate::imports::upscaler_wanted(), std::env::var("LARP_NATIVE_RENDER").as_deref() == Ok("1"),
+    );
+    let mut scale_note = scale.description().to_owned();
     if let Some(size) = wide {
         match ultrawide::install(p, size, series_s, range_source_matches) {
             Ok(n) => {
@@ -65,7 +70,12 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
             }
             Err(why) => fatal("native_output", Err(why)),
         }
+    } else if scale == temporal::Scale::Native {
+        if let Err(why) = temporal::install(p, range_source_matches) {
+            scale_note = format!("unchanged (native TAA2 patch refused: {why})");
+        }
     }
+    eprintln!("nativ64-larp: title render scale {scale_note}");
     let base = p.base() as usize;
     loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
 }

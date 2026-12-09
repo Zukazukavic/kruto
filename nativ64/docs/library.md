@@ -87,6 +87,11 @@ by the same amount at any frame rate. The window backend hands these values to
 and keyboard/mouse, clamped to its range. Mouse capture needs the compositor's
 `zwp_relative_pointer_manager_v1` and `zwp_pointer_constraints_v1`; without them the log says so
 and only the keys work. `NATIV64_KBM=0` turns all of this off and keeps the button keys above.
+
+Wayland and X11 hide the desktop cursor over the game window, even before the first click or
+when F10 releases the mouse. Wayland keeps an arrow in clickable title menus. The map draws
+its own reticle. Set `NATIV64_CURSOR=show` to restore the previous cursor behavior.
+
 `NATIV64_PAD=off` leaves js0 unread, for a controller that reports a stick pushed while nobody
 touches it. The log names a pad that connects with a stick more than half its throw from the
 centre.

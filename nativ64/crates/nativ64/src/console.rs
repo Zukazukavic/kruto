@@ -134,7 +134,8 @@ pub fn current() -> Model {
 }
 
 /// The lines for the start of a run: the model and every place that follows it, and a warning
-/// for a number that is neither model's. `renderer`: the D3D12 layer told the model, if any.
+/// for a number that is neither model's, followed by the thread affinity policy.
+/// `renderer`: the D3D12 layer told the model, if any.
 pub fn start_lines(mode: Option<&ConsoleMode>, renderer: Option<&str>) -> Vec<String> {
     let model = model_for(mode.map(|m| m.value));
     let switch = mode.map_or(format!("{CONSOLE_MODE_VAR} unset"), |m| {
@@ -171,6 +172,12 @@ pub fn start_lines(mode: Option<&ConsoleMode>, renderer: Option<&str>) -> Vec<St
             m.value
         ));
     }
+    let affinity = if crate::handles::apply_title_affinity() {
+        "nativ64: thread affinity: title requests applied (NATIV64_THREAD_AFFINITY=1)"
+    } else {
+        "nativ64: thread affinity: title requests recorded, not applied (NATIV64_THREAD_AFFINITY=1 applies them)"
+    };
+    lines.push(affinity.to_string());
     lines
 }
 
@@ -229,29 +236,34 @@ mod tests {
 
     #[test]
     fn the_start_line_names_every_place() {
+        let affinity = if std::env::var("NATIV64_THREAD_AFFINITY").as_deref() == Ok("1") {
+            "nativ64: thread affinity: title requests applied (NATIV64_THREAD_AFFINITY=1)"
+        } else {
+            "nativ64: thread affinity: title requests recorded, not applied (NATIV64_THREAD_AFFINITY=1 applies them)"
+        };
         let unset = start_lines(None, Some("nativ64-larp"));
         assert_eq!(
             unset,
             ["nativ64: console Series X (NATIV64_CONSOLE_MODE unset): registry ConsoleMode \
               missing (the title takes a PC); XMem title memory 13824 MiB, 10240 MiB of it \
-              GPU-optimal; renderer (nativ64-larp) told Series X"]
+              GPU-optimal; renderer (nativ64-larp) told Series X", affinity]
         );
         let s = start_lines(Some(&mode("series-s")), Some("nativ64-larp"));
         assert_eq!(
             s,
             ["nativ64: console Series S (NATIV64_CONSOLE_MODE=series-s): registry ConsoleMode \
               0x60; XMem title memory 7776 MiB, 0 MiB of it GPU-optimal; renderer \
-              (nativ64-larp) told Series S"]
+              (nativ64-larp) told Series S", affinity]
         );
         let x = start_lines(Some(&mode("series-x")), None);
-        assert_eq!(x.len(), 1);
+        assert_eq!(x.len(), 2);
         assert!(x[0].starts_with("nativ64: console Series X (NATIV64_CONSOLE_MODE=series-x): registry ConsoleMode 0x64;"));
         assert!(x[0].ends_with("; D3D12 layer nativ64-gpu's, which has no model"));
         // another number: answered, Series X elsewhere, one warning
         let other = start_lines(Some(&mode("0x61")), Some("nativ64-larp"));
-        assert_eq!(other.len(), 2);
+        assert_eq!(other.len(), 3);
         assert!(other[0].contains("console Series X (NATIV64_CONSOLE_MODE=0x61): registry ConsoleMode 0x61;"));
         assert!(other[1].starts_with("nativ64: warning: NATIV64_CONSOLE_MODE=0x61 is neither 0x64"));
-        assert_eq!(start_lines(Some(&mode("100")), None).len(), 1);
+        assert_eq!(start_lines(Some(&mode("100")), None).len(), 2);
     }
 }

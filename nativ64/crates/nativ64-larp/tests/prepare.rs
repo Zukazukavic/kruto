@@ -183,7 +183,7 @@ fn prepare_translates_into_the_cache_a_run_reads() {
         std::env::remove_var("NATIV64_WINDOW_TITLE");
     }
     nativ64_larp::preinit();
-    assert_eq!(std::env::var("NATIV64_WINDOW_TITLE").unwrap(), "nativ64 launcher 1.3.0");
+    assert_eq!(std::env::var("NATIV64_WINDOW_TITLE").unwrap(), "nativ64 launcher 1.3.5");
 
     let good = compute_container();
     // A container whose program the translator refuses: no DXIL part.

@@ -3,38 +3,30 @@
 A native Linux port of an Xbox Series title. It runs the title's own code as a Linux process,
 with no Wine or Proton, from game files you supply. This folder holds no game files.
 
-## Check it
+## Quick start
 
-```
-./run.sh --self-check
-```
+You do not need `build.sh`. From this unpacked folder:
 
-It reads no game files. It checks that the binaries start, that the libraries they need are
-found, and that the Vulkan loader, a Vulkan driver, display libraries and the launcher are there.
-This release needs glibc 2.44 or newer (`ldd --version` shows yours), so a rolling
-distribution. `RELEASE-NOTES.md` lists what works and what is known to break.
+1. Create `~/.config/nativ64-launcher/` if needed and write `config.toml` there:
 
-## Point it at your game files
+   ```toml
+   game_dir = "/path/to/the/game"   # the folder containing MicrosoftGame.config
+   ```
 
-Write `~/.config/nativ64-launcher/config.toml`:
+   This is the only file you need to edit.
+2. Optionally run `./run.sh --self-check`. It checks the package without reading game files.
+   The card lines list what it found. One vendor is enough. Leave `card_nvidia` and `card_amd`
+   unset unless you need to choose between several cards from the same vendor.
+3. Run `./run.sh` to open the launcher. On **Settings**, choose **Graphics card** and load a
+   profile for your card and screen. The launcher starts on NVIDIA, even on an AMD-only machine.
+   It does not switch on its own. Set **Graphics card** to **AMD** and load an AMD profile
+   before you press Prepare or Play. Set the upscaler, render scale and frame cap here rather
+   than editing files or setting environment variables.
+4. On **Prepare**, press **Prepare** to translate shaders. This is optional and reduces
+   first-run stutter. Prepare again after changing cards.
+5. On **Run**, press **Play**.
 
-```toml
-game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
-```
-
-`run.sh` picks the first NVIDIA card and the first AMD card by PCI vendor, and
-`./run.sh --self-check` names them. To pick another card, add `card_nvidia = "RTX 4080"` or
-`card_amd = "RX 7900"` (a part of its name, found both in the Vulkan device name and in
-`lspci`).
-
-## Play
-
-```
-./run.sh --load-preset "NVIDIA 1080p DLSS"   # or "AMD 1080p FSR"
-./run.sh --check                       # loads the executable, runs none of it, opens no window
-./run.sh --prepare                     # translates the shaders ahead of time (optional)
-./run.sh                               # the launcher's window; press Play
-```
+The tarball needs glibc 2.44 or newer. `ldd --version` shows your version.
 
 A cold start can take about 12 minutes: every shader is translated and every pipeline
 built, and the title takes no input until that is done. In game, F9 shows the performance panel and
@@ -42,6 +34,11 @@ F10 opens larp's settings menu.
 
 The launcher keeps settings in `~/.config/nativ64-launcher/`, run logs and caches in
 `~/.local/state/nativ64-launcher/` and saves in `~/.local/share/nativ64/`.
+
+## Reporting a problem
+
+For crash or freeze reports, load `NVIDIA diagnostics` or `AMD diagnostics` first.
+See [Reporting a problem](GUIDE.md#reporting-a-problem).
 `./run.sh --zip-logs` packs the newest run's logs for a bug report. `./run.sh --help` lists
 every option.
 
