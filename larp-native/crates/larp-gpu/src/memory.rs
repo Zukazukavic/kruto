@@ -11,8 +11,7 @@
 //!
 //! - the **directory**: per 64 KiB page of title address space the number
 //!   of the copy that holds the page (0: none) and the page's byte offset
-//!   in it; one buffer for all lists, entries only ever go from empty to
-//!   filled;
+//!   in it; each published image is immutable;
 //! - per view heap a run of slots with a raw unordered access view of each
 //!   numbered copy (slot 0 of the run: a null view, for pages without a
 //!   copy);
@@ -41,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
@@ -63,18 +62,15 @@ const PAGE: u64 = 1 << 16;
 const SECTION: u64 = crate::pieces::LARGE;
 
 struct Memory {
-    /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
-    /// CPU mirror of directory copy numbers only. Zero means no copy;
-    /// page offsets live only in the GPU-facing directory.
-    copy_numbers: Vec<CopyNumber>,
+    // CPU authoring image; published buffers are never patched in place.
+    directory: Directory<(ID3D12Resource, u64)>,
     faults: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
-    /// Numbered copies by their `Arc` (its address while numbered) and
-    /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    piece_numbers: std::collections::BTreeSet<usize>,
+    withdrawals: u64,
+    by_view: HashMap<ViewKey, CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
@@ -82,7 +78,7 @@ struct Memory {
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: HashMap<u64, std::sync::Weak<HeapRun>>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
@@ -93,6 +89,7 @@ struct Memory {
 
 /// A numbered copy.
 struct Numbered {
+    piece: Option<PieceSection>,
     shadow: Arc<Shadow>,
     /// Which hand-out of its number this is (unique over the run).
     id: u64,
@@ -107,6 +104,49 @@ struct Numbered {
     section: Option<(u64, u64)>,
 }
 
+enum PieceSection {
+    Full(std::sync::Weak<crate::pieces::Extent>),
+    // The allocator snapshots every overlapping child and prevents new allocations
+    // in the exposed gaps. No strong page reference in the authoring table.
+    Edge(Arc<[u64]>),
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum ViewOwner {
+    Ordinary,
+    // Numbered's Weak keeps the Arc allocation identity unique until removal.
+    Full(usize),
+    Edge(Arc<[u64]>),
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ViewKey {
+    parent: usize,
+    offset: u64,
+    bytes: u64,
+    owner: ViewOwner,
+}
+
+fn view_key(shadow: &Arc<Shadow>, section: Option<(u64, u64)>, piece: Option<&PieceSection>) -> ViewKey {
+    let (offset, bytes) = section.unwrap_or_else(|| (0, shadow.span().1));
+    let owner = match piece {
+        None => ViewOwner::Ordinary,
+        Some(PieceSection::Full(e)) => ViewOwner::Full(e.as_ptr() as usize),
+        Some(PieceSection::Edge(ids)) => ViewOwner::Edge(ids.clone()),
+    };
+    ViewKey { parent: Arc::as_ptr(shadow) as usize, offset, bytes, owner }
+}
+
+/// Interior pages of one child share one descriptor and one lease. Edge
+/// pages need a separate reservation covering all siblings and gaps.
+fn page_section(piece: (u64, u64), parent: u64, page: u64) -> Option<(u64, u64)> {
+    let (start, len) = piece;
+    let section = parent + page.checked_sub(parent)? / SECTION * SECTION;
+    let begin = start.max(section).checked_next_multiple_of(PAGE)?;
+    let end = start.checked_add(len)?.min(section.checked_add(SECTION)?) / PAGE * PAGE;
+    (begin <= page && page.checked_add(PAGE)? <= end).then(|| (begin - parent, end - begin))
+}
+
 impl Numbered {
     /// The title memory the number stands for: the copy's, or its section's.
     fn span(&self) -> (u64, u64) {
@@ -114,15 +154,57 @@ impl Numbered {
         self.section.map_or((start, len), |(at, n)| (start + at, n))
     }
 
-    fn key(&self) -> (usize, u64) {
-        (Arc::as_ptr(&self.shadow) as usize, self.section.map_or(u64::MAX, |s| s.0))
+    fn key(&self) -> ViewKey {
+        view_key(&self.shadow, self.section, self.piece.as_ref())
+    }
+}
+
+struct Directory<T> {
+    pages: Vec<[u32; 2]>,
+    published: Option<T>,
+}
+impl<T> Directory<T> {
+    fn set(&mut self, page: usize, entry: [u32; 2]) {
+        if self.pages[page] != entry {
+            self.pages[page] = entry;
+            self.published = None;
+        }
+    }
+    fn image(&mut self, upload: impl FnOnce(&[[u32; 2]]) -> Option<T>) -> Option<&T> {
+        if self.published.is_none() { self.published = upload(&self.pages); }
+        self.published.as_ref()
     }
 }
 
 struct HeapRun {
+    arena: Arc<HostHeap>,
     base: u32,
-    shown: Vec<u64>,
+    count: u32,
     handed: u64,
+    // The ranges as well as the COM buffers must outlive the recording.
+    _copies: Vec<Arc<Shadow>>,
+    _extents: Vec<Arc<crate::pieces::Extent>>,
+    _edges: Vec<Arc<crate::pieces::DirectoryPage>>,
+}
+impl Drop for HeapRun {
+    fn drop(&mut self) { self.arena.release(self.base, self.count); }
+}
+
+fn upload_directory(pages: &[[u32; 2]]) -> Option<(ID3D12Resource, u64)> {
+    let host = host()?;
+    let bytes = size_of_val(pages);
+    let (buffer, data) = host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes as u64)
+        .or_else(|| host.shared_buffer(crate::hostmem::Pool::Bind, bytes as u64))?;
+    // SAFETY: fresh mapping of exactly this extent. Neither the backing nor
+    // its GPU-visible words are reused when a later recording changes a page.
+    unsafe { std::ptr::copy_nonoverlapping(pages.as_ptr().cast::<u8>(), data, bytes); }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(feature = "diagnostics")]
+    DIRECTORY_ON_CARD.store(if crate::host::heap_kind(&buffer).contains("PC memory") { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    crate::host::name(&buffer, || "title memory by address: immutable directory".into());
+    // SAFETY: live buffer retained by the image and by the recording before issue.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -133,6 +215,7 @@ const IDLE_FRAMES: u64 = 8;
 
 /// Per frame: numbers given back, pages left without a copy for want of a
 /// number (diagnostics).
+static SHADER_MISS_NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NO_NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -233,33 +316,6 @@ impl Memory {
             Some((buffer, data.cast::<u32>(), gpu))
         };
         tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
-        let dwords = u64::from(MEMORY_PAGES) * 2;
-        // The directory is in the card's memory where the host can map it
-        // there: every access of a shader that walks a structure reads it
-        // first, and the next node's address waits for the read. In the
-        // PC's memory each was a trip over the bus.
-        let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
-            Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
-                // SAFETY: a fresh mapping of that many bytes.
-                unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-                tracing::debug!("title memory by address: the directory is in the card's memory");
-                (buffer, data.cast::<u32>(), gpu)
-            }
-            None => {
-                tracing::debug!(
-                    "title memory by address: the host maps no buffer in the card's memory; the directory is in the PC's"
-                );
-                make(dwords, "directory")?
-            }
-        };
-        #[cfg(feature = "diagnostics")]
-        DIRECTORY_ON_CARD.store(
-            if crate::host::heap_kind(&directory.0).contains("PC memory") { 1 } else { 2 },
-            std::sync::atomic::Ordering::Relaxed,
-        );
         // The faults: in the PC's memory. Shaders store to them only for a
         // page that has no copy, and the host reads them once a frame (16
         // KiB; from the card's write-combined memory that is a read over the
@@ -267,11 +323,12 @@ impl Memory {
         let fault_dwords = u64::from(MEMORY_FAULTS);
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
-            directory,
-            copy_numbers: vec![0; MEMORY_PAGES as usize],
+            directory: Directory { pages: vec![[0, 0]; MEMORY_PAGES as usize], published: None },
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            piece_numbers: Default::default(),
+            withdrawals: 0,
+            by_view: HashMap::new(),
             free: Vec::new(),
             handed: 0,
             heaps: HashMap::new(),
@@ -322,14 +379,17 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return Err("its copy cannot be written by shaders");
         }
-        // A buffer of pieces: the section around the page.
-        let section = shadow.pieces_buffer().then(|| {
-            let (first, len) = shadow.span();
-            let at = (start - first) / SECTION * SECTION;
-            (at, SECTION.min(len - at))
-        });
-        let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
-        let n = match self.by_shadow.get(&key) {
+        let (section, piece) = if !crate::pieces::holds(start, PAGE) { (None, None) }
+        else if let Some(Some(e)) = crate::pieces::range_lease(start, PAGE) {
+            let (at, len) = page_section(e.interval(), shadow.span().0, start).ok_or("invalid piece section")?;
+            if !e.covers(&shadow.buffer, at, len) || !e.number() { return Err("unavailable piece section"); }
+            (Some((at, len)), Some(PieceSection::Full(Arc::downgrade(&e))))
+        } else {
+            let guard = crate::pieces::directory_page(start, &shadow.buffer).ok_or("no live child in page")?;
+            (Some((start - shadow.span().0, PAGE)), Some(PieceSection::Edge(guard.incarnations().collect())))
+        };
+        let key = view_key(&shadow, section, piece.as_ref());
+        let n = match self.by_view.get(&key) {
             Some(&n) => usize::from(n),
             None => {
                 let Some(n) = self.number() else {
@@ -345,7 +405,7 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
-                self.by_shadow.insert(
+                self.by_view.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
                 );
@@ -360,7 +420,7 @@ impl Memory {
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
+                    if self.copy_number(at / PAGE) == 0 && (piece.is_some() || !crate::pieces::holds(at, PAGE)) {
                         self.fill(
                             at / PAGE,
                             CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
@@ -370,7 +430,9 @@ impl Memory {
                     }
                     at += PAGE;
                 }
+                if piece.is_some() { self.piece_numbers.insert(n); }
                 self.copies[n] = Some(Numbered {
+                    piece,
                     shadow: shadow.clone(),
                     id: self.handed,
                     used: std::cell::Cell::new(self.now),
@@ -399,40 +461,14 @@ impl Memory {
 
     /// Copy number for a directory page (0: no copy).
     fn copy_number(&self, page: u64) -> CopyNumber {
-        self.copy_numbers[page as usize]
+        self.directory.pages[page as usize][0] as CopyNumber
     }
 
-    /// Fills directory entry `page`: the offset first, then the number, so
-    /// that a shader that sees the number sees the offset too (the fence
-    /// keeps the order for a directory in the card's memory, whose mapping
-    /// combines writes).
     fn fill(&mut self, page: u64, n: CopyNumber, offset: u32) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = n;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.add(1).write_volatile(offset);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(u32::from(n));
-        }
+        self.directory.set(page as usize, [u32::from(n), offset]);
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = 0;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
-        }
-    }
+    fn empty(&mut self, page: u64) { self.directory.set(page as usize, [0; 2]); }
 
     /// A free number (index into `copies`, whose entry is then None): a
     /// new one while there are, else one given back, else the one whose
@@ -475,7 +511,8 @@ impl Memory {
                 self.empty(u64::from(page));
             }
         }
-        self.by_shadow.remove(&c.key());
+        self.piece_numbers.remove(&n);
+        self.by_view.remove(&c.key());
         self.free
             .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -510,6 +547,36 @@ impl Memory {
         gone
     }
 
+    /// Authoring records are weak; a published run, not the directory cache,
+    /// owns its children. Only revisit piece numbers after a withdrawal.
+    fn withdraw(&mut self) {
+        let epoch = crate::pieces::withdrawals();
+        if self.withdrawals == epoch { return; }
+        self.withdrawals = epoch;
+        let mut stale = Vec::new();
+        let mut remap = Vec::new();
+        for &n in &self.piece_numbers {
+            let c = self.copies[n].as_ref().unwrap();
+            match c.piece.as_ref().unwrap() {
+                PieceSection::Full(e) if e.upgrade().is_some_and(|e| e.published()) => continue,
+                PieceSection::Edge(ids) => {
+                    let page = c.span().0;
+                    if let Some(guard) = crate::pieces::directory_page(page, &c.shadow.buffer) {
+                        if guard.incarnations().eq(ids.iter().copied()) { continue; }
+                        // The page still has data. Resolve its new layout, not
+                        // merely the fact that *some* child occupies it.
+                        remap.push(page);
+                    }
+                }
+                _ => (),
+            }
+            stale.push(n);
+        }
+        if !stale.is_empty() { self.handed += 1; }
+        for n in stale { self.give_back(n); }
+        for page in remap { let _ = self.map(page); }
+    }
+
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
@@ -527,7 +594,8 @@ impl Memory {
             }
         }
         if !pages.is_empty() {
-            // Each is an access that read 0 or was dropped.
+            // Hashed notes coalesce accesses. Never count map/name prefetch attempts here.
+            SHADER_MISS_NOTES.fetch_add(pages.len() as u64, std::sync::atomic::Ordering::Relaxed);
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50 {
                 tracing::warn!(
@@ -550,6 +618,12 @@ impl Memory {
     }
 }
 
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn test_shader_miss_notes() -> u64 {
+    memory().as_mut().unwrap().take_faults();
+    SHADER_MISS_NOTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Notes copy `c` named in frame `now`.
 fn c_used(c: &Numbered, now: u64) {
     c.used.set(c.used.get().max(now));
@@ -565,7 +639,7 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
         .as_mut()
-        .and_then(|m| m.heaps.remove(&(std::ptr::from_ref(host) as usize)));
+        .and_then(|m| m.heaps.remove(&host.generation()));
     drop(gone);
 }
 
@@ -618,7 +692,7 @@ pub(crate) fn where_text() -> String {
         .collect();
     format!(
         "directory {}, fault notes {}, numbered copies by placement: {}",
-        crate::host::heap_kind(&m.directory.0),
+        m.directory.published.as_ref().map_or_else(|| "unpublished".into(), |(r, _)| crate::host::heap_kind(r)),
         crate::host::heap_kind(&m.faults.0),
         copies.join(", ")
     )
@@ -653,10 +727,11 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  title memory by address: numbered copies {copies} of {cap}, {recent} of them named in the last \
          {IDLE_FRAMES} frames; per frame {:.1} numbers given back, {:.1} pages left without a copy for want of a \
-         number, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
+         number, {:.1} shader-reported miss notes, {:.1} lists looked over the numbered copies and brought {:.0} copies up to date ({:.1} MB), left \
          out {:.0} named by none in the last {IDLE_FRAMES} frames ({:.1} MB)",
         per(given_back),
         per(no_number),
+        per(SHADER_MISS_NOTES.swap(0, Relaxed)),
         per(w[W_LISTS]),
         per(w[W_REFRESHED]),
         mb(w[W_REFRESHED + 1]),
@@ -673,7 +748,7 @@ pub(crate) fn report(frames: f64) {
 /// cannot hold it; the draw is then dropped.
 pub(crate) fn ready(
     list: &HostList,
-    heap: &HostHeap,
+    heap: &Arc<HostHeap>,
     addresses: &[u64],
     constants: &[u32],
     writes: bool,
@@ -687,6 +762,7 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    m.withdraw();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
@@ -712,37 +788,57 @@ pub(crate) fn ready(
             m.name(u64::from(c) << 8);
         }
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    if !m.heaps.contains_key(&key) {
-        // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
-        heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
-    }
-    let (handed, copies) = (m.handed, &m.copies);
-    let run = m.heaps.get_mut(&key)?;
-    if run.handed != handed {
-        // Slots of numbers handed out (or given back) since: the copy that
-        // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
-        for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
-                continue;
-            }
-            match c {
-                Some(c) => {
-                    let (_, len) = c.span();
-                    let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+    // Both roots are captured under the authoring lock. An earlier recording
+    // can still run after a page is cleared or a number is handed out again.
+    let (image, directory) = m.directory.image(upload_directory)?;
+    let directory = *directory;
+    list.keep(image);
+    let key = heap.generation();
+    let run = match m.heaps.get(&key).and_then(std::sync::Weak::upgrade).filter(|r| r.handed == m.handed) {
+        Some(run) => run,
+        None => {
+            let mut extents = Vec::new();
+            let mut edges = Vec::new();
+            for &n in &m.piece_numbers {
+                let c = m.copies[n].as_mut()?;
+                match c.piece.as_ref()? {
+                    PieceSection::Full(e) => extents.push(e.upgrade().filter(|e| e.published())?),
+                    PieceSection::Edge(ids) => {
+                        let guard = crate::pieces::directory_page(c.span().0, &c.shadow.buffer)?;
+                        // The previous run can retire and a sibling can be added
+                        // to a gap without any withdrawal. Same one-page view,
+                        // different leases: start a new hand-out in this slot.
+                        if !guard.incarnations().eq(ids.iter().copied()) {
+                            m.by_view.remove(&c.key());
+                            c.piece = Some(PieceSection::Edge(guard.incarnations().collect()));
+                            m.by_view.insert(c.key(), n as CopyNumber);
+                            m.handed += 1;
+                            c.id = m.handed;
+                        }
+                        edges.push(guard);
+                    }
                 }
-                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
             }
-            run.shown[n] = id;
+            let count = 1 + m.copies.len() as u32;
+            let base = heap.dynamic(count)?;
+            let run = HeapRun { arena: heap.clone(), base, count, handed: m.handed, _extents: extents, _edges: edges,
+                _copies: m.copies.iter().flatten().map(|c| c.shadow.clone()).collect() };
+            if !heap.null_raw_uav_at(base) { return None; }
+            for (n, c) in m.copies.iter().enumerate() {
+                let slot = base + 1 + n as u32;
+                let wrote = match c {
+                    Some(c) => heap.raw_uav_at(slot, &c.shadow.buffer, c.section.map_or(0, |s| s.0), c.span().1),
+                    None => heap.null_raw_uav_at(slot),
+                };
+                if !wrote { return None; }
+            }
+            let run = Arc::new(run);
+            m.heaps.insert(key, Arc::downgrade(&run));
+            run
         }
-        run.handed = handed;
-    }
+    };
     let base = run.base;
+    if list.first(Arc::as_ptr(&run) as usize) { list.hold(Box::new(run)); }
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
     // Each copy once per list, whichever list numbered it. The title records
@@ -805,15 +901,53 @@ pub(crate) fn ready(
         }
     }
     if first_read {
-        list.keep(&m.directory.0);
         list.keep(&m.faults.0);
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    Some(Ready { directory, faults: m.faults.2, base })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_numbers_do_not_alias_a_new_span_or_child_generation() {
+        let key = |bytes, owner| ViewKey { parent: 1, offset: 0, bytes, owner };
+        let numbers = HashMap::from([
+            (key(PAGE, ViewOwner::Edge(Arc::from([5, 3]))), 1),
+            (key(PAGE, ViewOwner::Full(7)), 2),
+            (key(2 * PAGE, ViewOwner::Full(7)), 3),
+        ]);
+        assert_eq!(numbers.get(&key(PAGE, ViewOwner::Edge(Arc::from([5, 3])))), Some(&1));
+        assert_eq!(numbers.get(&key(PAGE, ViewOwner::Edge(Arc::from([6, 3])))), None);
+        assert_eq!(numbers.get(&key(PAGE, ViewOwner::Full(8))), None);
+        assert_eq!(numbers.get(&key(PAGE, ViewOwner::Full(7))), Some(&2));
+        assert_eq!(numbers.get(&key(2 * PAGE, ViewOwner::Full(7))), Some(&3));
+    }
+
+    #[test]
+    fn interior_sections_stop_before_pages_that_need_shared_ownership() {
+        let parent = 2 * SECTION;
+        let child = (parent + 256, 3 * PAGE);
+        assert_eq!(page_section(child, parent, parent), None);
+        assert_eq!(page_section(child, parent, parent + PAGE), Some((PAGE, 2 * PAGE)));
+        assert_eq!(page_section(child, parent, parent + 3 * PAGE), None);
+        assert_eq!(page_section((parent + SECTION - PAGE, 2 * PAGE), parent, parent + SECTION), Some((SECTION, PAGE)));
+    }
+
+    #[test]
+    fn a_replayed_directory_keeps_both_the_number_and_offset_it_published() {
+        let mut d = Directory { pages: vec![[0, 0]], published: None };
+        d.set(0, [1, 64]);
+        let old = d.image(|p| Some(Arc::<[[u32; 2]]>::from(p))).unwrap().clone();
+        d.set(0, [1, 64]);
+        assert!(Arc::ptr_eq(&old, d.image(|_| panic!("unchanged mapping republished")).unwrap()));
+        d.set(0, [1, 128]); // same number, different page offset
+        assert!(d.image(|_| None).is_none()); // allocation failure is not a cache hit
+        assert_eq!(&**d.image(|p| Some(Arc::from(p))).unwrap(), &[[1, 128]][..]);
+        d.set(0, [0, 0]);
+        assert_eq!(&*old, &[[1, 64]]);
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

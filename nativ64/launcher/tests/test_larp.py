@@ -2,6 +2,7 @@
 
 import io
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -15,7 +16,7 @@ from test_prepare import FAKE_PREPARE  # noqa: E402
 
 from nativ64_launcher import cli, compose, history  # noqa: E402
 from nativ64_launcher import prepare as prep  # noqa: E402
-from nativ64_launcher.core import Core, LARP_BUILD  # noqa: E402
+from nativ64_launcher.core import Core, LARP_BUILD, controller_env  # noqa: E402
 from nativ64_launcher.prepare import PrepareError, Preparer  # noqa: E402
 from nativ64_launcher.runs import Runner, RunError  # noqa: E402
 from nativ64_launcher.settings import load_table  # noqa: E402
@@ -75,6 +76,26 @@ class Default(LarpHome):
 
 
 class Composition(LarpHome):
+    def test_input_and_radar_choices_do_not_change_profiles_or_pick_a_pad(self):
+        core = self.larp_core()
+        self.assertEqual(core.table.by_id("LARP_PROMPTS").choices[0].label, "Use environment (normally stock)")
+        selected = {"LARP_MNK": "1", "LARP_PROMPTS": "keys",
+                    "LARP_HUD_PLACEMENT": "screen edges", "LARP_HUD_SCALE": "75%"}
+        for name, choices in {"LARP_MNK": ["", "0", "1"], "LARP_PROMPTS": ["", "xbox", "keys"],
+                              "LARP_HUD_PLACEMENT": ["", "centered", "screen edges"],
+                              "LARP_HUD_SCALE": ["", "50%", "75%", "100%", "125%", "150%"]}.items():
+            self.assertEqual([c.value for c in core.table.by_id(name).choices], choices)
+        for profile in core.presets.profiles():
+            core.store.apply_snapshot(core.presets.get(profile))
+            self.assertTrue(selected.keys().isdisjoint(core.compose(RUN).set), profile)
+        default = core.compose(RUN).set
+        core.store.set_many(selected)
+        self.assertEqual(core.compose(RUN).set, {**default, **selected})
+        # Explicit Off and Stock override both the saved On and inherited requests.
+        core.store.set_many({"LARP_MNK": "0", "LARP_PROMPTS": "xbox"})
+        env = self.larp_core().compose(RUN).environ(selected)
+        self.assertEqual((env["LARP_MNK"], env["LARP_PROMPTS"]), ("0", "xbox"))
+
     def test_the_vkd3d_choice_picks_the_preloaded_build(self):
         core = self.larp_core()
         core.store.set("VKD3D_PREFIX", "prefix-diag2s")
@@ -97,6 +118,56 @@ class Composition(LarpHome):
 
 
 class Runs(LarpHome):
+    def test_list_pads_uses_only_the_check_and_current_pad_selection(self):
+        self.larp_binary('#!/bin/sh\nprintf "%s %s %s\\n" "$#" "$1" "$NATIV64_PAD_NAME"\n')
+        core = self.larp_core()
+        core.store.set_many({}, extra="NATIV64_PAD_NAME=8BitDo")
+        out = io.StringIO()
+        self.assertEqual(cli.main(["--list-pads"], core=core, out=out), 0)
+        self.assertIn("1 --list-pads 8BitDo", out.getvalue())
+        self.assertIsNone(core.current_run())
+
+    def test_cli_detect_lists_usable_choices_and_stores_the_same_key_for_play(self):
+        key = "SDL3/2dc8:310b//Pad One"
+        self.larp_binary(f'#!/bin/sh\ntest "$1 $2" = "--list-pads --picker" || exit 5\n'
+                         f'printf "PAD\\tyes\\tyes\\tinput3\\t{key}\\tmapped\\n"\n'
+                         'printf "PAD\\tno\\tno\\tinput4\\tevdev/0000:0001//Keyboard\\tno axes\\n"\n')
+        core = self.larp_core()
+        out = io.StringIO()
+        self.assertEqual(cli.main(["--detect-controllers"], core=core, out=out), 0)
+        self.assertIn(key, out.getvalue())
+        self.assertNotIn("Keyboard", out.getvalue())
+        self.assertEqual(cli.main(["--detect-controllers", "--show-all-devices"], core=core, out=out), 0)
+        self.assertIn("Keyboard", out.getvalue())
+        self.assertEqual(cli.main(["--controller", "evdev/0000:0001//Keyboard"], core=core), 1)
+        self.assertEqual(cli.main(["--controller", key], core=core), 0)
+        reopened = self.larp_core()
+        self.assertEqual(reopened.run_compose()(RUN).set["NATIV64_PAD_PREFERRED"], key)
+        self.assertEqual(cli.main(["--controller", "auto"], core=reopened), 0)
+        self.assertNotIn("NATIV64_PAD_PREFERRED", core.compose().set)
+
+    def test_controllers_uses_the_release_library_directory_before_inherited_paths(self):
+        self.larp_binary('#!/bin/sh\nprintf "%s\\n" "$LD_LIBRARY_PATH"\n')
+        deps = self.paths.repo.parent / "lib/deps"
+        deps.mkdir(parents=True)
+        core = self.larp_core()
+        core.store.set_many({}, extra="NATIV64_SYSTEM_LIBS=0 LD_LIBRARY_PATH=/existing")
+        code, output = core.list_pads()
+        self.assertEqual(code, 0)
+        self.assertIn(f"{deps}:/existing", output.splitlines())
+
+    def test_auto_uses_bundled_libraries_only_for_missing_dependencies(self):
+        deps = self.paths.repo.parent / "lib/deps"
+        deps.mkdir(parents=True)
+        binary = self.paths.larp_binary
+        with patch("nativ64_launcher.core.subprocess.run") as probe:
+            self.assertNotIn("LD_LIBRARY_PATH", controller_env(deps, binary, {"NATIV64_SYSTEM_LIBS": "1"}))
+            probe.assert_not_called()
+            probe.return_value = subprocess.CompletedProcess([], 0, stdout="libxyz => /lib/libxyz")
+            self.assertNotIn("LD_LIBRARY_PATH", controller_env(deps, binary, {}))
+            probe.return_value.stdout = "libxyz => not found"
+            self.assertEqual(controller_env(deps, binary, {})["LD_LIBRARY_PATH"], str(deps))
+
     def test_a_larp_run_says_which_engine_ran(self):
         core, _ = self.core()
         larp = self.larp_binary()

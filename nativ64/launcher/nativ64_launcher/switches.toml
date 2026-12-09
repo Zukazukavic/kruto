@@ -59,25 +59,56 @@ choices = [
 var = "LARP_UPSCALER"
 group = "engine"
 label = "Upscaler"
-description = "Off uses the game's upscaler. DLSS asks for NVIDIA Super Resolution and works only on NVIDIA cards. FSR asks for AMD FidelityFX Super Resolution 3.1 and works on any card."
+description = "Off uses the game's upscaler. DLSS needs an NVIDIA card. FSR 4 falls back to FSR 3.1 if its files are missing or it cannot run on your card. Choose FSR 3.1 to use it directly."
 default = "off"
 choices = [
   { value = "off", label = "Off" },
   { value = "dlss", label = "DLSS (experimental, NVIDIA only)" },
-  { value = "fsr", label = "FSR 3.1 (experimental)" },
+  { value = "fsr4", label = "FSR 4 (experimental)" },
+  { value = "fsr", label = "FSR 3.1" },
 ]
 
 [[switch]]
 var = "LARP_RESOLUTION"
 group = "engine"
 label = "Resolution"
-description = "The size the game draws its picture at. The game picks 3840x2160 on its own. A smaller size makes the game draw its scene and effects smaller; some menu and HUD pictures stay at 3840x2160. Not tried with larp yet."
+description = "The game's output size, separate from Window size. A wide choice sets the native SDR mode and keeps a 3840x2160 menu and HUD surface. Restart to change it."
 default = ""
 choices = [
-  { value = "", label = "Game default (3840x2160)" },
+  { value = "", label = "No launcher override" },
   { value = "1920x1080", label = "1920x1080" },
   { value = "2560x1440", label = "2560x1440" },
   { value = "3840x2160", label = "3840x2160" },
+  { value = "2560x1080", label = "2560x1080 (ultrawide)" },
+  { value = "3440x1440", label = "3440x1440 (ultrawide)" },
+  { value = "5120x1440", label = "5120x1440 (ultrawide)" },
+]
+
+[[switch]]
+var = "LARP_HUD_PLACEMENT"
+group = "engine"
+label = "Radar placement"
+description = "Only affects native ultrawide output. Keep the radar within the centered 16:9 area or move it to the screen edge. Screen edge is experimental: a HUD piece can come out stretched for a frame."
+experiment = true
+default = ""
+choices = [
+  { value = "", label = "Use larp setting" },
+  { value = "centered", label = "Centered 16:9 area" },
+  { value = "screen edges", label = "Screen edge (experimental)" },
+]
+
+[[switch]]
+var = "LARP_HUD_SCALE"
+group = "engine"
+label = "Radar scale"
+description = "Only affects native ultrawide output. Change the radar size relative to its bottom left corner. Normal size is 100%."
+experiment = true
+default = ""
+choices = [
+  { value = "", label = "Use larp setting" },
+  { value = "50%", label = "50%" }, { value = "75%", label = "75%" },
+  { value = "100%", label = "100%" }, { value = "125%", label = "125%" },
+  { value = "150%", label = "150%" },
 ]
 
 [[switch]]
@@ -116,7 +147,7 @@ choices = [
 var = "LARP_SHARPENING"
 group = "engine"
 label = "Upscaler sharpening"
-description = "With DLSS or FSR, sharpen the upscaled picture. Choose or type a strength from 0 to 1. Zero turns sharpening off."
+description = "With DLSS or FSR 3.1, choose a sharpening strength from 0 to 1. Zero turns sharpening off. Leave sharpening off for FSR 4."
 default = ""
 free = true
 choices = [
@@ -423,11 +454,43 @@ label = "Gamepad"
 description = "Whether the gamepad is read. Turn it off when a controller reports a stick pushed while nobody touches it and the character walks by itself. Keyboard and mouse still play."
 default = ""
 choices = [
-  { value = "", label = "Read the gamepad" },
+  { value = "", label = "Auto (SDL, then Linux input)" },
+  { value = "sdl", label = "SDL only" },
+  { value = "js", label = "Legacy js0" },
   { value = "off", label = "Ignore the gamepad (keyboard and mouse only)" },
 ]
 
+[[switch]]
+var = "NATIV64_PAD_PREFERRED"
+group = "console"
+label = "Controller for Play"
+description = "Detect connected controllers, then choose one. Automatic uses the first matching pad."
+default = ""
+choices = [{ value = "", label = "Automatic" }]
+
 # Keyboard and mouse: larp's port, every switch off by default (2026-12-06).
+
+[[switch]]
+var = "LARP_MNK"
+group = "console"
+label = "Direct mouse camera"
+description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F10 releases the pointer. Restart to change modes."
+default = ""
+choices = [
+  { value = "", label = "Use larp setting (normally off)" },
+  { value = "0", label = "Off" }, { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "LARP_PROMPTS"
+group = "console"
+label = "Button prompts"
+description = "Keyboard shows keys for pad buttons using the active bindings at startup. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
+default = ""
+choices = [
+  { value = "", label = "Use environment (normally stock)" },
+  { value = "xbox", label = "Stock" }, { value = "keys", label = "Keyboard" },
+]
 
 [[switch]]
 var = "NATIV64_CONTROLS"
@@ -444,7 +507,7 @@ choices = [
 var = "NATIV64_CONTROLS_INI"
 group = "console"
 label = "Keyboard bindings file"
-description = "A controls.ini in larp's format that rebinds the PC map (jump = SPACE, aim_key = Z, sensitivity = 1, invert_y = 0, wheel_invert = 0). Type its full path in the box. A file turns the PC map on."
+description = "A controls.ini in larp's format that rebinds the PC map (jump = SPACE, aim_key = Z, sensitivity = 1, invert_y = 0, wheel_invert = 0). A file turns the PC map on. With Direct mouse camera, set Sprint to a key and SprintMode to Click, HoldLs, TapA or HoldA."
 default = ""
 free = true
 choices = [
@@ -511,7 +574,7 @@ choices = [
 var = "NATIV64_RUMBLE"
 group = "console"
 label = "Gamepad rumble"
-description = "The game's rumble goes to the gamepad through the kernel's force feedback: Xbox and PlayStation pads, and Steam's virtual pad, which passes it to the controller. A pad without rumble is one line in the log."
+description = "Send rumble to the selected controller. SDL drives pads it opens. Linux joystick and event input use kernel force feedback."
 default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
@@ -602,13 +665,13 @@ choices = [
 [[switch]]
 var = "VKD3D_CONFIG"
 group = "diagnostics"
-label = "vkd3d-proton fault report"
-description = "vkd3d-proton reports what the card says when it faults. With breadcrumbs: also where in a list. No descriptor heap also keeps vkd3d-proton off VK_EXT_descriptor_heap: on the AMD card's radv driver that path deforms character mouths (run kHqDK7, 2026-12-01). The stock builds support this setting on larp."
+label = "vkd3d-proton diagnostics"
+description = "Choose standard logging, add command-list breadcrumbs, or use the older descriptor path."
 default = "fault"
 choices = [
-  { value = "fault", label = "Fault" },
-  { value = "fault,breadcrumbs", label = "Fault and breadcrumbs" },
-  { value = "fault,no_descriptor_heap", label = "Fault, no descriptor heap" },
+  { value = "fault", label = "Standard" },
+  { value = "fault,breadcrumbs", label = "Command-list breadcrumbs" },
+  { value = "fault,no_descriptor_heap", label = "Older descriptor path" },
   { value = "", label = "Off" },
 ]
 
@@ -631,7 +694,7 @@ choices = [
 var = "VKD3D_DISABLE_EXTENSIONS"
 group = "diagnostics"
 label = "vkd3d-proton without NVIDIA raw access chains"
-description = "vkd3d-proton does not use the driver's raw access chains in shaders. On one PC upstream this stopped card hangs (Xid 13 and 109). Pipelines are made again the first time."
+description = "Disable NVIDIA raw access chains in shaders. Pipelines are rebuilt on the next run."
 default = ""
 experiment = true
 choices = [

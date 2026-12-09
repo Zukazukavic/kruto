@@ -494,6 +494,7 @@ thread_local! {
 }
 
 fn exit_process(code: i32) -> ! {
+    crate::gameinput::stop_before_exit();
     unsafe { libc::exit(code) }
 }
 
@@ -1379,6 +1380,10 @@ mod startup_tests {
         unsafe {
             match mode.as_str() {
                 "exit" => {
+                    extern "C" fn check_pad_stop() {
+                        if crate::gameinput::stop_requested() { println!("PAD-STOP-REQUESTED"); }
+                    }
+                    libc::atexit(check_pad_stop);
                     _crt_atexit(say_other as *const () as usize);
                     _crt_atexit(say_handler as *const () as usize);
                     exit(3)
@@ -1423,6 +1428,7 @@ mod startup_tests {
         let out = String::from_utf8_lossy(&o.stdout);
         let (a, b) = (out.find("HANDLER-RAN"), out.find("OTHER-RAN"));
         assert!(a.is_some() && b.is_some() && a < b, "{out}");
+        assert!(out.contains("PAD-STOP-REQUESTED"));
 
         let o = run_child("_exit");
         assert_eq!(o.status.code(), Some(4));

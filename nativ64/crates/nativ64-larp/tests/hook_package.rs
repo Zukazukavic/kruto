@@ -27,7 +27,7 @@ const PLACED: [(&str, &[(&str, &str)]); 7] = [
     ("cheats true", &[("NATIV64_CHEATS", "true"), ("NATIV64_SPEEDOMETER", "mph")]),
     ("cheats padded", &[("NATIV64_CHEATS", "1 ")]),
     ("cheats on", &[("NATIV64_CHEATS", "1")]),
-    ("2560x1080", &[("LARP_RESOLUTION", "2560x1080")]),
+    ("2560x1440", &[("LARP_RESOLUTION", "2560x1440"), ("LARP_HUD_PLACEMENT", "screen edges"), ("LARP_HUD_SCALE", "75%")]),
     ("series s 2560x1440", &[("LARP_RESOLUTION", "2560x1440"), ("NATIV64_CONSOLE_MODE", "series-s")]),
 ];
 
@@ -35,9 +35,13 @@ const PLACED: [(&str, &[(&str, &str)]); 7] = [
 fn config(scenario: &str) -> Config {
     let build = Config::this_build();
     match scenario {
-        "2560x1080" => Config { resolution: Some((2560, 1080)), ..build },
+        "2560x1440" => Config { resolution: Some((2560, 1440)), ..build },
+        s if s.starts_with("retail wide ") => {
+            let (w,h) = s.split_whitespace().nth(2).unwrap().split_once('x').unwrap();
+            Config { resolution: Some((w.parse().unwrap(), h.parse().unwrap())), series_s: s.ends_with("series-s"), range_allocator: true, ..build }
+        }
         "series s 2560x1440" => Config { resolution: Some((2560, 1440)), series_s: true, ..build },
-        "retail source" => Config { range_allocator: true, ..build },
+        s if s.starts_with("retail ") => Config { range_allocator: true, ..build },
         "cheats on" => Config { cheats: true, ..build },
         _ => build,
     }
@@ -47,8 +51,7 @@ fn config(scenario: &str) -> Config {
 /// name, in `hooks::install`'s order, and its counts when placed.
 fn expected(config: &Config) -> Vec<(&'static str, Option<[usize; 3]>)> {
     let diag = cfg!(feature = "diagnostics");
-    // the pool check, and a display mode's width for the two ultrawide sizes
-    let output = config.resolution.filter(|&r| r != (3840, 2160)).map(|r| [0, 0, 1 + usize::from(matches!(r, (3440, 1440) | (2560, 1080)))]);
+    let output = config.resolution.filter(|&r| r != (3840, 2160)).map(|_| [0, 0, 1]);
     let mut v = vec![
         ("ui_pool_for_resolution", config.resolution.map(|_| [0, 0, 1])),
         ("bvh_builder", Some([2, 0, 0])),
@@ -80,6 +83,7 @@ fn expected(config: &Config) -> Vec<(&'static str, Option<[usize; 3]>)> {
     }
     v.push(("video_planes", Some([1, 0, 0])));
     v.push(("heap_events", Some([if diag { 18 } else { 17 }, 0, 0])));
+    v.extend([("mousehook", None), ("menu_focus", None), ("map_input", None), ("prompts", None)]);
     v
 }
 
@@ -148,6 +152,108 @@ fn every_table_applies_where_only_its_expected_bytes_are() {
     }
 }
 
+#[test]
+#[ignore = "requires reviewed source PE"]
+fn native_output_owns_all_five_sites_for_each_mode_and_console() {
+    let path = std::env::var("NATIV64_TITLE_EXE").unwrap_or_default();
+    for size in ["3440x1440", "5120x1440", "2560x1080"] {
+        for model in ["series-x", "series-s"] {
+            let name = format!("retail wide {size} {model}");
+            let mut env = vec![("NATIV64_TITLE_EXE", path.as_str()), ("NATIV64_CONSOLE_MODE", model),
+                ("LARP_HUD_PLACEMENT", "screen edges"), ("LARP_HUD_SCALE", "75%"),
+                ("LARP_EXPERIMENTAL_VIRTUAL_HUD", "1"),
+                ("LARP_MNK", "1"), ("LARP_PROMPTS", "keys")];
+            if name != "retail wide 2560x1080 series-s" { env.push(("LARP_RESOLUTION", size)); }
+            let out = common::in_child(CHILD_TEST, &name, &env);
+            assert!(out.status.success(), "{name}: {}", said(&out));
+            assert_eq!(String::from_utf8_lossy(&out.stderr).matches("ignoring LARP_EXPERIMENTAL_VIRTUAL_HUD=1").count(), 1);
+            let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+            assert_eq!(lines[0].name, "native_output");
+            assert_eq!(lines[0].placed, Some([0,0,5]));
+            assert!(!lines.iter().any(|l| matches!(l.name.as_str(), "ui_pool_for_resolution" | "output_size")));
+        }
+    }
+    for (scenario, reason) in [("retail stale padding", "settings padding"),
+                               ("retail stale upscaler", "unexpected upscaler entry")] {
+        let out = common::in_child(CHILD_TEST, scenario, &[("NATIV64_TITLE_EXE", &path),
+            ("LARP_RESOLUTION", "3440x1440"), ("LARP_UPSCALER", "fsr")]);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason), "{}", said(&out));
+        assert!(stderr.contains("hook set native_output: not placed"));
+        assert!(!stderr.lines().any(|l| l.contains("image patch native_output:") && l.contains(" applied")));
+    }
+}
+
+#[test]
+fn wide_request_is_fatal_on_unreviewed_or_wrong_mapped_build() {
+    for (name, why) in [("wrong digest", "SHA-256"), ("wrong mapped build", "build")] {
+        let out = common::in_child(CHILD_TEST, name, &[("LARP_RESOLUTION", "2560x1080")]);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].name, "native_output");
+        assert!(lines[0].placed.is_none() && lines[0].line.contains(why), "{}", said(&out));
+    }
+}
+
+#[test]
+fn input_requests_do_not_activate_on_an_unreviewed_source() {
+    for (mouse, prompts, kbm, why_mouse, why_prompts) in [
+        ("0", "xbox", "1", "not requested", "not requested"),
+        ("1", "xbox", "1", "SHA-256", "not requested"),
+        ("0", "keys", "1", "not requested", "SHA-256"),
+        ("1", "keys", "1", "SHA-256", "SHA-256"),
+        ("1", "xbox", "0", "NATIV64_KBM=0", "not requested"),
+    ] {
+        let out = common::in_child(CHILD_TEST, "input gates", &[("LARP_MNK", mouse), ("LARP_PROMPTS", prompts), ("NATIV64_KBM", kbm)]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        for (name, why) in [("mousehook", why_mouse), ("menu_focus",why_mouse),("map_input",why_mouse),("prompts", why_prompts)] {
+            let set = lines.iter().find(|l| l.name == name).unwrap();
+            assert!(set.placed.is_none() && set.line.contains(why), "{}", set.line);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires reviewed source PE"]
+fn input_sites_are_independent_and_reject_stale_mapped_values() {
+    let path = std::env::var("NATIV64_TITLE_EXE").unwrap_or_default();
+    for (name, mouse, keys, camera_ok, prompt_ok) in [
+        ("retail input off", "0", "xbox", false, false),
+        ("retail input mouse", "1", "xbox", true, false),
+        ("retail input keys", "0", "keys", false, true),
+        ("retail input both", "1", "keys", true, true),
+        ("retail stale camera", "1", "keys", false, true),
+        ("retail stale menu entry", "1", "keys", true, true),
+        ("retail stale menu owner", "1", "keys", true, true),
+        ("retail stale menu caller", "1", "keys", true, true),
+        ("retail stale map call", "1", "keys", true, true),
+        ("retail stale map helper", "1", "keys", true, true),
+        ("retail kbm veto", "1", "keys", false, true),
+        ("retail stale slot", "1", "keys", true, false),
+    ] {
+        let out = common::in_child(CHILD_TEST, name, &[("LARP_MNK", mouse), ("LARP_PROMPTS", keys), ("NATIV64_KBM",if name.ends_with("veto"){"0"}else{"1"}), ("NATIV64_TITLE_EXE", &path)]);
+        assert!(out.status.success(), "{}", said(&out));
+        let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+        for (set, placed) in [("mousehook", camera_ok.then_some([1,0,0])), ("menu_focus",(camera_ok && !name.starts_with("retail stale menu")).then_some([7,0,0])), ("map_input",(camera_ok && !name.contains("stale map")).then_some([6,0,0])), ("prompts", prompt_ok.then_some([0,0,1]))] {
+            let line = lines.iter().find(|l| l.name == set).unwrap();
+            assert_eq!(line.placed, placed, "{name}: {}", line.line);
+            if name.contains("stale") && placed.is_none() && !(name.ends_with("camera") && set!="mousehook") { assert!(line.line.contains("not the code")); }
+        }
+    }
+}
+
+#[test]
+fn input_hooks_require_the_mapped_build() {
+    let out = common::in_child(CHILD_TEST, "wrong mapped build", &[("LARP_MNK", "1"), ("LARP_PROMPTS", "keys")]);
+    assert!(out.status.success(), "{}", said(&out));
+    let lines = common::set_lines(&String::from_utf8_lossy(&out.stderr));
+    assert_eq!(lines.iter().map(|l|l.name.as_str()).collect::<Vec<_>>(), ["mousehook","menu_focus","map_input","prompts"]);
+    assert!(lines.iter().all(|l| l.placed.is_none()));
+}
+
 /// The real installer (not the fake provider seam): no fourth import, so the sole extra
 /// detour observes the pick. No provider probe or FG setup is allowed in this CPU test.
 #[test]
@@ -165,6 +271,19 @@ fn opt_in_with_an_incomplete_binder_only_observes_the_pick() {
 #[test]
 fn package_in_a_child_process() {
     let Some(scenario) = common::scenario() else { return };
+    // Resolve the new port mode from the same saved Resolution choice as ordinary modes.
+    if scenario == "retail wide 2560x1080 series-s" {
+        std::fs::write(nativ64_larp::hooks::settings_file(), "resolution = 2560x1080\n").unwrap();
+    }
+    if scenario == "wrong mapped build" {
+        let mut fixture = common::title_shaped();
+        fixture[0x88] ^= 1;
+        let image = common::load(&fixture, nativ64_larp::provider(&fixture, true));
+        assert_eq!(image.bytes_at(common::CAMERA_RVA,8).unwrap(), [0;8]);
+        assert_eq!(image.bytes_at(common::MOVIE_SLOT,8).unwrap(), [0;8]);
+        assert!(!nativ64::gameinput::mnk::enabled());
+        return;
+    }
     let config = config(&scenario);
     let mut sites = common::sites(&config);
     let mut seeded: Vec<Site> = sites.clone();
@@ -199,6 +318,11 @@ fn package_in_a_child_process() {
         }
     }
     seeded.extend(sr_sites);
+    if matches!(scenario.as_str(), "retail stale padding" | "retail stale upscaler") {
+        seeded.extend(common::of_set(&common::sites(&Config { resolution: Some((3440,1440)), ..config }), "native_output"));
+        let bad = if scenario.ends_with("padding") { "settings padding" } else { "frame_reset_cb_output_render_size" };
+        *seeded.iter_mut().find(|site| site.name == bad).unwrap().expect.last_mut().unwrap() ^= 1;
+    }
 
     // the builder's four imports, bound by the loader's import hook before the provider runs
     for (i, name) in nativ64_larp::imports::BUILDER.iter().enumerate() {
@@ -218,14 +342,39 @@ fn package_in_a_child_process() {
     let fixture = common::title_shaped();
     let source = config.range_allocator.then(|| title_exe().expect("retail source PE"));
     let larp = nativ64_larp::provider(source.as_deref().unwrap_or(&fixture), false);
+    let stale_camera = scenario == "retail stale camera";
+    let stale_slot = scenario == "retail stale slot";
+    let camera_ok = config.range_allocator && std::env::var("NATIV64_KBM").as_deref()!=Ok("0") && !stale_camera && std::env::var("LARP_MNK").as_deref() == Ok("1");
+    let prompt_ok = config.range_allocator && !stale_slot && std::env::var("LARP_PROMPTS").as_deref() == Ok("keys");
+    let menu_ok=camera_ok && !scenario.starts_with("retail stale menu");
+    let map_ok=camera_ok && !scenario.starts_with("retail stale map");
+    let damage=scenario.clone();
     let img = common::load(
         &fixture,
         Provider::new(move |p| {
             p.apply(&seeds).unwrap();
+            common::seed_input(p, stale_camera, stale_slot);
+            if let Some(source)=&source {common::seed_ui(p,source,&damage); }
             *kept.lock().unwrap() = Some(Snapshot::of(p.bytes(0, p.size()).unwrap()));
             (larp.0)(p);
         }),
     );
+    let wide = config.resolution.filter(|(w,h)| w * 9 > h * 16);
+    if wide.is_some() { assert!(!larp_gpu::hud_layout::virtual_hud()); }
+    assert_eq!(larp_core::NATIVE_OUTPUT.get().copied(), wide);
+    assert_eq!(larp_gpu::selected_present_size(), config.resolution);
+    assert_eq!(larp_gpu::hud_layout::selected_edges(), wide.is_some());
+    let stage = larp_gpu::hud_layout::selected_virtual_size((5120,1440)).unwrap();
+    assert_eq!(stage, if wide.is_some() { (10240,2880) } else { (3840,2160) });
+    assert_eq!(nativ64::gameinput::mnk::enabled(), camera_ok);
+    assert_eq!(img.bytes_at(common::CAMERA_RVA, 1).unwrap() == [0xe9], camera_ok);
+    for (enabled,sites) in [(menu_ok,common::MENU_ENTRIES),(map_ok,common::MAP_ENTRIES)] {
+        if enabled {for &(r,_) in sites {let b=img.bytes_at(r,5).unwrap();assert_eq!(b[0],if matches!(r,0x02322ec3|0x02323392){0xe8}else{0xe9});
+            let dest=(img.base()+r as u64+5).wrapping_add_signed(i32::from_le_bytes(b[1..].try_into().unwrap())as i64);
+            assert!(dest>=img.base()+img.size()as u64 && dest<img.base()+(1<<31));}}
+    }
+    let old = img.base() + common::MOVIE_BUILDER + u64::from(stale_slot);
+    assert_eq!(img.bytes_at(common::MOVIE_SLOT,8).unwrap() != old.to_le_bytes(), prompt_ok);
     let (base, size) = (img.base(), img.size());
     assert!(nativ64_larp::imports::builder_armed());
     assert!(!nativ64_larp::imports::upscaler_armed());
@@ -254,7 +403,10 @@ fn package_in_a_child_process() {
     }
     // no byte changed but those of the sites
     let changed = snapshot.lock().unwrap().as_ref().unwrap().changed(img.bytes_at(0, size).unwrap());
-    let outside: Vec<usize> = changed.iter().copied().filter(|&at| !common::in_a_site(&sites, at)).collect();
+    let outside: Vec<usize> = changed.iter().copied().filter(|&at| !(common::in_a_site(&sites, at)
+        || camera_ok && (common::CAMERA_RVA..common::CAMERA_RVA+8).contains(&(at as u32))
+        || [(menu_ok,common::MENU_ENTRIES),(map_ok,common::MAP_ENTRIES)].into_iter().any(|(on,sites)|on && sites.iter().any(|&(r,n)| (r as usize..r as usize+n).contains(&at)))
+        || prompt_ok && (common::MOVIE_SLOT..common::MOVIE_SLOT+8).contains(&(at as u32)))).collect();
     assert!(outside.is_empty(), "changed outside the sites: {:x?}", &outside[..outside.len().min(16)]);
     // and every site changed
     for s in &sites {
@@ -312,7 +464,7 @@ fn range_allocator_checks_both_mapped_spans_independently() {
 /// The title's executable: `NATIV64_TITLE_EXE`, else where this machine keeps it.
 fn title_exe() -> Option<Vec<u8>> {
     let path = std::env::var_os("NATIV64_TITLE_EXE")
-        .unwrap_or_else(|| "/path/to/game/title.exe".into());
+        .filter(|p| !p.is_empty()).unwrap_or_else(|| "/path/to/game/title.exe".into());
     std::fs::read(path).ok()
 }
 
@@ -346,9 +498,9 @@ fn every_expected_byte_is_the_titles() {
     sets.dedup();
     eprintln!("{} sites of {} sets compared, every byte the title's", sites.len(), sets.len());
     // The verified retail build's 125, 16 more of the diagnostics, the profiler's 1, the upscaler's 3,
-    // both consoles' pool sizes, the pool check and both display modes, and both cheats sites.
-    assert_eq!(sites.len(), 125 + 16 + 1 + 3 + 2 + 3 + 2);
-    assert_eq!(sets.len(), 28);
+    // both console pools, the ordinary pool check, four more native sites and both cheats sites.
+    assert_eq!(sites.len(), 125 + 16 + 1 + 3 + 2 + 1 + 4 + 2);
+    assert_eq!(sets.len(), 29);
 
     // Exercise the production digest gate and both mapped writes without running title code.
     let path = std::env::var("NATIV64_TITLE_EXE").ok();

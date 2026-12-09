@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
@@ -148,7 +148,7 @@ impl Views {
         let Some(i) = slots.iter().position(|slot| match slot {
             Slot::Recording => false,
             Slot::Flight(n) => *n <= finished,
-            Slot::Fence(f, n) => unsafe { f.GetCompletedValue() >= *n },
+            Slot::Fence(f, n) => crate::host::completed_value(f, "collecting display planes") >= *n,
         }) else {
             static MISSED: AtomicU32 = AtomicU32::new(0);
             let n = MISSED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -414,6 +414,41 @@ impl Transfer {
     pub(crate) fn converts(self) -> bool { self.0 & 3 != self.0 >> 2 }
 }
 
+/// How a source is laid over the primary plane. Kept with the colour transfer
+/// when the frame generator copies the source into a texture of its own.
+#[derive(Clone, Default)]
+pub(crate) struct Overlay {
+    colour: Transfer,
+    center: bool,
+    pub(crate) picture: crate::hud_layout::Picture,
+}
+
+impl Overlay {
+    pub(crate) fn plain(colour: Transfer, source: (u64, u32)) -> Self {
+        let center = source.1 != 0 && source.0 * 9 == u64::from(source.1) * 16;
+        Self { colour, center, picture: Default::default() }
+    }
+
+    /// Only on a freshly constructed style; a corrected draw already placed the HUD.
+    pub(crate) fn snapshot(&mut self, picture: crate::hud_layout::Picture) {
+        self.center &= !picture.corrected();
+        self.picture = picture;
+    }
+
+    fn fit(&self, vp: &mut D3D12_VIEWPORT, size: [u32; 2]) {
+        if self.center {
+            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+            vp.TopLeftX += (vp.Width - width) * 0.5;
+            vp.Width = width;
+        }
+    }
+}
+
+pub(crate) enum Layer<'a> {
+    Base(Transfer),
+    Over(&'a Overlay),
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -422,10 +457,13 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
-    blend: bool,
-    transfer: Transfer,
+    layer: Layer<'_>,
     slot: Option<ViewSlot>,
 ) -> bool {
+    let (blend, transfer) = match layer {
+        Layer::Base(colour) => (false, colour),
+        Layer::Over(overlay) => (true, overlay.colour),
+    };
     let Some(ViewSlot(slot)) = slot else { return false };
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -445,7 +483,7 @@ pub(crate) fn record(
     unsafe {
         host.device.CreateShaderResourceView(plane, Some(&view), cpu);
         crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(pass.views.clone())]));
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
@@ -462,14 +500,8 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+        if let Layer::Over(overlay) = layer && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+            overlay.fit(&mut vp, size);
         }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
@@ -486,6 +518,28 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_wide_overlays_keep_independent_viewports() {
+        let colour = Transfer::default();
+        let hud = crate::hud_layout::PlaneContent::default();
+        hud.corrected_draw();
+        let mut corrected = Overlay::plain(colour, (3840, 2160));
+        corrected.snapshot(hud.picture());
+        let overlays = [((), DXGI_FORMAT(28), corrected),
+                        ((), DXGI_FORMAT(28), Overlay::plain(colour, (1920, 1080))),
+                        ((), DXGI_FORMAT(28), Overlay::plain(colour, (3840, 2160)))];
+        let mut generated = Vec::new();
+        crate::dlssfg::save_overlay_styles(&mut generated, &overlays);
+        for present in [overlays.map(|p| p.2).as_slice(), &generated] {
+            let rects: Vec<_> = present.iter().map(|overlay| {
+                let mut vp = D3D12_VIEWPORT { Width: 5120., Height: 1440., ..Default::default() };
+                overlay.fit(&mut vp, [5120, 1440]);
+                (vp.TopLeftX, vp.Width)
+            }).collect();
+            assert_eq!(rects, [(0., 5120.), (1280., 2560.), (1280., 2560.)]);
+        }
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

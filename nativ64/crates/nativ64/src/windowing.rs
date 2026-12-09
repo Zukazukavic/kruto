@@ -127,6 +127,23 @@ impl Msg {
     }
 }
 
+/// A DXGI descriptor and its native resources. Detachment ends lookup, not ownership.
+/// `descriptor()` stays valid as long as any holder keeps this output pinned.
+///
+/// # Safety
+/// The descriptor and every native resource it borrows must remain valid
+/// until the last pin is released, including after detachment.
+pub unsafe trait ContentOutput: Send + Sync {
+    fn descriptor(&self) -> usize;
+    fn attached(&self) -> bool;
+}
+
+pub enum TitleOutput {
+    Legacy,
+    Unavailable,
+    Attached(usize, std::sync::Arc<dyn ContentOutput>),
+}
+
 /// The host windowing system seen by the Win32 layer.
 pub trait WindowBackend: Send {
     /// A window was created (client size `w` x `h`, ANSI title lossily decoded).
@@ -137,6 +154,9 @@ pub trait WindowBackend: Send {
     fn on_destroy(&mut self, hwnd: usize);
     /// Host events (input, close request, ...) as messages to post; called by every peek.
     fn poll_events(&mut self) -> Vec<Msg>;
+    /// Owned outputs replace the raw-surface lifetime hook (including between windows).
+    fn owns_outputs(&self) -> bool { false }
+    fn pin_output(&self, _hwnd: usize) -> Option<std::sync::Arc<dyn ContentOutput>> { None }
     /// The native surface of `hwnd`, for a graphics API to render into (None when the backend
     /// has no real window, as the headless one).
     fn surface(&self, _hwnd: usize) -> Option<RawSurface> {
@@ -232,8 +252,10 @@ pub fn with_content_output<R>(
 /// Installs the host backend (default: headless).
 pub fn set_backend(b: Box<dyn WindowBackend>) {
     let _lifetime=lock(&OUTPUT_LIFETIME);
-    if lock(&BACKEND).is_some(){release_output();}
-    *lock(&BACKEND)=Some(b);
+    if lock(&BACKEND).as_ref().is_some_and(|b| !b.owns_outputs()) { release_output(); }
+    // Dropping a window backend may join its event reader. Do not join under BACKEND.
+    let retired = lock(&BACKEND).replace(b);
+    drop(retired);
 }
 
 /// The native surface of `hwnd` in the installed backend (None when headless or unknown).
@@ -248,6 +270,16 @@ pub fn main_window() -> Option<usize> {
             .filter(|(_, w)| w.parent == 0)
             .map(|(&h, _)| h)
             .min()
+    })
+}
+
+/// Pin in the backend lookup itself; destruction can proceed as soon as lookup returns.
+pub fn title_output() -> TitleOutput {
+    let hwnd = main_window();
+    with_backend(|b| {
+        if !b.owns_outputs() { return TitleOutput::Legacy; }
+        hwnd.and_then(|h| b.pin_output(h).map(|pin| TitleOutput::Attached(h, pin)))
+            .unwrap_or(TitleOutput::Unavailable)
     })
 }
 
@@ -569,7 +601,7 @@ pub fn destroy_window(hwnd: usize) -> bool {
     call_proc(p, hwnd, WM_NCDESTROY, 0, 0);
     forget_window(hwnd);
     let _lifetime=lock(&OUTPUT_LIFETIME);
-    release_output();
+    if !with_backend(|b| b.owns_outputs()) { release_output(); }
     with_backend(|b| b.on_destroy(hwnd));
     true
 }

@@ -16,7 +16,7 @@
 //! The pad is found in `/sys/class/hidraw/*/device/uevent` (Sony's vendor 054C, DualSense and
 //! DualSense Edge) and opened for writing. No pad, or a node that cannot be written (it needs a
 //! udev rule such as the one Steam's package installs), is one line in the log; input is never
-//! affected and the pad is looked for again every two seconds. At exit both triggers are let go
+//! affected and the pad is looked for again every two seconds. On orderly teardown both triggers are let go
 //! (an effect stays on the pad after its writer is gone).
 //!
 //! Copied and adapted from the larp fork (`crates/larp-hle/src/modules/gameinput/playstation.rs`,
@@ -28,9 +28,10 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const SONY: u16 = 0x054C;
 /// The DualShock 4 wireless adapter.
@@ -372,7 +373,6 @@ struct Wanted {
 }
 
 static WANTED: Mutex<Wanted> = Mutex::new(Wanted { source: None, lightbar: None, hooked: Triggers { left: [0; 11], right: [0; 11] }, levels: Triggers { left: [0; 11], right: [0; 11] }, serial: 0 });
-static CHANGED: Condvar = Condvar::new();
 
 fn wanted() -> std::sync::MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
@@ -395,11 +395,11 @@ impl Wanted {
 
     fn changed(&mut self) {
         self.serial += 1;
-        CHANGED.notify_one();
+        super::host::wake();
     }
 }
 
-/// Turns the trigger effects on, from `source`; starts the writer. Before the title runs.
+/// Turns the trigger effects on, from `source` on the selected pad. Before the title runs.
 pub fn start_triggers(source: TriggerSource) {
     {
         let mut w = wanted();
@@ -407,7 +407,6 @@ pub fn start_triggers(source: TriggerSource) {
         w.changed();
     }
     eprintln!("nativ64: DualSense adaptive triggers on ({source:?})");
-    writer();
 }
 
 /// Whether the triggers take the title's effects (the device then says it has four motors).
@@ -450,92 +449,145 @@ pub(super) fn init() {
                     w.changed();
                 }
                 eprintln!("nativ64: DualSense light bar {:02x}{:02x}{:02x} (NATIV64_DS_LIGHTBAR)", rgb[0], rgb[1], rgb[2]);
-                writer();
             }
             None => eprintln!("nativ64: NATIV64_DS_LIGHTBAR={raw:?}: not RRGGBB or red, amber, magenta, white, off: left alone"),
         }
     });
 }
 
-/// The pad written to and how, for the release at exit.
-static WRITTEN: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+/// Resolve an evdev/joydev or hidraw character device to its sysfs device.
+pub(super) fn sys_device(metadata: &std::fs::Metadata) -> Option<PathBuf> {
+    if !metadata.file_type().is_char_device() {
+        return None;
+    }
+    let dev = metadata.rdev();
+    std::fs::canonicalize(format!(
+        "/sys/dev/char/{}:{}/device",
+        libc::major(dev),
+        libc::minor(dev)
+    ))
+    .ok()
+}
 
-extern "C" fn release_at_exit() {
-    let Some((path, bt)) = WRITTEN.try_lock().ok().and_then(|w| w.clone()) else { return };
-    let off = Triggers { left: effect_off(), right: effect_off() };
-    if let Ok(mut f) = OpenOptions::new().write(true).open(&path) {
-        let _ = f.write_all(&dualsense_report(bt, off, None));
+/// The kernel input device lives below its HID parent; SDL HIDAPI can name the HID itself.
+fn same_pad(selected: &Path, hid: &Path) -> bool {
+    selected.starts_with(hid)
+}
+
+struct OpenPad {
+    file: std::fs::File,
+    bt: bool,
+    sent: Triggers,
+    serial: Option<u64>,
+}
+impl Drop for OpenPad {
+    fn drop(&mut self) {
+        if self.sent != Triggers::default() {
+            let off = Triggers {
+                left: effect_off(),
+                right: effect_off(),
+            };
+            let _ = self.file.write_all(&dualsense_report(self.bt, off, None));
+        }
     }
 }
-
-/// Starts the writer thread once.
-fn writer() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        if let Err(e) = std::thread::Builder::new().name("nativ64-dualsense".into()).spawn(write_loop) {
-            eprintln!("nativ64: DualSense: no thread ({e}): nothing sent");
+fn open_selected(selected: &Path) -> std::io::Result<Option<OpenPad>> {
+    for (path, kind, bt) in hidraw_pads() {
+        if kind != Sony::DualSense {
+            continue;
         }
-        // SAFETY: a plain function registered once.
-        unsafe { libc::atexit(release_at_exit) };
-    });
+        let parent = Path::new("/sys/class/hidraw")
+            .join(path.file_name().unwrap())
+            .join("device");
+        if !parent
+            .canonicalize()
+            .is_ok_and(|hid| same_pad(selected, &hid))
+        {
+            continue;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        // Hotplug can recycle /dev/hidrawN between discovery and open. Check the fd
+        // before sending anything; use that same fd to release the effects at shutdown.
+        if sys_device(&file.metadata()?).is_some_and(|hid| same_pad(selected, &hid)) {
+            return Ok(Some(OpenPad {
+                file,
+                bt,
+                sent: Triggers::default(),
+                serial: None,
+            }));
+        }
+    }
+    Ok(None)
 }
 
-/// Sends the wanted effects and colour to the first DualSense found, again at every change and
-/// to every pad newly found.
-fn write_loop() {
-    let mut pad: Option<(std::fs::File, PathBuf, bool)> = None;
-    let mut sent_serial = u64::MAX;
-    let mut sent = Triggers::default();
-    let mut said = String::new();
-    loop {
+#[derive(Default)]
+pub(super) struct Output {
+    pad: Option<OpenPad>,
+    generation: u64,
+    retry: Option<Instant>,
+    warned: bool,
+}
+impl Output {
+    pub fn update(&mut self, generation: u64, selected: Option<&Path>) {
+        if self.generation != generation {
+            *self = Self {
+                generation,
+                ..Default::default()
+            };
+        }
+        let Some(selected) = selected else {
+            return;
+        };
         let (serial, triggers, lightbar) = {
-            let mut w = wanted();
-            if w.serial == sent_serial && pad.is_some() {
-                w = CHANGED.wait_timeout(w, Duration::from_secs(2)).unwrap_or_else(|e| e.into_inner()).0;
+            let w = wanted();
+            if w.source.is_none() && w.lightbar.is_none() {
+                return;
+            }
+            if self
+                .pad
+                .as_ref()
+                .is_some_and(|p| p.serial == Some(w.serial))
+            {
+                return;
+            }
+            if self.retry.is_some_and(|t| t > Instant::now()) {
+                return;
             }
             (w.serial, w.triggers(), w.lightbar)
         };
-        if pad.is_none() {
-            let found = hidraw_pads().into_iter().find(|p| p.1 == Sony::DualSense);
-            let opened = found.as_ref().map(|(path, _, bt)| {
-                OpenOptions::new().write(true).open(path).map(|f| (f, path.clone(), *bt))
-            });
-            match opened {
-                Some(Ok(p)) => {
-                    eprintln!("nativ64: DualSense on {} ({})", p.1.display(), if p.2 { "Bluetooth" } else { "USB" });
-                    *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()) = Some((p.1.clone(), p.2));
-                    pad = Some(p);
-                    sent = Triggers::default();
-                    sent_serial = u64::MAX;
-                    said.clear();
-                }
-                other => {
-                    let why = match other {
-                        Some(Err(e)) => format!("{}: {e} (writing needs a udev rule, as Steam's package installs)", found.unwrap().0.display()),
-                        _ => "no DualSense in /sys/class/hidraw".into(),
-                    };
-                    if why != said {
-                        eprintln!("nativ64: DualSense: {why}; input is not affected, looked for again every 2 s");
-                        said = why;
+        if self.pad.is_none() {
+            self.retry = Some(Instant::now() + Duration::from_secs(2));
+            match open_selected(selected) {
+                Ok(Some(pad)) => self.pad = Some(pad),
+                Ok(None) => return,
+                Err(e) => {
+                    if !self.warned {
+                        eprintln!("nativ64: cannot open selected DualSense for effects: {e}");
                     }
-                    std::thread::sleep(Duration::from_secs(2));
-                    continue;
+                    self.warned = true;
+                    return;
                 }
             }
         }
-        if serial == sent_serial {
-            continue;
-        }
-        let Some((file, path, bt)) = pad.as_mut() else { continue };
-        let out = resolve_trigger_transition(sent, triggers);
-        match file.write_all(&dualsense_report(*bt, out, lightbar)) {
+        self.retry = None;
+        let pad = self.pad.as_mut().unwrap();
+        let out = resolve_trigger_transition(pad.sent, triggers);
+        match pad.file.write_all(&dualsense_report(pad.bt, out, lightbar)) {
             Ok(()) => {
-                sent = triggers;
-                sent_serial = serial;
+                pad.sent = triggers;
+                pad.serial = Some(serial);
+                self.warned = false;
             }
             Err(e) => {
-                eprintln!("nativ64: DualSense: {} refused the report ({e}); looked for again", path.display());
-                pad = None;
+                if !self.warned {
+                    eprintln!("nativ64: selected DualSense refused the report: {e}");
+                }
+                self.warned = true;
+                self.pad = None;
+                self.retry = Some(Instant::now() + Duration::from_secs(2));
             }
         }
     }
@@ -544,6 +596,27 @@ fn write_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dualsense_effects_match_the_selected_hid_not_the_first_of_that_model() {
+        let first = Path::new("/sys/devices/0003:054C:0CE6.0001");
+        let second = Path::new("/sys/devices/0003:054C:0CE6.00010");
+        for selected in [second.to_owned(), second.join("input/input8")] {
+            assert!(!same_pad(&selected, first));
+            assert!(same_pad(&selected, second));
+        }
+    }
+
+    #[test]
+    fn teardown_releases_effects_on_the_open_handle() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+        let (file, mut peer) = UnixStream::pair().unwrap();
+        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
+            sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1) });
+        let mut bytes = [0; 48];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes.as_slice(), dualsense_report(false, Triggers { left: effect_off(), right: effect_off() }, None));
+    }
 
     #[test]
     fn sony_pads_are_known_by_vendor_and_product() {

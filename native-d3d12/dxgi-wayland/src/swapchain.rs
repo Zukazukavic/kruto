@@ -5,12 +5,13 @@
 //! buffers: a window resize is the application calling `ResizeBuffers` (`0` sizes take the
 //! window descriptor's `width`/`height`, see [`crate::window`]).
 
-use crate::surface::{SurfaceReport, WaylandSurfaceFactory};
+use crate::surface::{SurfaceReport, SurfaceFactory};
 use crate::vkd3d::*;
-use crate::window::DxgiWaylandWindow;
+use crate::window::{DxgiWaylandWindow, Window};
 use crate::{PrivateData, log, query};
 use core::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HANDLE, HWND};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -32,7 +33,8 @@ pub struct SwapChain {
     _device: IUnknown,
     _surface: IDXGIVkSurfaceFactory,
     hwnd: HWND,
-    window: *const DxgiWaylandWindow,
+    // These descriptor fields, not the opaque HWND, supply implicit resize dimensions.
+    drawable_size: (*const AtomicU32, *const AtomicU32),
     pub report: Option<SurfaceReport>,
     settings: Mutex<Settings>,
     private: PrivateData,
@@ -45,6 +47,8 @@ unsafe impl Sync for SwapChain {}
 const MAX_BUFFERS: u32 = 16;
 
 impl SwapChain {
+    /// Wayland convenience entry point. As for CreateSwapChainForHwnd, the host
+    /// keeps the descriptor and native window alive until the chain is released.
     pub fn create(
         factory: IDXGIFactory7,
         device: &IUnknown,
@@ -52,17 +56,27 @@ impl SwapChain {
         window: &DxgiWaylandWindow,
         desc: &DXGI_SWAP_CHAIN_DESC1,
     ) -> windows_core::Result<IDXGISwapChain1> {
+        Self::for_window(factory, device, hwnd, Window::Wayland(window), desc)
+    }
+
+    pub(crate) fn for_window(
+        factory: IDXGIFactory7,
+        device: &IUnknown,
+        hwnd: HWND,
+        window: Window<'_>,
+        desc: &DXGI_SWAP_CHAIN_DESC1,
+    ) -> windows_core::Result<IDXGISwapChain1> {
         let vk_factory: IDXGIVkSwapChainFactory = device.cast().map_err(|e| {
             eprintln!("dxgi-wayland: the swap chain's device is not a vkd3d-proton ID3D12CommandQueue ({e})");
             windows_core::Error::from(DXGI_ERROR_INVALID_CALL)
         })?;
         let mut desc = *desc;
-        let (ww, wh) = window.client_size();
+        let (width, height) = window.size_fields();
         if desc.Width == 0 {
-            desc.Width = ww;
+            desc.Width = width.load(Ordering::Acquire);
         }
         if desc.Height == 0 {
-            desc.Height = wh;
+            desc.Height = height.load(Ordering::Acquire);
         }
         if desc.Width == 0 || desc.Height == 0 {
             eprintln!("dxgi-wayland: a swap chain of size 0 and a window of unknown size");
@@ -76,7 +90,7 @@ impl SwapChain {
             );
             return Err(DXGI_ERROR_INVALID_CALL.into());
         }
-        let surface = ComObject::new(WaylandSurfaceFactory::new(window.display, window.surface));
+        let surface = ComObject::new(SurfaceFactory::for_window(window));
         let surface_iface: IDXGIVkSurfaceFactory = surface.to_interface();
         let mut raw = core::ptr::null_mut();
         unsafe { vk_factory.CreateSwapChain(surface_iface.as_raw(), &desc, &mut raw) }.ok()?;
@@ -89,7 +103,7 @@ impl SwapChain {
             desc.Format.0,
             desc.BufferCount,
             desc.Flags,
-            window.surface
+            hwnd.0
         );
         let chain: IDXGISwapChain4 = SwapChain {
             vk1: vk.cast().ok(),
@@ -98,7 +112,7 @@ impl SwapChain {
             _device: device.clone(),
             _surface: surface_iface,
             hwnd,
-            window,
+            drawable_size: (width, height),
             report,
             settings: Mutex::new(Settings {
                 background: DXGI_RGBA::default(),
@@ -117,13 +131,9 @@ impl SwapChain {
         d
     }
 
-    fn window(&self) -> &DxgiWaylandWindow {
-        unsafe { &*self.window }
-    }
-
     fn resize(&self, count: u32, width: u32, height: u32, format: DXGI_FORMAT, flags: u32) -> windows_core::Result<()> {
         let mut d = self.desc1();
-        let (ww, wh) = self.window().client_size();
+        let (ww, wh) = unsafe { ((&*self.drawable_size.0).load(Ordering::Acquire), (&*self.drawable_size.1).load(Ordering::Acquire)) };
         if count != 0 {
             if !(2..=MAX_BUFFERS).contains(&count) {
                 return Err(DXGI_ERROR_INVALID_CALL.into());

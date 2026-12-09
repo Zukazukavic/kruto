@@ -9,6 +9,8 @@ thread_local! { pub(super) static LOCAL: std::cell::Cell<Option<&'static Heap>> 
 fn kept(heap: &'static Heap, slot: u32, resource: Option<ID3D12Resource>) -> Arc<Kept> {
     Arc::new(Kept {
         staged: Staged {
+            extent: None,
+            pin: None,
             heap,
             slot,
             index: heap.base + slot,
@@ -26,6 +28,25 @@ fn kept(heap: &'static Heap, slot: u32, resource: Option<ID3D12Resource>) -> Arc
         texture: None,
         used: AtomicU64::new(0),
     })
+}
+
+thread_local! { pub(crate) static AT_SWEEP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+
+/// One invalidated lookup whose slot and image will be retired by the sweep.
+#[cfg(all(larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn pending_sweep(resource: ID3D12Resource) -> Weak<Kept> {
+    static HEAP: OnceLock<Heap> = OnceLock::new();
+    let heap = HEAP.get_or_init(|| Heap {
+        cpu: 0, step: 0, base: 0, slots: 1, shifts: None, next: Apart(AtomicU32::new(1)),
+        free: Apart(Mutex::new(Vec::new())), owner: vec![AtomicU64::new(0)].into(),
+        framed: vec![AtomicPtr::default()].into(),
+    });
+    let k = kept(heap, 0, Some(resource));
+    let weak = Arc::downgrade(&k);
+    let entry = TABLE.entry((PAGE * PAGES - 1) as u32).unwrap();
+    assert!(entry.kept.lock().unwrap().replace(k).is_none());
+    entry.used.store(1, Relaxed);
+    weak
 }
 
 pub(crate) struct Pool {
@@ -62,6 +83,8 @@ impl Pool {
             let slot = free.pop().unwrap();
             set.add(
                 Framed {
+                    _extent: None,
+                    pin: None,
                     heap,
                     resource: None,
                     view: View::Shader(0, None),
@@ -78,6 +101,13 @@ impl Pool {
             )
         };
         let (f, position) = add();
+        // A single large frame set is a burst too. It must not hide an
+        // arbitrary number of frame leases inside one zero-byte message.
+        let burst = Ended::Set(SetInner { framed: vec![f.clone(); REAPED_FROM + 1], resources: vec![] });
+        assert_eq!(burst.units(), REAPED_FROM + 1);
+        let mut leaves = 0;
+        burst.split(|leaf| { assert!(matches!(leaf, Leaf::Frame(_))); leaves += 1; });
+        assert_eq!(leaves, REAPED_FROM + 1);
         drop(add()); // B, not named by this recording
         drop(free);
         let mut r = Record {
@@ -138,6 +168,18 @@ impl Pool {
         }
     }
 
+    #[cfg(all(larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+    pub(crate) fn wait_returned(&self) {
+        // Fence settlement wakes waiters before the lander recycles the
+        // detached lists. Wait for *that* observable, not an arbitrary sleep.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.heap.free.lock().unwrap().len() != 3 {
+            assert!(std::time::Instant::now() < deadline, "settled recordings never released their slots");
+            std::thread::yield_now();
+        }
+        self.check(true);
+    }
+
     pub(crate) fn check(&self, finished: bool) {
         let mut free = self.heap.free.lock().unwrap().clone();
         free.sort_unstable();
@@ -166,4 +208,32 @@ impl Pool {
             );
         }
     }
+}
+
+thread_local! { pub(super) static AFTER_UPGRADE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+
+/// Arrange for a recording thread's set rotation at the instant a lookup
+/// has borrowed the set. Its temporary strong reference is the last one.
+#[cfg(all(larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn rotate_during_lookup(address: u64, buffer: ID3D12Resource) {
+    static HEAP: OnceLock<Heap> = OnceLock::new();
+    let heap = HEAP.get_or_init(|| Heap {
+        cpu: 0, step: 0, base: 0, slots: 1, shifts: None, next: Apart(AtomicU32::new(1)),
+        free: Apart(Mutex::new(vec![0])), owner: vec![AtomicU64::new(0)].into(),
+        framed: vec![AtomicPtr::default()].into(),
+    });
+    assert_eq!(heap.free.lock().unwrap().pop(), Some(0));
+    LOCAL.set(Some(heap));
+    with_mine(|mine| {
+        mine.set.add(Framed {
+            _extent: None, pin: None, heap, resource: None, view: View::Shader(0, None),
+            slot: 0, index: 0, null: NullShape::CLEAN, range: (address, address + 1),
+            stamp: 0, resolved: None, #[cfg(feature = "diagnostics")] why: 0,
+        }, Some(buffer));
+        mine.made += 1;
+    });
+    AFTER_UPGRADE.set(Some(Box::new(|| {
+        with_mine(|mine| mine.next_set(mine.framed_in + 1));
+        LOCAL.set(None);
+    })));
 }

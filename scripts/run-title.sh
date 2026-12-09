@@ -2,7 +2,7 @@
 # Starts nativ64-run on the title in the game folder. The launcher calls it with the game folder
 # as the current folder and the run's environment set (NATIV64_RUN names the binary).
 #
-#   run-title.sh            a play run (needs a Wayland session)
+#   run-title.sh            a play run (needs Wayland or X11 unless explicitly headless)
 #   run-title.sh --check    the windowless import check: loads the executable, runs none of it
 #
 # Environment:
@@ -50,7 +50,8 @@ if [[ ${1:-} == --check ]]; then
     exec "$host" --check --data "$game" "$title"
 fi
 [[ $# == 0 ]] || { printf 'usage: %s [--check]\n' "$0" >&2; exit 2; }
-: "${WAYLAND_DISPLAY:?a play run needs a Wayland session}"
+# Let the runner try its actual connections once. Only explicit headless may skip graphics.
+export NATIV64_REQUIRE_GRAPHICAL=1
 if command -v systemd-run >/dev/null && systemd-run --user --scope --quiet true 2>/dev/null; then
     exec systemd-run --user --scope --quiet -p "MemoryMax=${NATIV64_MEMORY_MAX:-48G}" -p MemorySwapMax=0 \
         "$host" --timeout "${NATIV64_TIMEOUT:-0}" --data "$game" "$title"

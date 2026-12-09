@@ -14,7 +14,7 @@
 //! title that registers a device callback with an enumeration is told about it once: inline for a
 //! blocking enumeration, on a thread of ours for an asynchronous one. Its readings (an
 //! `IGameInputReading` of kind gamepad, with `GetGamepadState`) include buttons, sticks and
-//! triggers from Linux js0. Buttons are combined with:
+//! triggers from the host controller. Buttons are combined with:
 //! - `NATIV64_INPUT_SCRIPT`, comma-separated `<mask hex>@<seconds>[+<duration>]` presses, the
 //!   seconds counted from the first reading query, the duration 0.3 s by default
 //!   (`4@25,20@30+1`: A at 25 s for 0.3 s, X at 30 s for one second). Bits: Menu 0x1, View 0x2,
@@ -26,10 +26,10 @@
 //!   Wayland one does; its key map is in `docs/library.md`). Shoulders are 0x400 / 0x800,
 //!   stick clicks 0x1000 / 0x2000.
 //!
-//! Sticks and triggers come from js0 plus the keyboard/mouse fallback of the window backend:
+//! Sticks and triggers come from the controller plus the keyboard/mouse fallback of the window backend:
 //! [`set_keyboard_axes`] (left stick and triggers from keys and mouse buttons) and
 //! [`add_mouse_motion`] (right stick, while the backend has the pointer captured). The two are
-//! added per axis and clamped to the axis range, so a silent js0 leaves the keyboard/mouse values
+//! added per axis and clamped to the axis range, so a silent controller leaves the keyboard/mouse values
 //! as they are. Mouse motion becomes a speed estimate that decays with a 60 ms time constant, on
 //! the clock, not per poll: full deflection at 1000 device units per second times
 //! `NATIV64_MOUSE_SENSITIVITY` (default 1), y inverted (mouse up is stick up;
@@ -43,34 +43,51 @@
 //! A title's patches may turn on Darner's mouse and keyboard ([`mnk`]): then the keys and mouse
 //! buttons held ([`set_keys_held`]) make the keyboard's share of each reading by [`mnk`]'s
 //! rules instead of the key map and axes above, and mouse motion goes to the title's camera.
-//! `NATIV64_PAD=off` leaves js0 unread (for a pad that reports a stick pushed while nobody
-//! touches it; one that connects that way is named in the log).
+//! `NATIV64_PAD=auto` tries SDL3, then SDL2 if SDL3 is unavailable. SDL maps supported
+//! 8BitDo, Steam, Switch, Xbox and PlayStation controllers to Xbox buttons. SDL reads
+//! `SDL_GAMECONTROLLERCONFIG`, `SDL_GAMECONTROLLERCONFIG_FILE` and `gamecontrollerdb.txt` in the
+//! launcher config directory. DualSense input uses the kernel so [`playstation`] can write hidraw.
+//! Without a matching SDL pad, auto scans joydev and evdev.
+//! `sdl` uses only SDL. `js` reads js0 with the original map. `off` and `0` ignore controllers.
+//! `NATIV64_PAD_INDEX` selects a zero-based pad index; `NATIV64_PAD_NAME` matches part of its name.
+//! Run `nativ64-run --list-pads` to see which controller matches. If a Steam Controller only
+//! moves the pointer, start the launcher from Steam as a non-Steam game with a gamepad layout,
+//! or set Steam's Desktop Layout to a gamepad layout.
 //!
 //! While the host has the keyboard and mouse ([`set_keyboard_taken`]: a renderer's own menu is
-//! open), they press and move nothing, and mouse motion is dropped; js0, the script and the socket
+//! open), they press and move nothing, and mouse motion is dropped; the controller, the script and the socket
 //! still count. A button held then stays released until let go.
 //!
 //! While the host holds the title's input ([`set_input_held`]: a renderer makes the title's
 //! pipelines and keeps it at its menu meanwhile), every reading is a pad at rest: no button,
-//! sticks and triggers at 0, whatever js0, the script, the socket, the keyboard and the mouse
+//! sticks and triggers at 0, whatever the controller, the script, the socket, the keyboard and the mouse
 //! do; mouse motion and wheel notches are dropped. The pad stays connected. Sources are still
 //! read, so nothing piles up for later, and once let go a reading is as without the hold (a
 //! button held across the end counts as pressed then, as in larp).
 //!
-//! A new reading is made at every change of the buttons (the history keeps the last 128), so
-//! next/previous/temporal lookups work. Reading callbacks are stored and never fire; other
+//! Readings are stamped at the poll that observes a combined state change. Short unmasked
+//! pad presses between polls coalesce into one tap per button; Next can traverse both its
+//! press and release at the same timestamp. The last 4096 readings are retained. Reading callbacks are stored and never fire; other
 //! lookups of a device report `GAMEINPUT_E_DEVICE_NOT_FOUND`. Device methods and reading kinds
 //! other than the gamepad are logged once and answer 0 / `E_NOTIMPL`. `GetCurrentTimestamp` is
 //! microseconds on `CLOCK_MONOTONIC`.
 //!
-//! `SetRumbleState` drives the host pad's motors with `NATIV64_RUMBLE=1` (off unless set; kernel
-//! force feedback on js0's event node, `rumble.rs`), and a DualSense's triggers when a title's
+//! `SetRumbleState` drives the host pad's motors with `NATIV64_RUMBLE=1` (off unless set; SDL rumble or
+//! kernel force feedback on the selected input device), and a DualSense's triggers when a title's
 //! patches turned them on ([`playstation`], which also has `NATIV64_DS_LIGHTBAR`). Without them
 //! it does nothing, as before.
 
 pub mod bindings;
+mod host;
+#[cfg(test)]
+pub(crate) use host::stop_requested;
+pub(crate) use host::stop_before_exit;
+pub use host::{init_host_pad, list_pads};
 mod joydev;
+mod linux;
+mod sdl;
 pub mod mnk;
+pub mod menumouse;
 pub mod pad;
 pub mod playstation;
 mod rumble;
@@ -223,18 +240,13 @@ static HELD: Mutex<(Vec<u32>, Vec<u32>)> = Mutex::new((Vec::new(), Vec::new()));
 /// backend holds the pointer captured. `MouseStick` has the conversion. With [`mnk`] on, the
 /// motion is the camera's instead.
 pub fn add_mouse_motion(dx: f64, dy: f64) {
-    // Motion while the host has the mouse, or holds the input, is dropped, not kept for later.
-    if keyboard_taken() || input_held() {
-        return;
-    }
-    if mnk::enabled() {
-        mnk::add_motion(dx, dy);
-        return;
-    }
-    KBM.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .mouse
-        .add(dx, dy, now_micros());
+    mouse_event(|kbm| {
+        if mnk::enabled() {
+            kbm.motion.add_motion(dx, dy);
+        } else {
+            kbm.mouse.add(dx, dy, now_micros());
+        }
+    });
 }
 
 /// Mouse wheel notches while captured: positive away from the player (up), negative toward.
@@ -243,26 +255,48 @@ pub fn add_mouse_motion(dx: f64, dy: f64) {
 /// bindings file's `wheel_invert` turns them around. Dropped while the host has the mouse or
 /// holds the input.
 pub fn add_wheel(steps: i32) {
-    if keyboard_taken() || input_held() || steps == 0 {
-        return;
+    if steps != 0 {
+        mouse_event(|kbm| {
+            let steps = if kbm.look.wheel_invert { -steps } else { steps };
+            kbm.wheel.add(steps, now_micros());
+        });
     }
-    let steps = if look().wheel_invert { -steps } else { steps };
-    KBM.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .wheel
-        .add(steps, now_micros());
+}
+
+fn mouse_gated() -> bool {
+    keyboard_taken() || input_held()
+}
+
+fn mouse_event(enqueue: impl FnOnce(&mut Kbm)) {
+    let arrival = Instant::now();
+    let gated_at_arrival = mouse_gated();
+    let mut kbm = KBM.lock().unwrap_or_else(|e| e.into_inner());
+    if mouse_gated() {
+        kbm.discard_mouse();
+    } else if !gated_at_arrival {
+        kbm.enqueue(arrival, enqueue);
+    }
+}
+
+/// Called by the host at the start of an input hold, even if the title never polls it.
+pub fn discard_mouse_input() {
+    KBM.lock().unwrap_or_else(|e| e.into_inner()).discard_mouse();
+}
+
+/// Drop direct mouse work on host-menu entry even if the title never polls it.
+pub fn host_menu_opened() {
+    KBM.lock().unwrap_or_else(|e| e.into_inner()).host_menu_opened(mnk::enabled());
 }
 
 /// The window backend captured (`true`) or released the mouse; `why` names the cause in the
 /// log. A release zeroes the mouse's right stick at once.
 pub fn set_mouse_captured(captured: bool, why: &str) {
-    mnk::set_captured(captured);
     let mut kbm = KBM.lock().unwrap_or_else(|e| e.into_inner());
+    kbm.discard_mouse();
+    kbm.motion.captured = captured;
     if captured {
         eprintln!("nativ64: gamepad mouse look on ({why})");
     } else {
-        kbm.mouse = MouseStick::default();
-        kbm.wheel = WheelTaps::default();
         eprintln!("nativ64: gamepad mouse look off ({why})");
     }
 }
@@ -441,6 +475,9 @@ impl MouseStick {
 /// Keyboard and mouse analog input: the backend's key axes, the mouse stick and wheel.
 #[derive(Debug)]
 struct Kbm {
+    ui: menumouse::Ui,
+    motion: mnk::Motion,
+    discarded_at: Option<Instant>,
     keys: KeyAxes,
     mouse: MouseStick,
     wheel: WheelTaps,
@@ -451,11 +488,34 @@ struct Kbm {
 impl Kbm {
     fn new(look: Look) -> Kbm {
         Kbm {
+            ui: Default::default(),
+            motion: Default::default(),
+            discarded_at: None,
             keys: KeyAxes::default(),
             mouse: MouseStick::default(),
             wheel: WheelTaps::default(),
             look,
             logged: false,
+        }
+    }
+
+    fn host_menu_opened(&mut self, mnk: bool) {
+        if mnk { self.discard_mouse(); }
+    }
+
+    fn discard_mouse(&mut self) {
+        self.discarded_at = Some(Instant::now());
+        self.ui.invalidate();
+        self.motion.reset();
+        self.mouse = MouseStick::default();
+        self.wheel = WheelTaps::default();
+    }
+
+    fn enqueue(&mut self, arrival: Instant, add: impl FnOnce(&mut Self)) {
+        // If a gate closed while the event was waiting for this lock, it belongs
+        // to the old capture/hold interval, even if the gate is open again.
+        if self.motion.captured && self.ui.current(now_micros()) == menumouse::Mode::Unknown && self.discarded_at.is_none_or(|cut| arrival > cut) {
+            add(self);
         }
     }
 
@@ -544,7 +604,7 @@ impl Script {
     }
 }
 
-/// One reading of the gamepad: a new one is made at every change of the buttons.
+/// An immutable, poll-stamped change in the public gamepad state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entry {
     pub sequence: u64,
@@ -552,14 +612,14 @@ pub struct Entry {
     pad: PadState,
 }
 
-/// Whether the host's pad (js0) is read: not when `NATIV64_PAD` is `off` or `0`. For a pad that
+/// Whether the host's pad is read: not when `NATIV64_PAD` is `off` or `0`. For a pad that
 /// reports a stick pushed while nobody touches it; the keyboard and mouse are not affected.
 fn host_pad_wanted(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("off" | "0"))
+    host::Mode::parse(value) != host::Mode::Off
 }
 
 /// Readings kept for next / previous / temporal lookups.
-const HISTORY: usize = 128;
+const HISTORY: usize = 4096;
 
 /// Time since `CLOCK_MONOTONIC` zero in microseconds.
 fn now_micros() -> u64 {
@@ -602,6 +662,119 @@ impl Driver {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Overlay {
+    pad: PadState,
+    held: bool,
+}
+impl Overlay {
+    fn apply(self, physical: PadState) -> PadState {
+        if self.held {
+            PadState::default()
+        } else {
+            combine(physical, &self.pad)
+        }
+    }
+}
+#[derive(Default)]
+struct History {
+    cursor: Option<host::Cursor>,
+    entries: std::collections::VecDeque<Entry>,
+    masked: u32,
+    // A transient press must have started after this button last became
+    // visible. No gate/keyboard timeline or physical snapshots to replay.
+    masked_through: [Option<u64>; u32::BITS as usize],
+}
+impl History {
+    fn append(&mut self, timestamp: u64, pad: PadState) {
+        let last = self.entries.back();
+        if last.is_some_and(|e| e.pad == pad) {
+            return;
+        }
+        let sequence = last.map_or(timestamp, |e| timestamp.max(e.sequence + 1));
+        if self.entries.len() == HISTORY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(Entry {
+            timestamp,
+            sequence,
+            pad,
+        });
+    }
+
+    fn update(&mut self, timestamp: u64, overlay: Overlay) -> Entry {
+        let masked = if overlay.held {
+            u32::MAX
+        } else {
+            overlay.pad.buttons
+        };
+        // Both ends of the interval must be visible. On unmask, close the
+        // previous interval permanently, including presses published late.
+        for i in 0..u32::BITS {
+            if self.masked & !masked & (1 << i) != 0 {
+                self.masked_through[i as usize] = Some(timestamp);
+            }
+        }
+        let (physical, pressed) = self
+            .cursor
+            .as_mut()
+            .map_or_else(Default::default, |c| c.drain(&self.masked_through));
+        let combined = overlay.apply(physical);
+        if let Some(last) = self.entries.back() {
+            let visible = pressed & !(self.masked | masked);
+            let repressed = visible & last.pad.buttons;
+            if repressed != 0 {
+                // A new physical rise after an issued down implies a release gap.
+                self.append(
+                    timestamp,
+                    PadState {
+                        buttons: combined.buttons & !repressed,
+                        ..combined
+                    },
+                );
+            }
+            let taps = visible & !combined.buttons;
+            if taps != 0 {
+                self.append(
+                    timestamp,
+                    PadState {
+                        buttons: combined.buttons | taps,
+                        ..combined
+                    },
+                );
+            }
+        }
+        self.masked = masked;
+        self.append(timestamp, combined);
+        *self.entries.back().unwrap()
+    }
+
+    fn temporal(&self, time: u64) -> Option<Entry> {
+        let i = self.entries.partition_point(|e| e.timestamp <= time);
+        self.entries.get(i.checked_sub(1)?).copied()
+    }
+    fn relative(&self, entry: Entry, forward: bool) -> Result<Option<Entry>, HRESULT> {
+        if self
+            .entries
+            .front()
+            .is_some_and(|e| entry.sequence < e.sequence)
+        {
+            return Err(GAMEINPUT_E_REFERENCE_READING_TOO_OLD);
+        }
+        let index = if forward {
+            Some(
+                self.entries
+                    .partition_point(|e| e.sequence <= entry.sequence),
+            )
+        } else {
+            self.entries
+                .partition_point(|e| e.sequence < entry.sequence)
+                .checked_sub(1)
+        };
+        Ok(index.and_then(|i| self.entries.get(i)).copied())
+    }
+}
+
 pub struct State {
     driver: Option<Mutex<Driver>>,
     next_token: AtomicU64,
@@ -609,9 +782,7 @@ pub struct State {
     script: Script,
     /// The first reading query: the script's time zero.
     start: OnceLock<Instant>,
-    host: Option<Mutex<joydev::HostPad>>,
-    history: Mutex<Vec<Entry>>,
-    next_sequence: AtomicU64,
+    history: Mutex<History>,
     /// Keyboard/mouse sticks and triggers: the global one for a title's object, a private one
     /// otherwise (tests).
     kbm: Arc<Mutex<Kbm>>,
@@ -638,9 +809,7 @@ impl State {
             regs: Arc::default(),
             script,
             start: OnceLock::new(),
-            host: None,
             history: Mutex::default(),
-            next_sequence: AtomicU64::new(1),
             kbm: Arc::new(Mutex::new(Kbm::new(Look::PLAIN))),
             taken: keyboard_taken,
             held: input_held,
@@ -666,72 +835,37 @@ impl State {
     /// The newest reading: polls the buttons now, making a reading if they changed.
     fn poll(&self) -> Entry {
         let start = *self.start.get_or_init(Instant::now);
-        self.poll_at(start.elapsed(), now_micros())
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        self.poll_locked(&mut history, start.elapsed(), now_micros())
     }
 
+    #[cfg(test)]
     fn poll_at(&self, elapsed: Duration, timestamp: u64) -> Entry {
+        self.poll_locked(&mut self.history.lock().unwrap(), elapsed, timestamp)
+    }
+    fn poll_locked(&self, history: &mut History, elapsed: Duration, timestamp: u64) -> Entry {
+        let mut input = self.kbm.lock().unwrap_or_else(|e| e.into_inner());
         let taken = (self.taken)();
-        let buttons = self.buttons_at(elapsed.as_secs_f64(), taken);
-        let kbm = if mnk::enabled() {
-            let (keys, mouse) = HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            mnk::pad(&keys, &mouse, taken)
-        } else if taken {
+        let held = (self.held)();
+        let direct = mnk::enabled();
+        if held || (direct && taken) {
+            input.discard_mouse();
+        }
+        let mut kbm = if direct {
+            let held_keys = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pad = mnk::pad(&mut input.motion, &held_keys.0, &held_keys.1, taken, held, timestamp);
+            pad.buttons |= input.wheel.at(timestamp) | input.ui.sample_pad(timestamp);
+            pad
+        } else if taken || held {
             PadState::default()
         } else {
-            self.kbm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sample(timestamp)
+            input.sample(timestamp)
         };
+        drop(input);
+        let buttons = self.buttons_at(elapsed.as_secs_f64(), taken);
         // Every source above is read either way; while held the title sees a pad at rest.
-        let held = (self.held)();
-        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        let mut record = |pad: PadState| {
-            let mut pad = combine(pad, &kbm);
-            pad.buttons |= buttons;
-            if held {
-                pad = PadState::default();
-            }
-            if let Some(last) = history.last() {
-                if last.pad == pad {
-                    return *last;
-                }
-            }
-            if history.last().is_none_or(|e| e.pad.buttons != pad.buttons) {
-                eprintln!(
-                    "nativ64: gamepad buttons {:#x} at {:.2} s after the first query",
-                    pad.buttons,
-                    elapsed.as_secs_f64()
-                );
-            }
-            let entry = Entry {
-                sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
-                timestamp,
-                pad,
-            };
-            history.push(entry);
-            if history.len() > HISTORY {
-                history.remove(0);
-            }
-            entry
-        };
-        let pad = self
-            .host
-            .as_ref()
-            .map(|h| {
-                h.lock().unwrap_or_else(|e| e.into_inner()).sample(|p| {
-                    record(p);
-                })
-            })
-            .unwrap_or_default();
-        record(pad)
-    }
-
-    fn history(&self) -> Vec<Entry> {
-        self.history
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        kbm.buttons |= buttons;
+        history.update(timestamp, Overlay { pad: kbm, held })
     }
 
     fn register(
@@ -1103,14 +1237,19 @@ unsafe fn relative(
     }
     let state = &(*this).data;
     state.poll();
-    let sequence = (*(reference as Reading)).data.sequence;
-    let history = state.history();
-    let found = if forward {
-        history.iter().find(|e| e.sequence > sequence)
-    } else {
-        history.iter().rev().find(|e| e.sequence < sequence)
-    };
-    hand(out, found.copied().filter(|_| selects_pad(kinds, dev)))
+    let entry = (*(reference as Reading)).data;
+    if !selects_pad(kinds, dev) {
+        return hand(out, None);
+    }
+    let found = state
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .relative(entry, forward);
+    match found {
+        Ok(entry) => hand(out, entry),
+        Err(hr) => fail(out, hr),
+    }
 }
 unsafe extern "win64" fn get_next_reading(
     this: This,
@@ -1143,10 +1282,10 @@ unsafe extern "win64" fn get_temporal_reading(
     let state = &(*this).data;
     state.poll();
     let found = state
-        .history()
-        .into_iter()
-        .rev()
-        .find(|e| e.timestamp <= time);
+        .history
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .temporal(time);
     hand(out, found)
 }
 unsafe extern "win64" fn register_reading_callback(
@@ -1325,7 +1464,7 @@ win32! {
             }
         }
         if host_pad_wanted(std::env::var("NATIV64_PAD").ok().as_deref()) {
-            state.host = Some(Mutex::default());
+            state.history.get_mut().unwrap().cursor = Some(host::Cursor::subscribe());
         } else {
             eprintln!("nativ64: the host gamepad is not read (NATIV64_PAD=off); keyboard and mouse still play");
         }
@@ -1340,6 +1479,19 @@ win32! {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hosting_menu_preserves_legacy_stick_and_wheel_when_mnk_is_off() {
+        for mnk in [false, true] {
+            let mut k = Kbm::new(Look::PLAIN);
+            k.mouse.add(8., 4., 10);
+            k.wheel.add(3, 10);
+            let (stick, wheel) = (k.mouse, k.wheel);
+            k.host_menu_opened(mnk);
+            assert_eq!(k.mouse, if mnk { MouseStick::default() } else { stick });
+            assert_eq!(k.wheel, if mnk { WheelTaps::default() } else { wheel });
+            assert_eq!(k.discarded_at.is_some(), mnk);
+        }
+    }
     #[test]
     fn the_host_pad_is_read_unless_switched_off() {
         assert!(host_pad_wanted(None));
@@ -1449,6 +1601,366 @@ mod tests {
         assert_eq!(Script::parse("4@1+2,8@2").buttons_at(2.1), A | B);
     }
 
+    unsafe fn polled_object(script: &str) -> (This, &'static Vtbl, Arc<Mutex<host::Published>>) {
+        let (o, v) = create();
+        let shared = Arc::new(Mutex::new(host::Published::default()));
+        (*o).data = State::new(Script::parse(script));
+        (*o).data.taken = || true; // ignore process-wide keyboard input
+        (*o).data.history.get_mut().unwrap().cursor = Some(host::Cursor::new(shared.clone()));
+        (o, v, shared)
+    }
+
+    #[test]
+    fn public_traversal_hides_a_gated_tap_and_keeps_keyboard_on_stick_edges() {
+        unsafe {
+            let (o, v, shared) = polled_object("8@0+60");
+            let state = &mut (*o).data;
+            state.held = || true;
+            let initial = new_reading(state.poll_at(Duration::ZERO, 5));
+            let rest = PadState::default();
+            shared
+                .lock()
+                .unwrap()
+                .observe(10, PadState { buttons: A, ..rest });
+            shared.lock().unwrap().observe(30, rest);
+            state.poll_at(Duration::ZERO, 35);
+            let np = std::ptr::null_mut();
+            let mut out = np;
+            assert_eq!(
+                (v.get_next_reading)(o, initial, KIND_GAMEPAD, np, &mut out),
+                GAMEINPUT_E_READING_NOT_FOUND
+            );
+            assert_eq!((v.get_temporal_reading)(o, 20, np, &mut out), S_OK);
+            assert_eq!(pad_buttons(out), 0);
+            release_reading(out);
+            // Drop the gate; a later physical stick move must keep B held.
+            (*o).data.held = || false;
+            let keys = new_reading((*o).data.poll_at(Duration::ZERO, 40));
+            shared
+                .lock()
+                .unwrap()
+                .observe(50, PadState { left_x: 1., ..rest });
+            assert_eq!(
+                (v.get_next_reading)(o, keys, KIND_GAMEPAD, np, &mut out),
+                S_OK
+            );
+            let moved = out;
+            assert_eq!(
+                (pad_buttons(moved), (*(moved as Reading)).data.pad.left_x),
+                (B, 1.)
+            );
+            assert_eq!(
+                (v.get_previous_reading)(o, moved, KIND_GAMEPAD, np, &mut out),
+                S_OK
+            );
+            assert_eq!(pad_buttons(out), B);
+            release_reading(out);
+            assert_eq!(
+                (v.get_previous_reading)(o, keys, KIND_GAMEPAD, np, &mut out),
+                S_OK
+            );
+            assert_eq!((*(out as Reading)).data, (*(initial as Reading)).data);
+            release_reading(out);
+            assert_eq!(
+                (v.get_temporal_reading)(o, (*(moved as Reading)).data.timestamp, np, &mut out),
+                S_OK
+            );
+            assert_eq!((*(out as Reading)).data, (*(moved as Reading)).data);
+            for r in [out, moved, keys, initial] {
+                release_reading(r);
+            }
+            (v.unknown.release)(o);
+        }
+    }
+
+    // Consume only Next, just as a title holding an immutable reading would.
+    // Current must name the same last change, not just report the same buttons.
+    unsafe fn assert_forward(o: This, v: &Vtbl, issued: *mut c_void, buttons: &[u32]) {
+        assert_forward_at(o, v, issued, buttons, None);
+    }
+
+    unsafe fn assert_forward_at(
+        o: This,
+        v: &Vtbl,
+        issued: *mut c_void,
+        buttons: &[u32],
+        timestamp: Option<u64>,
+    ) {
+        let np = std::ptr::null_mut();
+        let mut cursor = issued;
+        let mut out = np;
+        for &expected in buttons {
+            assert_eq!(
+                (v.get_next_reading)(o, cursor, KIND_GAMEPAD, np, &mut out),
+                S_OK
+            );
+            let before = (*(cursor as Reading)).data;
+            let after = (*(out as Reading)).data;
+            assert!(after.sequence > before.sequence);
+            assert!(after.timestamp >= before.timestamp);
+            if let Some(t) = timestamp {
+                assert_eq!(after.timestamp, t);
+            }
+            assert_eq!(pad_buttons(out), expected);
+            release_reading(cursor);
+            cursor = out;
+        }
+        assert_eq!(
+            (v.get_next_reading)(o, cursor, KIND_GAMEPAD, np, &mut out),
+            GAMEINPUT_E_READING_NOT_FOUND
+        );
+        assert_eq!((v.get_current_reading)(o, KIND_GAMEPAD, np, &mut out), S_OK);
+        assert_eq!((*(cursor as Reading)).data, (*(out as Reading)).data);
+        release_reading(cursor);
+        release_reading(out);
+    }
+
+    unsafe fn check_repress(script: &str, gated: bool, ends_down: bool, expected: &[u32]) {
+        let (o, v, shared) = polled_object(script);
+        let state = &mut (*o).data;
+        state.held = if gated { || true } else { || false };
+        let rest = PadState::default();
+        let down = PadState { buttons: A, ..rest };
+        shared.lock().unwrap().observe(5, down);
+        let issued = new_reading(state.poll_at(Duration::ZERO, 10));
+        assert_eq!(pad_buttons(issued), if gated { 0 } else { A });
+        let mut writer = shared.lock().unwrap();
+        writer.observe(15, rest);
+        writer.observe(20, down);
+        if !ends_down {
+            writer.observe(25, rest);
+        }
+        drop(writer);
+        state.poll_at(Duration::ZERO, 30);
+        assert_forward_at(o, v, issued, expected, Some(30));
+        (v.unknown.release)(o);
+    }
+
+    #[test]
+    fn repress_between_polls_ends_down() {
+        unsafe { check_repress("", false, true, &[0, A]) }
+    }
+
+    #[test]
+    fn repress_between_polls_ends_up() {
+        unsafe { check_repress("", false, false, &[0, A, 0]) }
+    }
+
+    #[test]
+    fn gate_and_matching_keyboard_hold_hide_a_repress() {
+        unsafe {
+            for ends_down in [true, false] {
+                check_repress("", true, ends_down, &[]);
+                check_repress("4@0+60", false, ends_down, &[]);
+            }
+        }
+    }
+
+    #[test]
+    fn gate_entry_hides_a_tap_before_the_first_held_poll() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let state = &mut (*o).data;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 5));
+            state.held = || true;
+            let rest = PadState::default();
+            let mut writer = shared.lock().unwrap();
+            writer.observe(10, PadState { buttons: A, ..rest });
+            writer.observe(15, rest);
+            writer.observe(18, PadState { buttons: B, ..rest });
+            drop(writer);
+            state.poll_at(Duration::ZERO, 20);
+            assert_forward(o, v, issued, &[]);
+            (*o).data.held = || false;
+            assert_eq!((*o).data.poll().pad.buttons, B);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn tap_published_after_gate_lift_stays_hidden() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let state = &mut (*o).data;
+            state.held = || true;
+            state.poll_at(Duration::ZERO, 5);
+            state.held = || false;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 20));
+            let rest = PadState::default();
+            shared
+                .lock()
+                .unwrap()
+                .observe(10, PadState { buttons: A, ..rest });
+            shared.lock().unwrap().observe(15, rest);
+            assert_forward(o, v, issued, &[]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn issued_gate_lift_gets_a_late_release() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let state = &mut (*o).data;
+            state.held = || true;
+            state.poll_at(Duration::ZERO, 5);
+            let rest = PadState::default();
+            shared
+                .lock()
+                .unwrap()
+                .observe(10, PadState { buttons: A, ..rest });
+            state.held = || false;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 20));
+            assert_eq!(pad_buttons(issued), A);
+            shared.lock().unwrap().observe(15, rest);
+            assert_forward(o, v, issued, &[0]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn delayed_pad_tap_does_not_repeat_a_polled_keyboard_press() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let state = &mut (*o).data;
+            let history = state.history.get_mut().unwrap();
+            let rest = PadState::default();
+            let keyboard = Overlay {
+                pad: PadState { buttons: A, ..rest },
+                held: false,
+            };
+            assert_eq!(history.update(5, keyboard).pad.buttons, A);
+            let issued = new_reading(history.update(20, Overlay::default()));
+            assert_eq!(pad_buttons(issued), 0);
+            let mut writer = shared.lock().unwrap();
+            writer.observe(10, PadState { buttons: A, ..rest });
+            writer.observe(
+                12,
+                PadState {
+                    buttons: A | B,
+                    ..rest
+                },
+            );
+            writer.observe(15, rest);
+            drop(writer);
+            // B was visible; A was already down for the entire tap.
+            assert_forward(o, v, issued, &[B, 0]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn delayed_pad_hold_crossing_keyboard_release_is_not_a_second_press() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let history = (*o).data.history.get_mut().unwrap();
+            let rest = PadState::default();
+            let down = PadState { buttons: A, ..rest };
+            assert_eq!(
+                history
+                    .update(
+                        5,
+                        Overlay {
+                            pad: down,
+                            held: false
+                        }
+                    )
+                    .pad,
+                down
+            );
+            let issued = new_reading(history.update(20, Overlay::default()));
+            shared.lock().unwrap().observe(10, down);
+            shared.lock().unwrap().observe(25, rest);
+            assert_forward(o, v, issued, &[]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn reconnect_snapshot_consumed_under_gate_does_not_unhide_an_older_press() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let h = (*o).data.history.get_mut().unwrap();
+            let open = Overlay::default();
+            let rest = PadState::default();
+            let b = PadState { buttons: B, ..rest };
+            h.update(10_250, open);
+            shared.lock().unwrap().observe(10_540, b);
+            assert_eq!(h.update(10_600, Overlay { held: true, ..open }).pad, rest);
+            let issued = new_reading(h.update(20_000, open));
+            assert_eq!(pad_buttons(issued), B);
+            shared.lock().unwrap().observe(
+                10_000,
+                PadState {
+                    buttons: A | B,
+                    ..rest
+                },
+            );
+            shared.lock().unwrap().observe(15_000, b);
+            assert_forward(o, v, issued, &[]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn reconnect_snapshot_cannot_overtake_a_lower_stamped_release() {
+        unsafe {
+            let (o, v, shared) = polled_object("");
+            let state = &mut (*o).data;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 5));
+            let rest = PadState::default();
+            let mut writer = shared.lock().unwrap();
+            writer.observe(10_540, PadState { buttons: A, ..rest }); // initial snapshot
+            writer.observe(10_000, rest); // SDL2 release in the same millisecond
+            drop(writer);
+            assert_forward(o, v, issued, &[A, 0]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn issued_cursor_gets_a_wholly_late_tap_in_owner_order() {
+        unsafe {
+            let (o, v, shared) = polled_object("8@0+60");
+            let state = &mut (*o).data;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 20));
+            assert_eq!(pad_buttons(issued), B);
+            let rest = PadState::default();
+            // Both source times precede the cursor.
+            shared
+                .lock()
+                .unwrap()
+                .observe(10, PadState { buttons: A, ..rest });
+            shared.lock().unwrap().observe(15, rest);
+            assert_forward(o, v, issued, &[A | B, B]);
+            (v.unknown.release)(o);
+        }
+    }
+
+    #[test]
+    fn delayed_press_is_first_visible_at_its_poll() {
+        unsafe {
+            let (o, v, shared) = polled_object("8@0+60");
+            let state = &mut (*o).data;
+            let issued = new_reading(state.poll_at(Duration::ZERO, 20));
+            let up = PadState::default();
+            shared
+                .lock()
+                .unwrap()
+                .observe(10, PadState { buttons: A, ..up });
+            let down = state.poll_at(Duration::ZERO, 25);
+            assert_eq!((down.timestamp, down.pad.buttons), (25, A | B));
+            shared.lock().unwrap().observe(30, up);
+            let np = std::ptr::null_mut();
+            let mut out = np;
+            assert_eq!((v.get_temporal_reading)(o, 20, np, &mut out), S_OK);
+            assert_eq!((*(out as Reading)).data, (*(issued as Reading)).data);
+            release_reading(out);
+            assert_forward(o, v, issued, &[A | B, B]);
+            (v.unknown.release)(o);
+        }
+    }
+
     #[test]
     fn readings_follow_the_script_and_the_history() {
         unsafe {
@@ -1466,7 +1978,7 @@ mod tests {
             assert_eq!((e2.pad.buttons, e3.pad.buttons), (0, Y));
             assert_eq!(
                 [e0.sequence, e1.sequence, e2.sequence, e3.sequence],
-                [1, 2, 3, 4]
+                [100, 200, 300, 400]
             );
 
             let mut out: *mut c_void = 8 as *mut c_void;
@@ -1872,9 +2384,9 @@ mod tests {
 
     #[test]
     fn releasing_the_mouse_zeroes_its_stick() {
+        set_mouse_captured(true, "test");
         add_mouse_motion(50.0, 0.0);
         assert_ne!(KBM.lock().unwrap().mouse, MouseStick::default());
-        set_mouse_captured(true, "test");
         set_mouse_captured(false, "test");
         assert_eq!(KBM.lock().unwrap().mouse, MouseStick::default());
     }

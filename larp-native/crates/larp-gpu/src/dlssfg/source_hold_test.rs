@@ -9,7 +9,7 @@ impl FrameOutput for Presenting<()> {
         std::ptr::null_mut()
     }
 
-    fn show(&mut self, _: &Host, _: Shown) -> bool { true }
+    fn show(&mut self, _: &Host, _: Shown, _: &mut AfterUnlock) -> bool { true }
 }
 
 #[test]
@@ -43,6 +43,11 @@ fn check_source_retirement(fail_signal: bool) {
     let observers = sources
         .each_ref()
         .map(|s| s.texture.cast::<IUnknown>().unwrap());
+    let destroyed = sources.each_ref().map(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(crate::lifetime::backing::observe(&s.texture, move || { let _ = tx.send(()); }));
+        rx
+    });
     *held(&SUBMITTED) = Some(inputs(
         input_copies(&sources[0].texture, &sources[1].texture).unwrap(),
         size,
@@ -59,14 +64,24 @@ fn check_source_retirement(fail_signal: bool) {
         size,
         false,
         (Generator::Dlss, 1),
-        None,
+        &mut TakenInputs::default(),
+        &mut AfterUnlock::default(),
     );
+    drop(targets);
+    // Resource::drop retires the producer's Arc<HostTexture> on the release
+    // worker even with no guest flight. Keep a test Arc until it is the only
+    // one: then dropping it releases Image::texture here, not on a racing worker.
+    let until = Instant::now() + Duration::from_secs(5);
+    while sources.iter().any(|s| Arc::strong_count(s) != 1) {
+        assert!(Instant::now() < until, "producer did not retire while graphics was gated");
+        std::thread::yield_now();
+    }
+    let with_images = counts(&observers);
+    drop(sources);
     let mut presenting = held(&presenting);
     let p = presenting.active.as_mut().unwrap();
     let copied = p.sent;
-    drop(sources);
-    drop(targets); // last title references; no host flight to retire them against
-    let before = p.collect_finished();
+    let before = p.collect_finished(&mut AfterUnlock::default());
     let pending = counts(&observers);
     let gated = gate.is_closed();
     let pending_allocator = p.lists[0].sent > before;
@@ -77,11 +92,12 @@ fn check_source_retirement(fail_signal: bool) {
         None => (&p.fence, copied),
     };
     unsafe { fence.SetEventOnCompletion(value, Default::default()) }.unwrap();
-    let after = p.collect_finished();
+    let after = p.collect_finished(&mut AfterUnlock::default());
     assert!(handled);
     assert_eq!(p.recovery.is_some(), fail_signal);
     assert!(gated);
 
+    assert_eq!(with_images, [3; 3], "image, observer and private-fence hold on each source");
     assert_eq!(
         pending, [2; 3],
         "observer plus the generator's private-fence hold on each source"
@@ -92,6 +108,11 @@ fn check_source_retirement(fail_signal: bool) {
         "only the observers after private-fence collection"
     );
     assert!(pending_allocator && copied == 1 && before < copied && after == p.sent);
+    drop(presenting);
+    drop(observers);
+    for rx in destroyed {
+        rx.recv_timeout(Duration::from_secs(5)).expect("source not destroyed after observer release");
+    }
     crate::gputest::check("frame generator source retirement");
 }
 
@@ -102,7 +123,7 @@ fn device_disable_parks_pending_presenter_and_defers_resize() {
     let host = gpu.host;
     let gate = QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(25));
     let mut p = Presenting::new(host, (), ([1, 1], DXGI_FORMAT_R8G8B8A8_UNORM)).unwrap();
-    assert!(p.run(host, |_| {}));
+    assert!(p.run(host, &mut AfterUnlock::default(), |_| {}));
     let (fence, value) = (p.fence.clone(), p.sent);
     // Keep the empty list safe even if the unfixed disable drops its owner.
     let _recording = (p.lists[0].allocator.clone(), p.lists[0].list.clone());
@@ -113,9 +134,9 @@ fn device_disable_parks_pending_presenter_and_defers_resize() {
         active: Some(p),
         parked: None,
     };
-    let active_resize = states.before_resize(host);
-    states.disable(host);
-    let parked_resize = states.before_resize(host);
+    let active_resize = states.before_resize(host, &mut AfterUnlock::default());
+    states.disable(host, &mut AfterUnlock::default());
+    let parked_resize = states.before_resize(host, &mut AfterUnlock::default());
     let parked = states.active.is_none() && states.parked.is_some() && witness.strong_count() == 1;
     let gated = gate.is_closed();
     drop(gate);
@@ -128,8 +149,11 @@ fn device_disable_parks_pending_presenter_and_defers_resize() {
         !active_resize && !parked_resize,
         "resize proceeded ahead of the display fence"
     );
-    assert!(states.before_resize(host));
-    assert!(states.parked.is_none() && witness.strong_count() == 0);
+    let mut done = AfterUnlock::default();
+    assert!(states.before_resize(host, &mut done));
+    assert!(states.parked.is_none() && witness.strong_count() == 1);
+    drop(done);
+    assert_eq!(witness.strong_count(), 0);
     crate::gputest::check("disable and resize across a stalled generator list");
 }
 
@@ -140,15 +164,15 @@ fn device_shutdown_releases_a_parked_output_after_its_last_list() {
     let host = gpu.host;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let screen = crate::host::chain::Offscreen::install(host, 1, 1, format);
-    let mut p = Presenting::new(host, PresentChain::Offscreen(screen.clone()), ([1, 1], format)).unwrap();
-    assert!(p.run(host, |_| {}));
+    let mut p = Presenting::new(host, crate::host::chain::Offscreen::installed_chain(host), ([1, 1], format)).unwrap();
+    assert!(p.run(host, &mut AfterUnlock::default(), |_| {}));
     // Model an executed list with no successful completion marker. Merely
     // polling before_resize cannot reap this presenter, even on an idle GPU.
     p.sent += 1;
     p.unfenced = true;
     let (fence, value) = (p.fence.clone(), p.sent);
     held(&PRESENTING).parked = Some(p);
-    assert!(!before_output_replacement(host));
+    assert!(!before_output_replacement(host, &mut AfterUnlock::default()));
     assert!(finish_output(host, Instant::now() + Duration::from_secs(1)));
     assert!(unsafe { fence.GetCompletedValue() } >= value);
     assert!(held(&PRESENTING).parked.is_none());
@@ -221,7 +245,8 @@ fn device_mvfg_history_replacement_retires_the_pair_used_by_each_list() {
             size,
             false,
             (Generator::Mvfg, 1),
-            None,
+            &mut TakenInputs::default(),
+            &mut AfterUnlock::default(),
         )
     };
     let gate_a = QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(25));
@@ -255,7 +280,7 @@ fn device_mvfg_history_replacement_retires_the_pair_used_by_each_list() {
     let gated = gate_a.is_closed();
     drop(gate_a);
     unsafe { fence.SetEventOnCompletion(first, Default::default()) }.unwrap();
-    let collected = p.collect_finished();
+    let collected = p.collect_finished(&mut AfterUnlock::default());
     let after_first = counts(&old);
     drop(gate_b);
     unsafe { fence.SetEventOnCompletion(p.sent, Default::default()) }.unwrap();
@@ -548,4 +573,213 @@ fn device_half_transparent_sdr_white_over_black_on_scrgb() {
     let expected = 0.5 * f64::from(crate::hdr::paper_white()) / 80.;
     assert!((observed - expected).abs() < 0.003, "{observed} vs {expected}");
     gputest::check("premultiplied overlay in linear light");
+}
+
+#[test]
+#[ignore = "requires the D3D12 device and guest queue"]
+fn device_release_scope_superseded_input_pair() {
+    let _gpu = crate::gputest::gpu();
+    let q = crate::queue::split_tests::PresentQueue::new();
+    let small = Target::of(DXGI_FORMAT_R8G8B8A8_UNORM);
+    let large = Target::sized(DXGI_FORMAT_R8G8B8A8_UNORM, 2, 2);
+    // A previous frame can still hold COM references to cached copies of
+    // this same shape. Test the final-owner case with a fresh allocation.
+    held(&COPIES).take();
+    let publish = |target: &Target| {
+        let texture = crate::resource::host_resource(target.0).unwrap();
+        let pair = input_copies(texture, texture).unwrap();
+        let list = crate::list::TestList::new();
+        held(&PENDING).push((list.0 as usize, inputs(pair.clone(), [1, 1])));
+        PENDING_ANY.store(true, Relaxed);
+        list.close();
+        (list, pair)
+    };
+    let (list, pair) = publish(&small);
+    let probes = [&pair.depth, &pair.vectors].map(|r| {
+        let (probe, rx) = q.probe();
+        assert!(crate::host::on_destroy(r, probe));
+        rx
+    });
+    q.submit(&list);
+    let weak = Arc::downgrade(&pair);
+    drop((list, pair));
+    let (next, _) = publish(&large); // replaces COPIES; only SUBMITTED holds the old pair
+    assert_eq!(weak.strong_count(), 1, "SUBMITTED must own the pair alone");
+    q.submit(&next);
+    let free = probes.map(|rx| rx.try_recv().unwrap());
+    forget_inputs(&mut AfterUnlock::default());
+    assert_eq!(free, [(true, true); 2]);
+}
+
+#[test]
+#[ignore = "requires the D3D12 device and guest queue"]
+fn device_release_scope_previous_generator_sources() {
+    use crate::{host, queue::split_tests::PresentQueue};
+    let gpu = crate::gputest::gpu();
+    let host = gpu.host;
+    let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let screen = host::chain::Offscreen::install(host, 1, 1, fmt);
+    let q = PresentQueue::new();
+    let next = Target::of(fmt);
+    let _ = OFFERED[Generator::Mvfg.index()].set(Ok(1));
+    ask_generator(Some(3));
+    ask(1);
+    assert_eq!(q.present(&next), 0);
+    host::settle_for_fence();
+    let base = Target::of(fmt);
+    let overlay = Target::of(fmt);
+    let probes = [&base, &overlay].map(|t| {
+        let image = crate::resource::host_copy(t.0).unwrap();
+        let (probe, rx) = q.probe();
+        assert!(crate::lifetime::backing::observe(&image.texture, probe));
+        (Arc::downgrade(&image), rx)
+    });
+    let depth = Target::of(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT);
+    let vectors = Target::of(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT);
+    *held(&SUBMITTED) = Some(inputs(input_copies(crate::resource::host_resource(depth.0).unwrap(),
+        crate::resource::host_resource(vectors.0).unwrap()).unwrap(), [1, 1]));
+    held(&PRESENTING).active.as_mut().unwrap().interval = Duration::from_secs(120);
+    let gate = QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(25));
+    assert_eq!(q.planes(&[(&base, 0), (&overlay, 0)]), 0);
+    drop((base, overlay));
+    drop(gate);
+    let (fence, value) = { let states = held(&PRESENTING); let p = states.active.as_ref().unwrap(); (p.fence.clone(), p.sent) };
+    unsafe { fence.SetEventOnCompletion(value, Default::default()) }.unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    for (weak, rx) in &probes {
+        while weak.strong_count() != 0 { assert!(Instant::now() < until); std::thread::yield_now(); }
+        assert!(rx.try_recv().is_err(), "source gone before second present");
+    }
+    assert_eq!(q.present(&next), 0);
+    let free = probes.map(|(_, rx)| rx.try_recv().unwrap());
+    ask(0);
+    q.present(&next);
+    host::settle_for_fence();
+    q.present(&next);
+    ask_generator(None);
+    screen.uninstall(host);
+    assert_eq!(free, [(true, true); 2]);
+}
+
+#[test]
+#[ignore = "requires the D3D12 device and guest queue"]
+fn device_present_discards_unusable_generator_inputs_after_unlock() {
+    if crate::gputest::synchronous() { unused_release_probe(); }
+}
+
+#[test]
+#[ignore = "requires late guest presentation"]
+fn device_present_discards_unusable_generator_inputs_after_unlock_late() {
+    assert!(crate::host::late());
+    unused_release_probe();
+}
+
+fn unused_release_probe() {
+    let gpu = crate::gputest::gpu();
+    let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let screen = crate::host::chain::Offscreen::install(gpu.host, 1, 1, fmt);
+    let q = crate::queue::split_tests::PresentQueue::new();
+    let base = Target::of(fmt);
+    let _ = OFFERED[Generator::Mvfg.index()].set(Ok(1));
+    ask_generator(Some(3));
+    ask(1);
+    assert_eq!(q.present(&base), 0);
+    let src = crate::resource::host_resource(base.0).unwrap();
+    let pair = input_copies(src, src).unwrap();
+    let (probe, rx) = q.probe();
+    assert!(crate::host::on_destroy(&pair.depth, probe));
+    let mut invalid = inputs(pair, [1, 1]);
+    invalid.camera = None;
+    *held(&SUBMITTED) = Some(invalid);
+    held(&COPIES).take();
+    assert_eq!(q.present(&base), 0);
+    ask(0);
+    q.present(&base);
+    ask_generator(None);
+    screen.uninstall(gpu.host);
+    assert_eq!(rx.try_recv().unwrap(), (true, true));
+}
+
+#[test]
+#[ignore = "requires the D3D12 device and graphics queue"]
+fn device_outer_unlock_completed_mvfg_history() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32G32_FLOAT,
+    };
+
+    let gpu = crate::gputest::gpu();
+    let host = gpu.host;
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let size = [1, 1];
+    let targets = [
+        format,
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_FLOAT,
+    ]
+    .map(Target::of);
+    let [base, depth, vectors_a, vectors_b] = targets
+        .each_ref()
+        .map(|t| crate::resource::host_copy(t.0).unwrap());
+    let presenting = Mutex::new(Presenters {
+        active: Presenting::new(host, (), (size, format)),
+        parked: None,
+    });
+    let present = |vectors| {
+        *held(&SUBMITTED) = Some(inputs(input_copies(&depth.texture, vectors).unwrap(), size));
+        present_frame(
+            host,
+            held(&presenting),
+            &base,
+            &[],
+            size,
+            false,
+            (Generator::Mvfg, 1),
+            &mut TakenInputs::default(),
+            &mut AfterUnlock::default(),
+        )
+    };
+    let q = crate::queue::split_tests::PresentQueue::new();
+    assert!(present(&vectors_a.texture));
+    let probes = {
+        let mut states = held(&presenting);
+        let p = states.active.as_mut().unwrap();
+        unsafe { p.fence.SetEventOnCompletion(p.sent, Default::default()) }.unwrap();
+        p.collect_finished(&mut AfterUnlock::default());
+        let Of::Mvfg(ctx) = &p.feature.as_ref().unwrap().of else { unreachable!() };
+        ctx.history_for_test().map(|r| {
+            let (probe, rx) = q.probe();
+            assert!(crate::host::on_destroy(&r, probe));
+            rx
+        })
+    };
+    assert!(q.during_turn(|| present(&vectors_b.texture)));
+    let states = held(&presenting);
+    let p = states.active.as_ref().unwrap();
+    unsafe { p.fence.SetEventOnCompletion(p.sent, Default::default()) }.unwrap();
+    assert_eq!(probes.map(|rx| rx.try_recv().unwrap()), [(true, true); 2]);
+}
+
+#[test]
+#[ignore = "requires the device and guest queue"]
+fn device_outer_unlock_partial_fg_picture_allocation() {
+    let gpu = crate::gputest::gpu();
+    let q = crate::queue::split_tests::PresentQueue::new();
+    let size = [1, 1];
+    let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut p = Presenting::new(gpu.host, (), (size, fmt)).unwrap();
+    let mut probes = Vec::new();
+    q.during_turn(|| {
+        let result = p.pictures_for_with(size, fmt, 2, &[], |desc, state| {
+            if probes.len() == 2 { return None; } // kept and the first generated image succeeded
+            let image = texture(desc, state).unwrap();
+            let (probe, rx) = q.probe();
+            assert!(crate::host::on_destroy(&image, probe));
+            probes.push(rx);
+            Some(image)
+        });
+        assert!(result.is_none() && p.pictures.is_none());
+    });
+    assert_eq!(probes.len(), 2);
+    for rx in probes { assert_eq!(rx.try_recv().unwrap(), (true, true)); }
 }

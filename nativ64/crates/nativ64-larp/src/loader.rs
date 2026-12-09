@@ -112,6 +112,8 @@ pub fn take_tally() -> Tally {
     TALLY.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
+pub(crate) fn count_ui_sites(n: usize) { TALLY.with(|t| t.borrow_mut().detours += n); }
+
 /// Runs `f` with `p` as the patcher the functions of this module act on (the provider runs
 /// on one thread, before any title code). What was set before is set again when `f` returns
 /// or unwinds.
@@ -127,7 +129,7 @@ pub fn with_patcher<R>(p: &mut Patcher<'_>, f: impl FnOnce() -> R) -> R {
 }
 
 /// `f` with this thread's patcher, taken out for the call; `NotLoading(target)` without one.
-fn current<R>(target: usize, f: impl FnOnce(&mut Patcher<'_>) -> Result<R, DetourError>) -> Result<R, DetourError> {
+pub(crate) fn current<R>(target: usize, f: impl FnOnce(&mut Patcher<'_>) -> Result<R, DetourError>) -> Result<R, DetourError> {
     let p = PATCHER.with(|c| c.replace(std::ptr::null_mut()));
     if p.is_null() {
         return Err(DetourError::NotLoading(target));
@@ -181,6 +183,35 @@ fn not_placed(p: &Patcher<'_>, target: usize, displaced: &[u8], rip_relative: &[
         }
     }
     DetourError::NoRoom(target)
+}
+
+/// Install an entry probe whose return address is supplied by the entry callback.
+/// Compare before allocating either stub; publish the return stub before the jump.
+pub(crate) unsafe fn return_probe(target: usize, prologue: &[u8], before: nativ64::image_patch::Before,
+    after: nativ64::image_patch::After, stub: &std::sync::atomic::AtomicU64) -> Result<(), DetourError> {
+    tallied(Kind::Detour, current(target, |p| {
+        let rva = compare(p, target, prologue)?;
+        let ret = p.after_stub("look_pull return", after).ok_or(DetourError::NoRoom(target))?;
+        let patch = p.hook_entry("look_pull entry", rva, prologue, before).ok_or(DetourError::NoRoom(target))?;
+        stub.store(ret, Ordering::Release);
+        apply(p, patch, target)
+    }))
+}
+
+/// Replace a reviewed, aligned data pointer, checking both title functions are
+/// executable within this same mapping. No title code runs during placement.
+pub(crate) fn movie_pointer(slot: usize, builder: usize, assign: usize, hook: usize) -> Result<(), DetourError> {
+    tallied(Kind::Patch, current(slot, |p| {
+        let offset = |addr: usize| addr.checked_sub(p.base() as usize).and_then(|r| u32::try_from(r).ok()).filter(|&r| (r as usize) < p.size());
+        let executable = |addr| offset(addr).is_some_and(|r| p.protection(r) & libc::PROT_EXEC != 0);
+        let rva = offset(slot).ok_or(DetourError::OtherCode(slot))?;
+        if slot % 8 != 0 || p.protection(rva) & (libc::PROT_EXEC | libc::PROT_READ) != libc::PROT_READ || !executable(builder) || !executable(assign) {
+            return Err(DetourError::OtherCode(slot));
+        }
+        let old = builder.to_le_bytes();
+        compare(p, slot, &old)?;
+        apply(p, Patch::new("movie address builder", rva, &old, &hook.to_le_bytes()), slot)
+    }))
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are `displaced`, and

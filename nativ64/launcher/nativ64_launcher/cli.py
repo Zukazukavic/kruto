@@ -6,9 +6,11 @@ import argparse
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import WINDOW_TITLE, compose, desktop, history, paths, ziplogs
-from .core import Core, larp_binary, use_larp
+from .core import Core, PAD_PREFERENCE, larp_binary, picker_rows, use_larp
+from .larp_saves import Importer
 from .paths import mask_user
 from .prepare import PrepareError, Progress
 from .runs import RunError
@@ -27,11 +29,21 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--history", action="store_true", help="list past runs")
     g.add_argument("--presets", action="store_true",
                    help="list the presets: yours and the built-in profiles (marked built-in)")
+    g.add_argument("--detect-controllers", action="store_true", help="list controller choices for Play")
+    ap.add_argument("--show-all-devices", action="store_true", help="include rejected devices with --detect-controllers")
+    ap.add_argument("--controller", metavar="KEY", help="save a detected controller key, or auto for Automatic")
+    g.add_argument("--list-pads", action="store_true", help="list controllers and the input backend used")
     g.add_argument("--check", action="store_true", help="run the windowless import check with the larp binary")
     g.add_argument("--install-desktop-entry", action="store_true", help="add the launcher to the desktop menu")
     g.add_argument("--zip-logs", nargs="?", const="", metavar="RUN",
                    help="zip a run's logs and the settings for a bug report, the user's name masked, no saves "
                         "(default: the newest run)")
+    g.add_argument("--import-saves", nargs="?", const="", metavar="SRC",
+                   help="list upstream larp saves, or import from SRC")
+    ap.add_argument("--scan-deep", action="store_true", help="with --import-saves: also scan mounted drives")
+    ap.add_argument("--dry-run", action="store_true", help="preview a save import without writing")
+    ap.add_argument("--config", action="append", metavar="ID", help="native save configuration ID (~none for no ID)")
+    ap.add_argument("--overwrite", action="store_true", help="replace existing containers when importing")
     ap.add_argument("--load-preset", metavar="NAME",
                     help="load a preset or built-in profile into the settings, as the Settings page's Load "
                          "does (before --card)")
@@ -116,10 +128,18 @@ def presets_list(core: Core, out) -> None:
 def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=None) -> int:
     out = out or sys.stdout
     err = err or sys.stderr
-    a = parser().parse_args(argv)
-    action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check, a.install_desktop_entry,
-                  a.zip_logs is not None])
-    stores = a.load_preset is not None or a.card is not None
+    ap = parser()
+    a = ap.parse_args(argv)
+    if a.scan_deep and a.import_saves != "":
+        ap.error("--scan-deep requires --import-saves without SRC")
+    if (a.dry_run or a.overwrite or a.config is not None) and not a.import_saves:
+        ap.error("--dry-run, --overwrite and --config require --import-saves SRC")
+    stores = a.load_preset is not None or a.card is not None or a.controller is not None
+    if a.import_saves is not None and stores:
+        ap.error("import saves separately from changing settings")
+    action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
+                  a.list_pads, a.detect_controllers, a.install_desktop_entry,
+                  a.zip_logs is not None, a.import_saves is not None])
     if not action and not stores:
         from .gui import run_gui
         return run_gui(core or Core(paths.load(game=a.game_dir)))
@@ -137,9 +157,41 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         s = core.table.by_id(compose.CARD_ID)
         core.store.set(s.id, a.card)
         print(f"card: {s.choice_for(a.card).label} ({core.paths.card_name(a.card)})", file=err)
+    if a.controller is not None:
+        if a.controller != "auto":
+            code, inventory = core.list_pads(picker=True)
+            if code or not any(p.usable and p.key == a.controller for p in picker_rows(inventory, True)):
+                print("use a selectable key from --detect-controllers, or auto", file=err)
+                return 1
+        core.store.set(PAD_PREFERENCE, "" if a.controller == "auto" else a.controller)
     if stores and not action:
         return 0
 
+    if a.import_saves is not None:
+        importer = None
+        try:
+            importer = Importer(core)
+            if a.import_saves:
+                ok, text = importer.run(Path(a.import_saves), a.dry_run, a.overwrite, a.config)
+                print(mask_user(text), file=out)
+                return 0 if ok else 1
+            print(mask_user(f"Destination: {importer.destination}"), file=out)
+            hits = {}
+            for walk in ([False, True] if a.scan_deep else [False]):
+                for hit in importer.discover(walk, progress=lambda d: print(mask_user(d), file=err)):
+                    hits.setdefault(hit.path, hit)
+            for hit in sorted(hits.values(), key=lambda h: h.newest, reverse=True):
+                print(mask_user(hit.description()), file=out)
+            if not hits:
+                print("No readable saves found", file=out)
+            return 0
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, ValueError, RunError) as e:
+            if a.import_saves and importer is not None:
+                print(mask_user(f"Destination: {importer.destination}"), file=err)
+            print(mask_user(str(e)), file=err)
+            return 1
     if a.install_desktop_entry:
         print(desktop.install(core.paths), file=out)
         return 0
@@ -214,6 +266,21 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         kb = (dest.stat().st_size + 1023) // 1024
         print(mask_user(f"logs zipped ({kb} KB, the user's name masked, no saves): {dest}", core.paths.home), file=out)
         return 0
+    if a.detect_controllers:
+        code, text = core.list_pads(picker=True)
+        if code:
+            print(mask_user(text), file=err)
+            return 1
+        rows = picker_rows(text, a.show_all_devices)
+        for pad in rows:
+            print(f"{pad.label}\t{pad.key}" if pad.usable else pad.label, file=out)
+        if not rows:
+            print("No controllers found.", file=out)
+        return 0
+    if a.list_pads:
+        code, text = core.list_pads()
+        print(mask_user(text.rstrip()), file=out)
+        return 0 if code == 0 else 1
     if a.check:
         code, text = core.check()
         out.write(mask_user(text))

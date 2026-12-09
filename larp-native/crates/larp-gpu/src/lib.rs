@@ -28,7 +28,10 @@ mod gputest;
 #[cfg(larp_linux_d3d12)]
 mod vk_interop;
 
+mod d3d12;
+mod release_scope;
 mod slow_frame;
+mod wait_diag;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -37,6 +40,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod hold;
+mod lifetime;
 mod heaphold;
 mod barriers;
 mod byteviews;
@@ -46,6 +50,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod buffer_trace;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -133,6 +138,8 @@ pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
+#[path = "shader_cache/spans.rs"]
+mod source_spans;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -167,7 +174,7 @@ pub use host::{
     alt_enter, ask_borderless, borderless_status, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report,
     set_borderless,
 };
-pub use output_mode::{set_default_present_cap, set_present_size};
+pub use output_mode::{selected_present_size, set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

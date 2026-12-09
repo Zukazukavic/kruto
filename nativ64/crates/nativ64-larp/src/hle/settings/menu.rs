@@ -91,7 +91,10 @@ fn page_count() -> usize {
 /// The options of page `page`, by index into the state's (none on the Cheats page).
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     let Some(&target) = PAGES.get(page) else { return Vec::new() };
-    (0..s.opts.len()).filter(|&i| s.opts[i].def.page == target).collect()
+    (0..s.opts.len()).filter(|&i| {
+        let def = s.opts[i].def;
+        def.page == target && (!matches!(def.target, Target::HudPlacement | Target::HudScale) || larp_core::NATIVE_OUTPUT.get().is_some())
+    }).collect()
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -134,6 +137,8 @@ pub fn input(held: u32, anything: bool) -> bool {
             s.menu.open = true;
             s.menu.swallow = false;
             show(s);
+            drop(guard);
+            nativ64::gameinput::host_menu_opened();
         }
         return true;
     }
@@ -538,6 +543,7 @@ fn setting_label(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    if def.target == super::Target::DarnerMouse { return super::MOUSE_HELP; }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }

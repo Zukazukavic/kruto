@@ -26,6 +26,8 @@
 //! oracle exists.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod larp_import;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -278,6 +280,10 @@ fn read_contents(path: &Path) -> std::io::Result<Option<Contents>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    contents_from_file(file).map(Some)
+}
+
+fn contents_from_file(file: File) -> std::io::Result<Contents> {
     let meta = file.metadata()?;
     let modified = meta
         .modified()
@@ -324,12 +330,12 @@ fn read_contents(path: &Path) -> std::io::Result<Option<Contents>> {
     if offset != meta.len() {
         return Err(bad("length does not match its table"));
     }
-    Ok(Some(Contents {
+    Ok(Contents {
         name,
         display,
         blobs,
         modified,
-    }))
+    })
 }
 
 /// Where a blob of a new version comes from.
@@ -567,15 +573,17 @@ fn saves_root() -> Result<PathBuf, HRESULT> {
 
 static OPENED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
-fn open_provider(config: Option<Vec<u8>>) -> Result<Provider, HRESULT> {
+fn provider_path(base: &Path, config: Option<&[u8]>) -> PathBuf {
     // `~` is never in escaped text: no configuration id can name this folder.
     let folder = match config.filter(|c| !c.is_empty()) {
-        Some(c) => escape(&c),
+        Some(c) => escape(c),
         None => "~none".to_string(),
     };
-    let root = saves_root()?
-        .join(format!("{:016X}", crate::xuser::XUID))
-        .join(folder);
+    base.join(format!("{:016X}", crate::xuser::XUID)).join(folder)
+}
+
+fn open_provider(config: Option<Vec<u8>>) -> Result<Provider, HRESULT> {
+    let root = provider_path(&saves_root()?, config.as_deref());
     let _files = files();
     if let Err(e) = std::fs::create_dir_all(&root) {
         return Err(io_error("provider", &root, &e));
@@ -1353,8 +1361,34 @@ extern "win64" fn submit_blob_delete(_: This, update: *mut Update, name: *const 
     logged("SubmitBlobDelete", hr)
 }
 
+// Both ABI entry points commit synchronously. Bracket the entire submit,
+// including the files lock and syncs, not just the successful final rename.
+fn timed_submit(
+    detail: bool,
+    work: impl FnOnce() -> HRESULT,
+    mut event: impl FnMut(&'static str, u128),
+) -> HRESULT {
+    if !detail {
+        return work();
+    }
+    let unix_us = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+    };
+    event("begin", unix_us());
+    let hr = work();
+    event("end", unix_us());
+    hr
+}
+
 fn submit(update: *mut Update) -> HRESULT {
-    let hr = update_mut(update).map_or(E_INVALIDARG, Update::submit);
+    let hr = timed_submit(
+        std::env::var_os("LARP_SLOW_FRAME_DETAIL").is_some_and(|v| v == "1"),
+        || update_mut(update).map_or(E_INVALIDARG, Update::submit),
+        |phase, us| eprintln!("nativ64: XGameSave submit {phase} unix_us={us} update={update:p}"),
+    );
     logged("SubmitUpdate", hr)
 }
 extern "win64" fn submit_update(_: This, update: *mut Update) -> HRESULT {
@@ -1426,6 +1460,26 @@ mod tests {
         static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static FAIL_COMMIT: Cell<bool> = const { Cell::new(false) };
         static QUOTA_LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn detail_brackets_even_a_failed_submit() {
+        let events = RefCell::new(Vec::new());
+        for detail in [false, true] {
+            let hr = timed_submit(
+                detail,
+                || {
+                    events.borrow_mut().push("work");
+                    E_INVALIDARG
+                },
+                |phase, us| {
+                    assert!(us > 0);
+                    events.borrow_mut().push(phase);
+                },
+            );
+            assert_eq!(hr, E_INVALIDARG);
+        }
+        assert_eq!(*events.borrow(), ["work", "begin", "work", "end"]);
     }
 
     pub(super) fn quota() -> Option<u64> {

@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{nv_cbuffer_row, precise_rcp, set_host_nvidia, with_original_rows};
+pub use lower::{fence_global_writes, nv_cbuffer_row, precise_rcp, set_host_nvidia, with_original_rows};
 pub use shader::USER_ZERO;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_uses_wave32, set_host_amd,

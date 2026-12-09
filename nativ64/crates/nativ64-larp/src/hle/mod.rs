@@ -101,16 +101,7 @@ pub mod modules {
         pub use larp_gpu::pipeline::wait_until_all_made;
     }
 
-    pub mod gameinput {
-        /// larp's mouse and keyboard mode (Darner's mouse). nativ64 has its own
-        /// (the earlier integration's `mousehook` patch), not ported to this base (rule R11).
-        pub mod mnk {
-            /// The settings' `darner_mouse` option: a no-op on this base.
-            pub fn set_enabled(on: bool) {
-                let _ = on;
-            }
-        }
-    }
+
 }
 
 #[cfg(test)]
@@ -207,7 +198,6 @@ mod tests {
         super::alias_pool_pages(0x8000);
         assert_eq!(super::alias_pool_page_count(), 0x8000);
         assert!(!super::modules::dstorage::destination_in_flight(0x1000_0000, 0x1000));
-        super::modules::gameinput::mnk::set_enabled(true);
         let _: fn() = super::modules::d3d12x::wait_until_all_made;
         let _: extern "win64" fn(*mut std::ffi::c_void, usize, u32, u64, u32) -> *mut std::ffi::c_void =
             super::modules::xmem::XMemVirtualAlloc;

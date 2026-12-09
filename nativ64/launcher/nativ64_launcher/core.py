@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -34,10 +37,82 @@ def larp_binary(paths: paths_mod.Paths, composed: comp.Composed) -> tuple[Path, 
         'See docs/launcher.md, "Graphics engine".')
 
 
+def controller_env(deps: Path, binary: Path, env: dict[str, str]) -> dict[str, str]:
+    """Use the packaged run wrapper's library order, including its system-only switch."""
+    policy = env.get("NATIV64_SYSTEM_LIBS")
+    if not deps.is_dir() or policy == "1":
+        return env
+    if policy != "0":
+        probe = subprocess.run(["ldd", binary], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, errors="replace", timeout=10)
+        if "not found" not in probe.stdout:
+            return env
+    inherited = env.get("LD_LIBRARY_PATH")
+    return {**env, "LD_LIBRARY_PATH": str(deps) + (os.pathsep + inherited if inherited else "")}
+
+
 def use_larp(composed: comp.Composed, binary: Path, why: str) -> comp.Composed:
     """run.env's header lines of a larp run (compose.py has put the binary in NATIV64_RUN)."""
     composed.header += [f"engine: {LARP_LABEL}", f"engine binary: {binary} ({why})"]
     return composed
+
+
+PAD_PREFERENCE = "NATIV64_PAD_PREFERRED"
+
+
+@dataclass(frozen=True)
+class Pad:
+    key: str
+    group: str
+    category: str
+    automatic: bool
+    reason: str
+    location: str = ""
+
+    @property
+    def usable(self) -> bool:
+        return self.category != "diagnostic-only"
+
+    @property
+    def label(self) -> str:
+        backend, ids, _, name = self.key.split("/", 3)
+        status = "auto-picked" if self.automatic else self.category
+        if not self.usable:
+            status += f"; {self.reason}"
+        port = f", {self.location}" if self.location else ""
+        return f"{name} ({ids}, {backend}{port}; {status})"
+
+
+def picker_rows(output: str, show_all: bool) -> list[Pad]:
+    inventory = []
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 6 or fields[0] != "PAD":
+            continue
+        _, category, auto, group, key, reason = fields
+        # Older runners reported only usable=yes/no. Don't save their rejected rows.
+        category = {"yes": "automatic", "no": "diagnostic-only"}.get(category, category)
+        if len(key.split("/", 3)) == 4 and category in ("automatic", "explicit-only", "diagnostic-only"):
+            inventory.append(Pad(key, group, category, auto == "yes", reason))
+
+    keys = Counter(p.key for p in inventory)
+    names = Counter(p.key.split("/", 3)[3] for p in inventory)
+    rows = []
+    groups = set()
+    chosen_groups = {p.group for p in inventory if p.automatic and p.group}
+    for pad in inventory:
+        _, _, location, name = pad.key.split("/", 3)
+        if keys[pad.key] > 1:
+            pad = replace(pad, category="diagnostic-only", reason="no distinct saved key")
+        if names[name] > 1 and location:
+            pad = replace(pad, location=location.removeprefix("usb-"))
+        if not show_all and not pad.automatic and (
+            pad.category != "automatic" or pad.group and pad.group in groups | chosen_groups
+        ):
+            continue
+        rows.append(pad)
+        groups.add(pad.group)
+    return rows
 
 
 class Core:
@@ -57,6 +132,12 @@ class Core:
                          self.store.extra(), run_dir)
         c.notes += c.warnings
         return c
+
+    def save_root(self, composed=None) -> Path:
+        composed = composed or self.compose()
+        if composed.errors:
+            raise ValueError('; '.join(composed.errors))
+        return paths_mod.play_saves(composed.environ(os.environ), self.paths.game)
 
     def card(self) -> str:
         """The NATIV64_GPU a run gets: the Graphics card setting's name, or the extra line's
@@ -104,6 +185,20 @@ class Core:
         if "NATIV64_D3D12" in c.set:
             runner_env["NATIV64_D3D12"] = c.set["NATIV64_D3D12"]
         return self.runner.check(runner_env, base_env)
+
+    def list_pads(self, picker: bool = False) -> tuple[int, str]:
+        c = self.compose()
+        if c.errors:
+            return -1, "\n".join(c.errors)
+        try:
+            binary, _ = larp_binary(self.paths, c)
+            env = controller_env(self.paths.repo.parent / "lib/deps", binary, c.environ(os.environ))
+            result = subprocess.run([binary, "--list-pads", *(["--picker"] if picker else [])], cwd=self.paths.game, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, errors="replace", timeout=15)
+            return result.returncode, result.stdout
+        except (RunError, OSError, subprocess.TimeoutExpired) as e:
+            return -1, str(e)
 
     def run_up(self) -> bool:
         return bool(self.runner.title_up()) or self.current_run() is not None

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// The folder frames go to, if capturing.
@@ -460,8 +460,10 @@ pub(crate) fn save_read_back(
 /// structure: floats scaled by their largest value, depth by its range).
 /// The host copies are held: the title may release a target before the
 /// frame is presented.
-static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
-    std::sync::Mutex::new(Vec::new());
+static TARGETS: std::sync::Mutex<Vec<Target>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "diagnostics")]
+type Target = (usize, std::sync::Arc<crate::resource::HostTexture>);
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
@@ -492,9 +494,14 @@ pub(crate) fn note_target(resource: crate::object::This) {
 }
 
 #[cfg(feature = "diagnostics")]
+/// Take the frame's owners so present can keep them across queue unlock.
+pub(crate) fn take_targets() -> Vec<Target> {
+    std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(feature = "diagnostics")]
 /// At the present of frame `frame`: saves the noted targets.
-pub(crate) fn dump_targets(frame: u64) {
-    let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+pub(crate) fn dump_targets(frame: u64, targets: &[Target], done: &mut crate::host::Completed) {
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -503,7 +510,7 @@ pub(crate) fn dump_targets(frame: u64) {
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
-        dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
+        dump_one(host, copy, frame, i, *resource as crate::object::This, &d, done);
     }
     #[cfg(feature = "diagnostics")]
     dump_cells(frame);
@@ -1152,6 +1159,7 @@ fn dump_one(
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
+    done: &mut crate::host::Completed,
 ) {
     let Ok(list) = host.new_list() else { return };
     let texture = &copy.texture;
@@ -1175,7 +1183,7 @@ fn dump_one(
     };
     let (read, stencil) = read;
     list.close();
-    host.execute(&[&list]);
+    host.execute_retiring(&[&list], done);
     if let Some((buffer, footprint)) = stencil {
         stencil_values(&buffer, &footprint, frame, resource);
     }

@@ -1,5 +1,68 @@
 # Release notes
 
+## 1.3.0
+
+The AMD FSR profiles now select FSR 4 (experimental). This release also adds mouse
+controls, ultrawide output, an X11 window and a save importer. Both the launcher and
+the game window show the version in the title bar.
+
+### Input
+
+- Turn on Direct mouse camera and click the game window to capture the pointer. Move the
+  mouse to look around or select a weapon-wheel slot. The right stick still works. F10
+  releases capture. Hold Shift while moving to sprint; in a vehicle the movement keys
+  steer, accelerate and brake.
+- Click menu entries, scroll through lists, and drag the pause map to pan. The wheel zooms
+  around the pointer. Button prompts > Keyboard shows bound keys on static icons;
+  animated prompts keep their controller icons.
+- Detect controllers lists pads by name and backend. Save a choice for Play or leave it
+  on Automatic. A missing pad no longer requires a settings change. `./run.sh --list-pads`
+  lists the devices and explains which ones the backend would pick or skip.
+
+### Displays
+
+- Choose 2560x1080, 3440x1440 or 5120x1440 for a wide scene with a centered 16:9 HUD.
+  Screen edges moves HUD elements outward instead. The centered layout stays the default.
+- With both displays available the runner tries Wayland first, then X11 if the connection
+  fails. `NATIV64_WINDOW_BACKEND=wayland` or `x11` selects one without fallback. A
+  Wayland session does not need X11 libraries to start the runner.
+
+### Save import
+
+The launcher's Saves page finds upstream larp saves in Wine prefixes and converts them
+without starting the game. It reads versioned containers and older loose saves, previews
+the destination and backs up native saves before replacing them. Restore can put a backup
+back. Use Scan more drives or `--import-saves --scan-deep` for prefixes on another mount.
+
+### Rendering
+
+- FSR 4 (experimental) ships with a Vulkan sidecar, FP8 and INT8 weights, and shaders.
+  It uses the game's color, depth and motion views, cropping oversized images and
+  converting formats when needed. It chooses a model for the enabled GPU features.
+  If the sidecar cannot start or record a frame, larp resets the frame and uses native
+  FSR 3.1. The model pipelines build while the game loads, so the first upscaled frame no longer
+  waits for that compilation. The log names the active backend and reports slow recordings.
+- FSR 3.1 is a separate, non-experimental choice. It writes the game's packed RGB9E5
+  output through a temporary target rather than handing scaling back to the game. Motion-
+  vector frame generation can use that output. After native upscaling, larp tells
+  vkd3d-proton to bind its descriptors again for the next draw.
+- Recorded draws, copies and frame generation keep their source images and buffers alive
+  until the GPU finishes with them. Reusing a guest address no longer makes a recorded
+  copy read the replacement allocation. A failed fence wait does not count as completion.
+- Upstream larp changes correct tiled shadows on wave32 hardware, group small mip levels
+  at their tile origin, and let queued graphics work proceed around shaders still compiling.
+  Slow-frame logs also identify time spent submitting synchronous saves.
+  The shader cache key changed. Run Prepare or let the first start translate shaders again.
+
+### Known issues
+
+- FSR 4 (experimental) can still hitch occasionally. A change of active render
+  size can switch the backend to FSR 3.1. Choose FSR 3.1 directly to skip the sidecar.
+- The X11 backend has not been tested with the game on a real Xorg session.
+- Screen-edge HUD placement can stretch individual elements. Use the centered layout instead.
+- The earlier limits still apply: cold pipeline builds delay input, driving can hitch, and
+  plain 4K can exhaust graphics memory on a 16 GB AMD card. See the README for settings.
+
 ## 1.1.0
 
 This release takes fixes and pipeline changes from upstream larp.

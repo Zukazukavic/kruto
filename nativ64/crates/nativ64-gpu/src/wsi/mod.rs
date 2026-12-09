@@ -1,4 +1,4 @@
-//! Window-system integration: Wayland surfaces and input for the host.
+//! Host window-system integration: Wayland surfaces and input, and opt-in XCB windows.
 //!
 //! A host component that watches keys of its own in the title's window (a renderer's overlay
 //! keys) can set a key observer ([`set_key_observer`]); the backends tell it every key event of
@@ -6,10 +6,16 @@
 
 use std::sync::OnceLock;
 
+mod input;
+mod layout;
+mod policy;
+#[cfg(test)]
+use layout::aspect_fit;
 pub mod wayland;
+pub mod x11;
 
 /// Default title for renderer-backed runs. Keep in sync with `nativ64_launcher.WINDOW_TITLE`.
-pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.0.0";
+pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.3.0";
 
 /// What a backend's keyboard does, as the key observer is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,27 +44,28 @@ pub(crate) fn key_event(event: KeyEvent) {
     }
 }
 
-/// Largest centered rectangle with the source aspect ratio in a nonempty window.
-pub(crate) fn aspect_fit(sw: u32, sh: u32, width: u32, height: u32) -> (u32, u32, u32, u32) {
-    let scaled_w = u64::from(height) * u64::from(sw);
-    let scaled_h = u64::from(width) * u64::from(sh);
-    let (w, h) = if scaled_w < scaled_h {
-        ((scaled_w / u64::from(sh)).max(1) as u32, height)
-    } else {
-        (width, (scaled_h / u64::from(sw)).max(1) as u32)
-    };
-    ((width - w) / 2, (height - h) / 2, w, h)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
 
     #[test]
+    fn default_window_title_matches_launcher_version() {
+        let launcher = include_str!("../../../../launcher/nativ64_launcher/__init__.py");
+        let version = launcher
+            .lines()
+            .find_map(|line| line.strip_prefix("__version__ = \"")?.strip_suffix('"'))
+            .expect("launcher __version__ assignment");
+        assert_eq!(DEFAULT_WINDOW_TITLE, format!("nativ64 launcher {version}"));
+    }
+
+    #[test]
     fn preserves_source_aspect_on_wide_tall_and_matching_outputs() {
         assert_eq!(aspect_fit(3840, 2160, 3440, 1440), (440, 0, 2560, 1440));
         assert_eq!(aspect_fit(3840, 2160, 5120, 1440), (1280, 0, 2560, 1440));
+        assert_eq!(aspect_fit(3440, 1440, 1920, 1080), (0, 138, 1920, 803));
+        assert_eq!(aspect_fit(5120, 1440, 1920, 1080), (0, 270, 1920, 540));
+        assert_eq!(aspect_fit(2560, 1080, 1920, 1080), (0, 135, 1920, 810));
         assert_eq!(aspect_fit(1920, 1080, 1280, 1024), (0, 152, 1280, 720));
         assert_eq!(aspect_fit(3840, 2160, 1920, 1080), (0, 0, 1920, 1080));
     }

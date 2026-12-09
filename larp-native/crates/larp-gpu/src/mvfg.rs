@@ -21,9 +21,10 @@
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use crate::release_scope::Mutex;
+use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use crate::host::transition;
@@ -45,7 +46,7 @@ const SRVS: u32 = 6;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 24;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -104,8 +105,65 @@ struct Constants {
     near: f32,
     far: f32,
     pad: u32,
+    vsz: [u32; 2],
+    vsz_a: [u32; 2],
+    origin: [f32; 2],
+    origin_a: [f32; 2],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
+
+/// Active depth/processing grid, vector grid, and vector units in processing pixels.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MotionGrid {
+    render: [u32; 2],
+    vectors: [u32; 2],
+    scale: [f32; 2],
+    origin: [f32; 2],
+}
+
+impl MotionGrid {
+    pub(crate) fn new(render: [u32; 2], vectors: [u32; 2], scale: [f32; 2], jitter: [f32; 2], vectors_at_output: bool) -> Self {
+        // FidelityFX scales to pixels of the vector grid; scatter and resolve
+        // work in depth pixels, even for display-resolution vectors.
+        let scale = [0, 1].map(|i| scale[i] * (render[i] as f32 / vectors[i].max(1) as f32));
+        // Upscaled vectors are sampled where the jittered depth texel lands
+        // on the unjittered display grid (FSR ComputeHrPosFromLrPos).
+        let origin = if vectors_at_output { jitter.map(|j| 0.5 - j) } else { [0.5; 2] };
+        Self { render, vectors, scale, origin }
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn half_scale_wide_processing_grid_is_independent_of_vector_resolution() {
+        let depth = [2560, 720];
+        let output = [5120, 1440];
+        for (vectors, scale, at_output) in [(depth, [-2560., 720.], false), (output, [-5120., 1440.], true)] {
+            let grid = MotionGrid::new(depth, vectors, scale, [0.25, -0.25], at_output);
+            assert_eq!(grid.render, depth);
+            assert_eq!(grid.vectors, vectors);
+            assert_eq!(grid.scale, [-2560., 720.]);
+            assert_eq!(grid.origin, if vectors == depth { [0.5; 2] } else { [0.25, 0.75] });
+        }
+    }
+
+    #[test]
+    fn equal_extent_frames_sample_their_declared_vector_grids() {
+        let extent = [3840, 2160];
+        let scale = [-3840., 2160.];
+        let previous = MotionGrid::new(extent, extent, scale, [0.25, -0.5], false);
+        let current = MotionGrid::new(extent, extent, scale, [-0.5, 0.25], true);
+        // vector_texel in mvfg.hlsl for an interior depth texel.
+        let texel = |grid: MotionGrid| [0, 1].map(|i| {
+            (([17., 42.][i] + grid.origin[i]) * (grid.vectors[i] as f32 / grid.render[i] as f32)) as u32
+        });
+        assert_eq!((previous.origin, texel(previous)), ([0.5, 0.5], [17, 42]));
+        assert_eq!((current.origin, texel(current)), ([1.0, 0.25], [18, 42]));
+    }
+}
 
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
@@ -118,9 +176,7 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
-    /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
-    pub render: [u32; 2],
-    pub vectors_scale: [f32; 2],
+    pub motion: MotionGrid,
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
@@ -253,8 +309,7 @@ struct History {
     picture: ID3D12Resource,
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
-    render: [u32; 2],
-    vectors_scale: [f32; 2],
+    motion: MotionGrid,
     valid: bool,
 }
 
@@ -382,8 +437,7 @@ impl Context {
                 picture,
                 depth: None,
                 vectors: None,
-                render: [0, 0],
-                vectors_scale: [0.0, 0.0],
+                motion: MotionGrid::default(),
                 valid: false,
             }),
             memory,
@@ -404,10 +458,10 @@ impl Context {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
-        if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
+        if f.size != self.size || f.format != self.format || f.motion.render[0] > self.render[0] || f.motion.render[1] > self.render[1] {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
-                f.size[0], f.size[1], f.format.0, f.render[0], f.render[1]
+                f.size[0], f.size[1], f.format.0, f.motion.render[0], f.motion.render[1]
             ));
         }
         let count = f.outputs.len().min(MOST as usize);
@@ -450,14 +504,17 @@ impl Context {
         if show_b {
             flags |= F_SHOW_B;
         }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let previous = if history.valid { history.motion } else { f.motion };
         let base = Constants {
-            rsz: [f.render[0].max(1), f.render[1].max(1)],
-            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            rsz: f.motion.render.map(|n| n.max(1)),
+            rsz_a: previous.render.map(|n| n.max(1)),
             osz: f.size,
-            vscale: f.vectors_scale,
-            vscale_a: a_scale,
+            vsz: f.motion.vectors.map(|n| n.max(1)),
+            vsz_a: previous.vectors.map(|n| n.max(1)),
+            vscale: f.motion.scale,
+            vscale_a: previous.scale,
+            origin: f.motion.origin,
+            origin_a: previous.origin,
             t: 0.5,
             level: 0,
             flags,
@@ -487,7 +544,7 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
             };
             // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
+            unsafe { device.CreateUnorderedAccessView(resource, None, Some(&desc), at) };
         };
         let format_of = |r: &ID3D12Resource| {
             // SAFETY: a live resource.
@@ -516,7 +573,7 @@ impl Context {
                 },
             };
             // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            unsafe { device.CreateUnorderedAccessView(&self.keys, None, Some(&keys), cpu(7)) };
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
@@ -544,18 +601,18 @@ impl Context {
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
-            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            list.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(shared.views.clone())]));
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, f.motion.render);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, f.motion.render);
+                    dispatch(KEYS, table, &c, f.motion.render);
+                    dispatch(SCATTER, table, &c, f.motion.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
                         dispatch(DOWN, table, &c, self.level_size[l + 1]);
@@ -584,8 +641,7 @@ impl Context {
             copy(f.depth, &depth_a);
             copy(f.vectors, &vectors_a);
         }
-        history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
+        history.motion = f.motion;
         history.valid = true;
         Ok(Some([depth_a, vectors_a]))
     }
@@ -651,7 +707,7 @@ pub(crate) fn interface(
         unsafe {
             device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
-            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
+            device.CreateUnorderedAccessView(output, None, Some(&uav), cpu(15));
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
@@ -667,7 +723,7 @@ pub(crate) fn interface(
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
-        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+        list.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(shared.views.clone())]));
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
         list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);

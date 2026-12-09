@@ -391,6 +391,75 @@ mod device {
     }
 
     #[test]
+    #[ignore = "needs the card: ray query after streamed geometry replacement"]
+    fn device_piece_blas_replay() {
+        let gpu = gputest::gpu();
+        let ready = READY.get_or_init(make_ready).as_ref().unwrap();
+        crate::pieces::open(0x1800000000, crate::pieces::LARGE as usize);
+        let piece = |words: &[u32]| {
+            let ptr = words.as_ptr() as usize;
+            crate::pieces::make_in_arena(ptr, 0, ptr, size_of_val(words), 0).unwrap()
+        };
+        let vertices = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.].map(f32::to_bits);
+        let packed = [1, 1, 0, 0, 0, 0, 0, 128 | (2 << 14), 1 << 16, 2];
+        let vb = piece(&vertices);
+        let ib = piece(&packed);
+        let flush = || { let l = gpu.host.new_list().unwrap(); l.close(); gpu.host.execute(&[&l]); };
+        flush(); // retire the initial uploads; they must not protect the build
+        let blocks = [(); 2].map(|_| as_block(1 << 20));
+        let [blas, tlas] = blocks.each_ref().map(|b| unsafe { b.GetGPUVirtualAddress() });
+        let guest = crate::list::TestList::new();
+        let desc = [0u64, 0, 53 | (6 << 32), 3 | (3 << 32), ib, vb, 12];
+        let l = crate::list::host_list(guest.0).unwrap();
+        for bad in [ // quantised header before the child, then oversized native indices
+            [0u64, 0, 16 << 32, 3 << 32, 0, vb, 8],
+            [0, 0, 42 | (6 << 32), 11 | (3 << 32), ib, vb, 12],
+        ] { assert!(geometry(bad.as_ptr() as u64, &mut Vec::new()).is_err()); }
+        let header = [1u64, 1, desc.as_ptr() as u64];
+        let mut bottom = job(l, blas, header.as_ptr() as u64).unwrap();
+        size_job(ready, &mut bottom);
+        bottom.block = Some(blocks[0].clone());
+        record(ready, l, vec![bottom], false);
+        let header = [0u64; 3];
+        let mut top = job(l, tlas, header.as_ptr() as u64).unwrap();
+        let (input, ptr) = l.scratch(64).unwrap();
+        let mut instance = [0u32; 16];
+        for i in [0, 5, 10] { instance[i] = 1f32.to_bits(); }
+        instance[12] = 0xff00_0000;
+        instance[14] = blas as u32;
+        instance[15] = (blas >> 32) as u32;
+        unsafe { ptr.copy_from_nonoverlapping(instance.as_ptr().cast(), 64) };
+        top.count = 1;
+        top.instances = Some((input, 0));
+        size_job(ready, &mut top);
+        top.block = Some(blocks[1].clone());
+        // An instance build is a submission-time tail. Use the same entry
+        // as the builder hook so the query cannot replace that pending tail.
+        crate::list::with_rt_recording(guest.0, |part| record_jobs(ready, part, vec![top], false)).unwrap();
+        let (root, pso) = gputest::compute_model(gpu.device(), r#"
+            RaytracingAccelerationStructure scene : register(t0);
+            RWByteAddressBuffer result : register(u1);
+            [RootSignature("SRV(t0), UAV(u0), UAV(u1)")] [numthreads(1,1,1)] void main() {
+                RayDesc r; r.Origin=float3(.25,.25,1); r.Direction=float3(0,0,-1); r.TMin=0; r.TMax=2;
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> q; q.TraceRayInline(scene,0,255,r); while(q.Proceed()) {}
+                if(q.CommittedStatus()==COMMITTED_TRIANGLE_HIT) { uint was; result.InterlockedAdd(0,1,was); }
+            }"#, s!("cs_6_5"));
+        let output = post_build(1).unwrap();
+        crate::draw::test_trace(guest.0, tlas, &root, &pso, unsafe { output.resource.GetGPUVirtualAddress() });
+        guest.close();
+        assert!(guest.parts().len() >= 2, "TLAS tail must precede the ray query");
+        for at in [vb, ib] { crate::pieces::unmade(at); }
+        let replacements = [piece(&[0; 9]), piece(&[0; 10])];
+        flush();
+        crate::queue::split_tests::replay_piece(guest, 1, |first| {
+            assert_eq!(unsafe { output.data.cast::<u32>().read() }, if first { 1 } else { 2 });
+        });
+        for at in replacements { crate::pieces::unmade(at); }
+        for at in [blas, tlas] { assert!(!freed(at)); }
+        gputest::check("ray query against replayed BLAS with withdrawn streamed vertices and packed indices");
+    }
+
+    #[test]
     #[ignore = "needs the card"]
     fn device_prerecorded_trace_hits_built_and_cloned_tlas() {
         let gpu = gputest::gpu();
@@ -682,6 +751,7 @@ mod device {
         // A discarded rebuild must not release the visible heap view's BLAS holds.
         let shown_holds = || {
             heap_slots().as_ref().unwrap().built[&top_name]
+                .deps.lock().unwrap()
                 .holds
                 .clone()
                 .unwrap()

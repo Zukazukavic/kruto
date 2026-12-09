@@ -52,7 +52,7 @@ memchr = "2.8.3"
 larp-tracy = { path = "../../../larp-native/crates/larp-tracy" }
 # larp's own Win32 shim (version 0.2.0, so that it is not taken for victory's 0.1.0 in the lock).
 win32-linux = { path = "../../../larp-native/crates/win32-linux", default-features = false }
-dxgi = { package = "dxgi-wayland", path = "../../../native-d3d12/dxgi-wayland" }
+dxgi.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

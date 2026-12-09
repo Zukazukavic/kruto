@@ -156,14 +156,14 @@ const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
 
 /// A position in ems, x right; y up from the baseline in a glyph, down from
 /// the first row's baseline once placed in a label.
-pub(crate) type EmPoint = [f64; 2];
+pub type EmPoint = [f64; 2];
 
 /// A character's outline, outer contours clockwise, and how far the pen
 /// moves after it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Glyph {
-    pub(crate) contours: Vec<Contour<EmPoint>>,
-    pub(crate) advance_ems: f64,
+pub struct Glyph {
+    pub contours: Vec<Contour<EmPoint>>,
+    pub advance_ems: f64,
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
@@ -428,7 +428,7 @@ fn uses(sprites: &[Sprite], timeline: &[Placement]) -> Option<HashMap<u16, u32>>
 
 /// Why a movie was not redrawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// It is not the icon movie.
     NotIconMovie,
     /// It is the icon movie, but it places something this module cannot read.
@@ -492,12 +492,31 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
+/// Redraw keyboard labels using host-provided outlines. The caller must keep the
+/// stock movie on error. Unlike a partial preview, a missing glyph refuses the
+/// whole substitution. Reparse before exposing any replacement to the title.
+pub fn checked_key_caps(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
+    let missing = std::cell::Cell::new(false);
+    let drawn = key_caps(movie, &|c| {
+        let shape = glyph(c);
+        if shape.is_none() { missing.set(true); }
+        shape
+    })?;
+    if missing.get() { return Err(Refusal::NothingDrawn); }
+    if !same_movie(movie, &drawn) { return Err(Refusal::Unreadable); }
+    Ok(drawn)
+}
+
+fn same_movie(original: &[u8], drawn: &[u8]) -> bool {
+    let (Some(a), Some(b)) = (Movie::parse(original), Movie::parse(drawn)) else { return false };
+    drawn.get(4..8) == u32::try_from(drawn.len()).ok().map(u32::to_le_bytes).as_ref().map(|n| n.as_slice())
+        && a.classes() == b.classes() && a.sprites() == b.sprites()
+        && a.timeline() == b.timeline() && a.defines_buttons() == b.defines_buttons()
+        && a.shape_counts() == b.shape_counts()
+}
+
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
 /// outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
-)]
 pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
@@ -987,6 +1006,17 @@ mod tests {
     }
 
     #[test]
+    fn portable_redraw_refuses_partial_labels_and_damaged_movies() {
+        let src = icon_movie(&known_icons());
+        let drawn = super::checked_key_caps(&src, &square).unwrap();
+        assert_ne!(drawn, src);
+        assert!(super::same_movie(&src, &drawn));
+        assert!(!super::same_movie(&src, &drawn[..drawn.len()-1]));
+        assert_eq!(super::checked_key_caps(&src, &|c| if c == 'Q' { None } else { square(c) }), Err(Refusal::NothingDrawn));
+        assert_eq!(super::checked_key_caps(b"invalid", &square), Err(Refusal::NotIconMovie));
+    }
+
+    #[test]
     fn an_icon_whose_key_has_no_glyph_keeps_its_picture() {
         let no_arrows = |character: char| {
             if ('\u{2190}'..='\u{2193}').contains(&character) {
@@ -1062,6 +1092,8 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        let side_buttons = [(PadControl::X, vec![0x05]), (PadControl::Y, vec![0x06])];
+        assert_eq!(labels_for(Some(&side_buttons), &[PadControl::X, PadControl::Y]), Some(vec!["M4", "M5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.

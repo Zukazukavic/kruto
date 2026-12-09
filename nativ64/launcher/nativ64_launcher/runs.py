@@ -22,7 +22,8 @@ from typing import Callable
 
 from . import procs
 from .compose import INPUT_VARS, Composed, make_driver_cache
-from .paths import Paths
+from .paths import Paths, play_saves
+from . import save_fs
 
 # $1: the log; the rest: the command. The exit line is what history reads.
 WRAPPER = '"${@:2}" > "$1" 2>&1; echo "exit $?" >> "$1"'
@@ -140,10 +141,14 @@ class Runner:
             env.pop(k, None)
 
         make_driver_cache(env)
-        wrapper = subprocess.Popen(
-            ["bash", "-c", WRAPPER, "nativ64-play", str(log), *self.command],
-            cwd=self.paths.game, env=env, start_new_session=True, close_fds=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with save_fs.locked(play_saves(env, self.paths.game), create=True) as lock:
+                wrapper = subprocess.Popen(
+                    ["bash", "-c", WRAPPER, "nativ64-play", str(log), *self.command],
+                    cwd=self.paths.game, env=env, start_new_session=True, close_fds=True, pass_fds=(lock,),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (ValueError, OSError) as e:
+            raise RunError(f'Cannot start Play: {e}') from e
         self._children.append(wrapper)
         info = procs.read(wrapper.pid)
         rec = RunRecord(str(d), wrapper.pid, info.start if info else 0, started, self.name)

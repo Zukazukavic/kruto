@@ -350,6 +350,15 @@ struct Fixed<'a> {
     left: Vec<crate::ir::Left>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
     writes_uavs: bool,
+    writes_flat_global: bool,
+}
+
+/// Include writes through title-memory GLOBAL addresses in s_barrier's UAV fence.
+pub fn fence_global_writes() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("LARP_FENCE_GLOBAL_WRITES").is_some_and(|v| v == "1")
+    });
+    *ON
 }
 
 impl<'a> Fixed<'a> {
@@ -412,6 +421,12 @@ impl<'a> Fixed<'a> {
             whole_blocks,
             left: if crate::ir::gone_on() { left } else { Vec::new() },
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            // Separate from writes_uavs: the coherent image/buffer view heuristic
+            // is not a property of flat address writes.
+            writes_flat_global: fence_global_writes() && p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.fields, Fields::Flat { lds: false, .. }) && i.name().starts_with("global_")
+                    && (i.name().contains("store") || i.name().contains("atomic"))
+            }),
             writes_uavs: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && (i.name().contains("store") || i.name().contains("atomic"))
@@ -3527,7 +3542,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs: fixed.writes_uavs,
+            writes_uavs: fixed.writes_uavs || fixed.writes_flat_global,
             src0: None,
             console_lanes,
             split_lds,

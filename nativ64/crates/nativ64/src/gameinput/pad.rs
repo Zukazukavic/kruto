@@ -135,6 +135,8 @@ pub fn pc_keys(pc: &PcControls) -> Vec<(PadControl, Vec<u32>)> {
         (C::LeftStickDown, pc.move_down.clone()),
         (C::LeftStickLeft, pc.move_left.clone()),
         (C::LeftStickRight, pc.move_right.clone()),
+        (C::RightStickUp, pc.look_up.clone()), (C::RightStickDown, pc.look_down.clone()),
+        (C::RightStickLeft, pc.look_left.clone()), (C::RightStickRight, pc.look_right.clone()),
     ]);
     keys
 }
@@ -158,6 +160,7 @@ pub fn darner_keys(buttons: &[(u32, u32)], axes: &[Vec<u32>; 10]) -> Vec<(PadCon
 /// The keys of the key map in use: Darner's when that mode is on, else the PC map when chosen,
 /// else the classic one.
 pub fn prompt_keys() -> Vec<(PadControl, Vec<u32>)> {
+    if std::env::var("NATIV64_KBM").as_deref() == Ok("0") { return buttons_only_keys(); }
     if let Some(keys) = super::mnk::bound_keys() {
         return keys;
     }
@@ -165,6 +168,10 @@ pub fn prompt_keys() -> Vec<(PadControl, Vec<u32>)> {
         Some(pc) => pc_keys(pc),
         None => classic_keys(),
     }
+}
+
+fn buttons_only_keys() -> Vec<(PadControl, Vec<u32>)> {
+    classic_keys().into_iter().filter(|(c, _)| BUTTON_CONTROLS.iter().any(|(_, b)| b == c) && !matches!(c, PadControl::LeftStick | PadControl::RightStick)).collect()
 }
 
 #[cfg(test)]
@@ -199,6 +206,10 @@ mod tests {
         assert_eq!(of(PadControl::X), vec![57], "Space jumps");
         assert_eq!(of(PadControl::A), vec![42, 54, 28, 96], "Shift, then Enter (both)");
         assert_eq!(of(PadControl::RightStick)[0], BTN_MIDDLE);
+        assert_eq!(of(PadControl::RightStickUp), [letter(b'I')]);
+        let buttons = buttons_only_keys();
+        assert_eq!(buttons.len(), 12);
+        assert!(!buttons.iter().any(|(c, _)| *c == PadControl::RightStick));
     }
 
     #[test]

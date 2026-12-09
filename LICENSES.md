@@ -37,5 +37,21 @@ texts are in the tarball's `licenses/` folder):
 - the GCC C++ runtime (`libstdc++`, `libgcc_s`), GPL-3.0 with the GCC Runtime Library
   Exception
 
+## Bundled FSR 4 (experimental) provider and assets
+
+The sidecar adapts fsr4-vk code under GPL-3.0-only. The full text is in
+`fsr4-sidecar/LICENSE` in the tree and `licenses/fsr4-sidecar-GPL-3.0.txt` in the release.
+The model weights and converted shaders come from `amd_fidelityfx_upscaler_dx12.dll`
+version 4.1.1.2740, SHA-256 `d0dcccc74a43c44ba435b7a369b456e0970d8a4464e4bd683119b374f2c9fb46`.
+FidelityFX SDK 2.3.0 at `60f4ea81909200d8542eca14dccb2628b763a9a3` lists
+that DLL among its MIT exceptions. See the [AMD notice](licenses/AMD-FidelityFX-SDK-MIT.md)
+and [complete SDK terms](licenses/AMD-FidelityFX-SDK-license.md).
+
+The release carries prepared runtime payloads, not the DLL. The public tree builds the
+provider but does not extract or convert the DLL. To repackage, use this release's
+`lib/fsr4/assets` as the build input. `lib/fsr4/assets.sha256` lists each stored file;
+the sidecar's compiled catalog maps shader requests to those files and checks hashes
+when it loads them. AMD does not sponsor this project.
+
 No game files, console system files or anything extracted from them are part of this
 repository or of the release.

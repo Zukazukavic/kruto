@@ -69,7 +69,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
@@ -329,6 +329,9 @@ impl Sparse {
             });
             return None;
         };
+        if crate::buffer_trace::enabled() {
+            crate::buffer_trace::resource(&resource, "reserved", &format!("{:?}", class.pool()), None, size, width);
+        }
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -580,13 +583,24 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 n,
                 Some(coords.as_ptr()),
                 Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
+                group[0].heap.as_ref().map(|h| &*h.0),
                 n,
                 Some(flags.as_ptr()),
                 Some(offsets.as_ptr()),
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
+        }
+        if crate::buffer_trace::enabled() {
+            let epoch = crate::buffer_trace::serial();
+            crate::buffer_trace::mapped(&group[0].resource, epoch);
+            for op in group {
+                let (heap, heap_offset) = op.heap.as_ref().map_or((0, 0), |(h, tile)| (crate::buffer_trace::id(h), u64::from(*tile) * TILE));
+                let offset = u64::from(op.tile) * TILE;
+                let reserved = u64::from(op.tiles) * TILE;
+                let action = if op.heap.is_some() { "map-queued" } else { "unmap-queued" };
+                crate::buffer_trace::emit(format_args!("op={action} id={} offset={offset} reserved={reserved} epoch={epoch} heap={heap} heap_offset={heap_offset}", crate::buffer_trace::id(&op.resource)));
+            }
         }
     }
 }

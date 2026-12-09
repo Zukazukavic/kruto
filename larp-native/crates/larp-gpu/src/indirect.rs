@@ -36,7 +36,7 @@
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
@@ -788,7 +788,7 @@ mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
     use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
@@ -1029,7 +1029,7 @@ mod clamp_shader_tests {
             ));
 
             list.Close().expect("Close");
-            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(list.cast().unwrap())]));
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
             let event = CreateEventW(None, false, false, None).expect("CreateEventW");
             queue.Signal(&fence, 1).expect("Signal");

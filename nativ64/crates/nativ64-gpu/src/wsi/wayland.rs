@@ -93,13 +93,13 @@
 //! binds no pointer object): W/A/S/D are the left stick, Left Shift / C the left / right stick
 //! clicks, F / R the left / right trigger, handed to `gameinput::set_keyboard_axes` with the
 //! buttons. Mouse look needs `zwp_relative_pointer_manager_v1` and `zwp_pointer_constraints_v1`
-//! (without them one line is logged and no `wl_pointer` is made). A left click in the window
+//! (without them absolute title UI input is still available). A left click in the window
 //! asks for a one-shot pointer lock on the surface under the pointer; once `locked`, the
 //! unaccelerated relative motion goes to `gameinput::add_mouse_motion` (the right stick) and the
 //! mouse buttons are triggers and a stick click (left = right trigger, right = left trigger,
 //! middle = right stick click). The capturing click presses nothing. F10, keyboard `leave`,
 //! `unlocked` (the compositor ends a one-shot lock on focus changes) and destroying the window
-//! end the capture. Uncaptured, the pointer is left alone: no cursor is set, nothing is mapped.
+//! end the capture. Confirmed title UI gets an unlocked compositor cursor.
 //!
 //! `NATIV64_CONTROLS=pc` (or a `NATIV64_CONTROLS_INI` file; both need the keyboard/mouse
 //! fallback) replaces the key map above with `gameinput::bindings`' PC one, and while captured
@@ -115,12 +115,14 @@
 //! mouse go since the last capturing click. The first capture comes the same way, without a
 //! click (Darner's).
 
-use super::aspect_fit;
-use nativ64::gameinput;
+use super::{input::*, layout::*, policy::*};
+use nativ64::gameinput::{self, menumouse as ui};
 use nativ64::windowing::{
-    Msg, RawSurface, WindowBackend, SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE,
-    WM_CLOSE, WM_SIZE,
+    Msg, RawSurface, WindowBackend,
+    WM_CLOSE,
 };
+#[cfg(test)]
+use nativ64::windowing::{SIZE_MAXIMIZED, SIZE_RESTORED, WA_ACTIVE, WM_ACTIVATE, WM_SIZE};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,13 +135,12 @@ use wayland_client::protocol::{
 };
 use wayland_client::WEnum;
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{
+    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_locked_pointer_v1::{self, ZwpLockedPointerV1},
     zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1},
-};
-use wayland_protocols::wp::idle_inhibit::zv1::client::{
-    zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1,
-    zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1,
 };
 use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
@@ -152,14 +153,13 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
-use wayland_protocols::xdg::toplevel_icon::v1::client::{
-    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1,
-    xdg_toplevel_icon_v1::XdgToplevelIconV1,
-};
 use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
+};
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, xdg_toplevel_icon_v1::XdgToplevelIconV1,
 };
 
 #[derive(Debug)]
@@ -179,10 +179,6 @@ impl std::fmt::Display for WaylandError {
 impl std::error::Error for WaylandError {}
 
 // ---- Pure message mapping (unit-tested without a compositor) ----
-
-fn makelong(lo: i32, hi: i32) -> isize {
-    ((lo as u16 as u32) | ((hi as u16 as u32) << 16)) as isize
-}
 
 /// Toplevel states of an `xdg_toplevel.configure`: (activated, maximized).
 fn decode_states(states: &[u8]) -> (bool, bool) {
@@ -232,16 +228,6 @@ fn fixed_size(states: &[u8]) -> bool {
         .any(|c| matches!(u32::from_ne_bytes(*c), 1 | 2 | 5..=8))
 }
 
-/// The largest 16:9 size inside `area`.
-fn fit_16_9(area: (i32, i32)) -> (i32, i32) {
-    let (w, h) = (area.0.max(16), area.1.max(9));
-    if w * 9 <= h * 16 {
-        (w, w * 9 / 16)
-    } else {
-        (h * 16 / 9, h)
-    }
-}
-
 /// The size a window with a content surface takes: `hint` where the compositor fixes it, else
 /// the hint (0 on an axis: the current size there), made the largest 16:9 size inside
 /// `bounds` when it does not fit in them.
@@ -283,60 +269,6 @@ fn content_configure(
     (new, Some(new))
 }
 
-/// How a window with a content surface asks to be shown (`NATIV64_WINDOW`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Mode {
-    Fullscreen,
-    Maximized,
-    /// Floating, at the size asked (`windowed:WxH`) or at one chosen from the bounds.
-    Windowed(Option<(i32, i32)>),
-}
-
-/// `NATIV64_WINDOW` as a mode, with a complaint for a value it does not know (which then
-/// means maximized, as no value does). `headless` is the loader's (no Wayland backend at all).
-fn parse_mode(value: Option<&str>) -> (Mode, Option<String>) {
-    let v = value.unwrap_or("").trim();
-    match v {
-        "" | "maximized" | "headless" => (Mode::Maximized, None),
-        "fullscreen" => (Mode::Fullscreen, None),
-        "windowed" => (Mode::Windowed(None), None),
-        _ => match v.strip_prefix("windowed:").map(parse_size) {
-            Some(Some(size)) => (Mode::Windowed(Some(size)), None),
-            _ => (
-                Mode::Maximized,
-                Some(format!(
-                    "NATIV64_WINDOW={v:?} is not one of fullscreen, windowed, windowed:WxH: the window is maximized"
-                )),
-            ),
-        },
-    }
-}
-
-/// `WxH` (each 1..=16384).
-fn parse_size(s: &str) -> Option<(i32, i32)> {
-    let (w, h) = s.split_once(['x', 'X'])?;
-    let ok = |n: &str| n.parse::<i32>().ok().filter(|n| (1..=16384).contains(n));
-    Some((ok(w)?, ok(h)?))
-}
-
-/// `NATIV64_WINDOW_SIZE` (`WxH`) over the mode: a floating window of that size, whatever
-/// `NATIV64_WINDOW` says. Not set or empty: the mode as it is. Anything else: the mode as it
-/// is, with a complaint.
-fn mode_with_size(mode: Mode, size: Option<&str>) -> (Mode, Option<String>) {
-    match size.map(str::trim).filter(|s| !s.is_empty()) {
-        None => (mode, None),
-        Some(s) => match parse_size(s) {
-            Some(size) => (Mode::Windowed(Some(size)), None),
-            None => (
-                mode,
-                Some(format!(
-                    "NATIV64_WINDOW_SIZE={s:?} is not WxH (1920x1080): the window opens as NATIV64_WINDOW says"
-                )),
-            ),
-        },
-    }
-}
-
 /// The process's mode, read once (a complaint is printed once).
 fn window_mode() -> Mode {
     static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
@@ -345,42 +277,13 @@ fn window_mode() -> Mode {
         if let Some(c) = complaint {
             eprintln!("nativ64-gpu: wayland: {c}");
         }
-        let (mode, complaint) = mode_with_size(mode, std::env::var("NATIV64_WINDOW_SIZE").ok().as_deref());
+        let (mode, complaint) =
+            mode_with_size(mode, std::env::var("NATIV64_WINDOW_SIZE").ok().as_deref());
         if let Some(c) = complaint {
             eprintln!("nativ64-gpu: wayland: {c}");
         }
         mode
     })
-}
-
-/// What the title hears of the sizes the compositor gives a window with a content surface
-/// (`NATIV64_WINDOW_TOLD`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Told {
-    /// Each new size, as `WM_SIZE`.
-    Window,
-    /// Nothing: it keeps the size it made its window at.
-    Own,
-    /// This size at each new one, whatever the window has (to try a size on another screen).
-    Size(i32, i32),
-}
-
-/// `NATIV64_WINDOW_TOLD` as a mode, with a complaint for a value it does not know (which then
-/// means the title is told, as no value does).
-fn parse_told(value: Option<&str>) -> (Told, Option<String>) {
-    match value.unwrap_or("").trim() {
-        "" | "window" => (Told::Window, None),
-        "own" => (Told::Own, None),
-        v => match parse_size(v) {
-            Some((w, h)) => (Told::Size(w, h), None),
-            None => (
-                Told::Window,
-                Some(format!(
-                    "NATIV64_WINDOW_TOLD={v:?} is not one of window, own, WxH: the title is told its window's size"
-                )),
-            ),
-        },
-    }
 }
 
 /// The process's mode, read once; the line that says a mode is on, or a complaint, is printed
@@ -405,16 +308,6 @@ fn told() -> Told {
     })
 }
 
-/// The `WM_SIZE` of a new window size as the title gets it: `m` itself unless the window has
-/// a content surface and the mode says otherwise.
-fn passed_on(m: Msg, content: bool, told: Told) -> Option<Msg> {
-    match (content, told) {
-        (false, _) | (_, Told::Window) => Some(m),
-        (true, Told::Own) => None,
-        (true, Told::Size(w, h)) => Some(Msg::new(m.hwnd, m.message, m.wparam, makelong(w, h))),
-    }
-}
-
 /// `passed_on` for the process's mode, with a line for a size that is not passed on as it is.
 fn size_for_title(hwnd: usize, m: Msg, new: (i32, i32), content: bool) -> Option<Msg> {
     static KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -434,92 +327,6 @@ fn size_for_title(hwnd: usize, m: Msg, new: (i32, i32), content: bool) -> Option
     out
 }
 
-/// The app id without `NATIV64_APP_ID`. Compositors and their scripts remember a window's
-/// geometry by app id and give it back with a plain configure (KWin's "Remember Window
-/// Positions" script resizes a new `nativ64` window to the size the last one had, maximized
-/// or not), so a windowed window has its own: `nativ64-windowed`, or `nativ64-windowed-WxH`
-/// for an asked size. Remembered there is only what a windowed window of that kind was left at.
-fn default_app_id(mode: Mode) -> String {
-    match mode {
-        Mode::Windowed(None) => "nativ64-windowed".into(),
-        Mode::Windowed(Some((w, h))) => format!("nativ64-windowed-{w}x{h}"),
-        Mode::Fullscreen | Mode::Maximized => "nativ64".into(),
-    }
-}
-
-/// The app id of a window `NATIV64_OUTPUT` sends to the output of that name, without
-/// `NATIV64_APP_ID`: `nativ64.hdmi-a-3` for `HDMI-A-3`. KWin's "Remember Window Positions"
-/// script keys on the app id and, 0.25 s after a `nativ64` window went full screen on the named
-/// output, configured it back to the screen the last `nativ64` window was on (seen 2026-11-30).
-/// With an id per output it remembers only windows that were on that output. An output without
-/// a name keeps the full screen id.
-fn output_app_id(name: Option<&str>) -> String {
-    let tail: String = name
-        .unwrap_or("")
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect();
-    if tail.is_empty() {
-        default_app_id(Mode::Fullscreen)
-    } else {
-        format!("nativ64.{tail}")
-    }
-}
-
-/// `NATIV64_OUTPUT` against the names of the outputs (`None` for one without a name, from a
-/// compositor older than `wl_output` version 4): the index of the output it names, else a
-/// complaint that lists the names there are. The exact name wins; otherwise a name equal to it
-/// without regard to case, when only one output has such a name. Not set or empty: neither,
-/// and the window opens as `NATIV64_WINDOW` says.
-fn pick_output(value: Option<&str>, names: &[Option<&str>]) -> (Option<usize>, Option<String>) {
-    let v = value.unwrap_or("").trim();
-    if v.is_empty() {
-        return (None, None);
-    }
-    if let Some(i) = names.iter().position(|n| *n == Some(v)) {
-        return (Some(i), None);
-    }
-    let lower = v.to_lowercase();
-    let folded: Vec<usize> = (0..names.len())
-        .filter(|&i| names[i].is_some_and(|n| n.to_lowercase() == lower))
-        .collect();
-    if let [i] = folded[..] {
-        return (Some(i), None);
-    }
-    let known: Vec<&str> = names.iter().flatten().copied().collect();
-    let mut list = known.join(", ");
-    let unnamed = names.len() - known.len();
-    if unnamed > 0 {
-        if !list.is_empty() {
-            list += ", ";
-        }
-        list += &format!("{unnamed} without a name (wl_output before version 4)");
-    }
-    if list.is_empty() {
-        list = "none".into();
-    }
-    let why = if folded.is_empty() {
-        "names no output"
-    } else {
-        "matches more than one output without regard to case"
-    };
-    (
-        None,
-        Some(format!(
-            "NATIV64_OUTPUT={v:?} {why} (outputs: {list}): the window opens as NATIV64_WINDOW says"
-        )),
-    )
-}
-
-/// What the window is called: `var` (`NATIV64_WINDOW_TITLE`) unless it is empty, else the
-/// name the title gave its window.
-fn shown_title(var: Option<&str>, own: &str) -> String {
-    match var.map(str::trim) {
-        Some(v) if !v.is_empty() => v.to_string(),
-        _ => own.to_string(),
-    }
-}
-
 /// The icon the window asks the compositor for, by its name in the icon theme: `var`
 /// (`NATIV64_WINDOW_ICON`) unless it is empty.
 /// Whether a window asks the compositor to hold off the screen saver and screen blanking
@@ -529,7 +336,9 @@ fn holds_off_idle(var: Option<&str>) -> bool {
 }
 
 fn shown_icon(var: Option<&str>) -> Option<String> {
-    var.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+    var.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 /// `NATIV64_APP_ID`, else `default_app_id`.
@@ -537,292 +346,12 @@ fn app_id() -> String {
     std::env::var("NATIV64_APP_ID").unwrap_or_else(|_| default_app_id(window_mode()))
 }
 
-/// The sizes a window opened by `NATIV64_WINDOW=windowed` chooses from.
-const WINDOWED_SIZES: [(i32, i32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
-
-/// The size a windowed content window opens at, and why. `asked` as given when it fits in
-/// `bounds` (else the largest 16:9 inside them). Otherwise the largest of `WINDOWED_SIZES` at
-/// most 80% of the bounds on both axes (bounds too small for any: the largest 16:9 inside 80%
-/// of them); without bounds, 1280x720. A window much smaller than its work area stays
-/// floating; one as tall as it may be maximized by the compositor.
-fn windowed_size(
-    asked: Option<(i32, i32)>,
-    bounds: Option<(i32, i32)>,
-) -> ((i32, i32), &'static str) {
-    match (asked, bounds) {
-        (Some(a), None) => (a, "as asked"),
-        (Some(a), Some(b)) if a.0 <= b.0 && a.1 <= b.1 => (a, "as asked"),
-        (Some(_), Some(b)) => (fit_16_9(b), "asked larger than the bounds: the largest 16:9 inside them"),
-        (None, None) => (WINDOWED_SIZES[0], "no bounds known: the smallest choice"),
-        (None, Some(b)) => WINDOWED_SIZES
-            .iter()
-            .rev()
-            .find(|s| s.0 * 5 <= b.0 * 4 && s.1 * 5 <= b.1 * 4)
-            .map(|&s| (s, "the largest of 1280x720, 1600x900, 1920x1080, 2560x1440 within 80% of the bounds"))
-            .unwrap_or((
-                fit_16_9((b.0 * 4 / 5, b.1 * 4 / 5)),
-                "bounds too small for 1280x720: the largest 16:9 inside 80% of them",
-            )),
-    }
-}
-
 /// Room left for a title bar when sizing from an output rather than from bounds.
 const TITLE_BAR: i32 = 40;
-
-/// The `WM_SIZE` for a compositor size hint, or None when it changes nothing. A hint of 0 on
-/// an axis means "your choice": that axis keeps its current value.
-fn size_msg(
-    hwnd: usize,
-    cur: (i32, i32),
-    hint: (i32, i32),
-    maximized: bool,
-) -> Option<(Msg, (i32, i32))> {
-    let new = (
-        if hint.0 > 0 { hint.0 } else { cur.0 },
-        if hint.1 > 0 { hint.1 } else { cur.1 },
-    );
-    if new == cur {
-        return None;
-    }
-    let kind = if maximized {
-        SIZE_MAXIMIZED
-    } else {
-        SIZE_RESTORED
-    };
-    Some((Msg::new(hwnd, WM_SIZE, kind, makelong(new.0, new.1)), new))
-}
-
-/// `WM_ACTIVATE` on a focus change (`WA_INACTIVE` is 0).
-fn activate_msg(hwnd: usize, was: bool, now: bool) -> Option<Msg> {
-    (was != now).then(|| Msg::new(hwnd, WM_ACTIVATE, if now { WA_ACTIVE } else { 0 }, 0))
-}
 
 /// `NATIV64_KBM`: the keyboard/mouse sticks and triggers, on unless set to `0`.
 fn kbm_enabled() -> bool {
     std::env::var("NATIV64_KBM").as_deref() != Ok("0")
-}
-
-// evdev codes of the keyboard/mouse fallback (`NATIV64_KBM`).
-const KEY_W: u32 = 17;
-const KEY_A: u32 = 30;
-const KEY_S: u32 = 31;
-const KEY_D: u32 = 32;
-const KEY_R: u32 = 19;
-const KEY_F: u32 = 33;
-const KEY_C: u32 = 46;
-const KEY_LEFTSHIFT: u32 = 42;
-/// Ends the mouse capture.
-const KEY_F10: u32 = 68;
-const BTN_LEFT: u32 = 0x110;
-const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
-const BTN_SIDE: u32 = gameinput::bindings::BTN_SIDE;
-const BTN_EXTRA: u32 = gameinput::bindings::BTN_EXTRA;
-
-/// The gamepad bit of a Linux evdev key code (0 when the key does nothing). `kbm` adds the
-/// stick clicks (Left Shift, C).
-fn key_button(code: u32, kbm: bool) -> u32 {
-    match code {
-        KEY_LEFTSHIFT if kbm => gameinput::LEFT_THUMB,
-        KEY_C if kbm => gameinput::RIGHT_THUMB,
-        28 | 57 => gameinput::A, // Enter, Space
-        1 | 14 => gameinput::B,  // Escape, Backspace
-        45 => gameinput::X,      // X
-        21 => gameinput::Y,      // Y
-        103 => gameinput::UP,
-        108 => gameinput::DOWN,
-        105 => gameinput::LEFT,
-        106 => gameinput::RIGHT,
-        15 => gameinput::VIEW,           // Tab
-        50 => gameinput::MENU,           // M
-        16 => gameinput::LEFT_SHOULDER,  // Q
-        18 => gameinput::RIGHT_SHOULDER, // E
-        _ => 0,
-    }
-}
-
-/// The buttons held for a set of pressed evdev codes.
-fn keys_mask(pressed: &[u32], kbm: bool) -> u32 {
-    pressed.iter().fold(0, |m, &c| m | key_button(c, kbm))
-}
-
-/// The left stick and triggers for a set of pressed keys and mouse buttons: W/A/S/D full
-/// deflection (opposite keys cancel, diagonals on the unit circle), F / R the left / right
-/// trigger, the right / left mouse button too.
-fn key_axes(pressed: &[u32], mouse: &[u32]) -> gameinput::KeyAxes {
-    let held = |c| pressed.contains(&c);
-    let axis = |pos, neg| f32::from(i8::from(held(pos)) - i8::from(held(neg)));
-    let (mut x, mut y) = (axis(KEY_D, KEY_A), axis(KEY_W, KEY_S));
-    if x != 0.0 && y != 0.0 {
-        x *= std::f32::consts::FRAC_1_SQRT_2;
-        y *= std::f32::consts::FRAC_1_SQRT_2;
-    }
-    let trigger = |key, button| f32::from(u8::from(held(key) || mouse.contains(&button)));
-    gameinput::KeyAxes {
-        left_x: x,
-        left_y: y,
-        left_trigger: trigger(KEY_F, BTN_RIGHT),
-        right_trigger: trigger(KEY_R, BTN_LEFT),
-        ..gameinput::KeyAxes::default()
-    }
-}
-
-/// What an input event asks of the Wayland side.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Want {
-    Nothing,
-    /// Hand the buttons and axes to gameinput.
-    Publish,
-    /// Lock the pointer (a left click while not captured).
-    Capture,
-    /// End the capture.
-    Release(&'static str),
-}
-
-/// Keys and mouse buttons held, and whether the pointer is captured: everything about input
-/// that needs no compositor.
-#[derive(Debug, Default)]
-struct Input {
-    /// The keyboard/mouse fallback is on (`NATIV64_KBM`).
-    kbm: bool,
-    /// Mouse look is possible (both pointer protocols bound and a pointer held).
-    mouse_look: bool,
-    pressed: Vec<u32>,
-    /// Mouse buttons held while captured.
-    mouse: Vec<u32>,
-    /// The compositor has locked the pointer for us.
-    captured: bool,
-    /// The PC key map (`NATIV64_CONTROLS=pc`), with the fallback only.
-    pc: Option<&'static gameinput::bindings::PcControls>,
-    /// The window has the keyboard.
-    focused: bool,
-    /// Darner's mode: the player has not let the mouse go with F10 since the last capture.
-    resume: bool,
-}
-
-impl Input {
-    fn new(kbm: bool) -> Input {
-        Input {
-            kbm,
-            // Darner's mode takes the mouse without a click
-            resume: true,
-            ..Input::default()
-        }
-    }
-
-    /// With the PC key map (when the fallback is on).
-    fn with_pc(mut self, pc: Option<&'static gameinput::bindings::PcControls>) -> Input {
-        if self.kbm {
-            self.pc = pc;
-        } else if pc.is_some() {
-            eprintln!("nativ64-gpu: wayland: NATIV64_KBM=0: the PC key map (NATIV64_CONTROLS) is not used");
-        }
-        self
-    }
-
-    fn buttons(&self) -> u32 {
-        if let Some(pc) = self.pc {
-            return pc.mask(&self.pressed, &self.mouse);
-        }
-        let middle = self.mouse.contains(&BTN_MIDDLE) && self.kbm;
-        keys_mask(&self.pressed, self.kbm) | if middle { gameinput::RIGHT_THUMB } else { 0 }
-    }
-
-    fn axes(&self) -> gameinput::KeyAxes {
-        match self.pc {
-            Some(pc) => pc.axes(&self.pressed, &self.mouse),
-            None if self.kbm => key_axes(&self.pressed, &self.mouse),
-            None => gameinput::KeyAxes::default(),
-        }
-    }
-
-    /// Wheel notches (positive away from the player): taken only while captured, with the PC
-    /// map.
-    fn wheel(&self, notches: i32) -> bool {
-        self.captured && self.pc.is_some() && notches != 0
-    }
-
-    fn key(&mut self, code: u32, down: bool) -> Want {
-        if self.kbm && code == KEY_F10 {
-            // also drops a lock asked for and not active yet
-            return if down {
-                self.resume = false;
-                Want::Release("F10")
-            } else {
-                Want::Nothing
-            };
-        }
-        if down && self.captured && gameinput::mnk::enabled() {
-            match code {
-                gameinput::mnk::KEY_SENS_DOWN => _ = gameinput::mnk::adjust_sensitivity(1.0 / 1.15),
-                gameinput::mnk::KEY_SENS_UP => _ = gameinput::mnk::adjust_sensitivity(1.15),
-                _ => {}
-            }
-        }
-        if apply_key(&mut self.pressed, code, down) {
-            Want::Publish
-        } else {
-            Want::Nothing
-        }
-    }
-
-    /// The keyboard left the window: every key is up and the capture (or a lock asked for)
-    /// ends.
-    fn keyboard_left(&mut self) -> Want {
-        self.pressed.clear();
-        if self.kbm {
-            Want::Release("focus lost")
-        } else {
-            Want::Publish
-        }
-    }
-
-    /// A mouse button: while captured it is held; otherwise a left click asks for the capture
-    /// (that click and its release press nothing).
-    fn button(&mut self, code: u32, down: bool) -> Want {
-        if !self.kbm || !self.mouse_look {
-            return Want::Nothing;
-        }
-        if !self.captured {
-            return if down && code == BTN_LEFT {
-                self.resume = true;
-                Want::Capture
-            } else {
-                Want::Nothing
-            };
-        }
-        let side = self.pc.is_some() && matches!(code, BTN_SIDE | BTN_EXTRA);
-        if (side || matches!(code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE))
-            && apply_key(&mut self.mouse, code, down)
-        {
-            Want::Publish
-        } else {
-            Want::Nothing
-        }
-    }
-
-    /// The capture started or ended; an end lets go of the mouse buttons.
-    fn set_captured(&mut self, on: bool) {
-        self.captured = on;
-        if !on {
-            self.mouse.clear();
-        }
-    }
-}
-
-/// Press or release `code` in the set; true when the set changed (repeats change nothing).
-fn apply_key(pressed: &mut Vec<u32>, code: u32, down: bool) -> bool {
-    match (pressed.iter().position(|&c| c == code), down) {
-        (None, true) => {
-            pressed.push(code);
-            true
-        }
-        (Some(i), false) => {
-            pressed.swap_remove(i);
-            true
-        }
-        _ => false,
-    }
 }
 
 // ---- Wayland state ----
@@ -869,7 +398,7 @@ struct Content {
     /// Size of the buffers presented to `surface`, once told.
     source: Option<(u32, u32)>,
     /// The last layout applied (client size, fit rectangle), to log changes once.
-    shown: Option<((i32, i32), Option<(u32, u32, u32, u32)>)>,
+    shown: Option<ShownFit>,
 }
 
 /// Lays out `win`'s content (if it has one) for its client size and commits the toplevel.
@@ -894,8 +423,11 @@ fn layout(hwnd: usize, win: &mut Win) {
         c.viewport.set_destination(fw as i32, fh as i32);
     }
     win.surface.commit();
-    if c.shown != Some(((w, h), fit)) {
-        c.shown = Some(((w, h), fit));
+    if remember_fit(&mut c.shown, ((w, h), fit), || {
+        if gameinput::mnk::enabled() {
+            ui::cancel();
+        }
+    }) {
         match (c.source, fit) {
             (Some((sw, sh)), Some((x, y, fw, fh))) => eprintln!(
                 "nativ64-gpu: wayland: window {hwnd:#x} is {w}x{h}; content {sw}x{sh} shown at ({x},{y}) {fw}x{fh}"
@@ -907,6 +439,16 @@ fn layout(hwnd: usize, win: &mut Win) {
 
 /// The black backdrop: one opaque black ARGB pixel in shared memory.
 fn black_buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>) -> Option<wl_buffer::WlBuffer> {
+    pixel_buffer(shm, qh, 1, 1, &[0, 0, 0, 0xff])
+}
+
+fn pixel_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    w: i32,
+    h: i32,
+    pixels: &[u8],
+) -> Option<wl_buffer::WlBuffer> {
     use std::io::Write;
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     // SAFETY: plain syscall with a NUL-terminated name.
@@ -917,10 +459,10 @@ fn black_buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>) -> Option<wl_buffe
     // SAFETY: a descriptor we just made and own.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     std::fs::File::from(fd.try_clone().ok()?)
-        .write_all(&[0, 0, 0, 0xff])
+        .write_all(pixels)
         .ok()?;
-    let pool = shm.create_pool(fd.as_fd(), 4, qh, ());
-    let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, qh, ());
+    let pool = shm.create_pool(fd.as_fd(), w * h * 4, qh, ());
+    let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
     pool.destroy();
     Some(buffer)
 }
@@ -1018,9 +560,11 @@ struct State {
     idle_mgr: Option<ZwpIdleInhibitManagerV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     input: Input,
-    /// Mouse look (`NATIV64_KBM`): both managers, else neither and no pointer is made.
+    /// Mouse look (`NATIV64_KBM`): both managers, independent of absolute UI input.
     look: Option<(ZwpRelativePointerManagerV1, ZwpPointerConstraintsV1)>,
     pointer: Option<Pointer>,
+    arrow: Option<(wl_surface::WlSurface, wl_buffer::WlBuffer)>,
+    key_surface: Option<wl_surface::WlSurface>,
     wins: HashMap<usize, Win>,
     out: Vec<Msg>,
     /// Without bounds: the smallest output's logical size less a title bar (content windows
@@ -1110,6 +654,8 @@ impl WaylandBackend {
             input: Input::new(kbm_enabled()).with_pc(gameinput::bindings::pc()),
             look: None,
             pointer: None,
+            arrow: None,
+            key_surface: None,
             wins: HashMap::new(),
             out: Vec::new(),
             limit: None,
@@ -1122,6 +668,30 @@ impl WaylandBackend {
             return false;
         }
         if state.input.kbm {
+            if gameinput::mnk::enabled() {
+                // A wl_pointer cursor surface: no swap chain, lock or relative extension.
+                state.arrow = (|| {
+                    let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).ok()?;
+                    let mut pixels = Vec::new();
+                    for y in 0..22 {
+                        for x in 0..16 {
+                            let edge = (x == 0 || x == y || y == 15) && x <= y && y <= 15;
+                            let body = x <= y && y < 16 || (5..9).contains(&x) && y >= 12 && y < 21;
+                            pixels.extend_from_slice(if edge {
+                                &[0, 0, 0, 255]
+                            } else if body {
+                                &[255; 4]
+                            } else {
+                                &[0; 4]
+                            });
+                        }
+                    }
+                    Some((
+                        state.compositor.as_ref()?.create_surface(&qh, ()),
+                        pixel_buffer(&shm, &qh, 16, 22, &pixels)?,
+                    ))
+                })();
+            }
             let rel = globals.bind::<ZwpRelativePointerManagerV1, _, _>(&qh, 1..=1, ());
             let lock = globals.bind::<ZwpPointerConstraintsV1, _, _>(&qh, 1..=1, ());
             match (rel, lock) {
@@ -1286,9 +856,12 @@ impl WindowBackend for WaylandBackend {
             return;
         };
         if let Some(w) = live.state.wins.remove(&hwnd) {
-            if live.state.pointer.as_ref().is_some_and(|p| {
-                p.lock.is_some() && p.surface.as_ref() == Some(&w.surface)
-            }) {
+            if live
+                .state
+                .pointer
+                .as_ref()
+                .is_some_and(|p| p.lock.is_some() && p.surface.as_ref() == Some(&w.surface))
+            {
                 live.state.end_capture("window destroyed");
             }
             if let Some(c) = &w.content {
@@ -1700,24 +1273,69 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 /// and the lock while one is asked for or active.
 struct Pointer {
     pointer: wl_pointer::WlPointer,
-    relative: ZwpRelativePointerV1,
+    relative: Option<ZwpRelativePointerV1>,
+    serial: u32,
+    xy: [f64; 2],
+    shown: bool,
+    scroll: ScrollFrame,
+    session: Option<ui::Session>,
     surface: Option<wl_surface::WlSurface>,
     lock: Option<ZwpLockedPointerV1>,
 }
 
 impl State {
-    fn publish_keys(&self) {
-        gameinput::set_keys_held(&self.input.pressed, &self.input.mouse);
-        gameinput::set_keyboard_buttons(self.input.buttons());
-        if self.input.kbm {
-            gameinput::set_keyboard_axes(self.input.axes());
+    fn update_ui(&mut self) -> Option<ui::Session> {
+        let p = self.pointer.as_mut()?;
+        let session = if p.surface.is_some()
+            && self.key_surface == p.surface
+            && self
+                .input
+                .ui_route(p.lock.is_some(), gameinput::mnk::enabled())
+        {
+            ui::session()
+        } else {
+            None
+        };
+        if session != p.session {
+            p.scroll = ScrollFrame::default();
+            p.session = session;
+        }
+        if session.is_some() && !p.shown {
+            if let Some((surface, buffer)) = &self.arrow {
+                p.pointer.set_cursor(p.serial, Some(surface), 0, 0);
+                surface.attach(Some(buffer), 0, 0);
+                surface.damage(0, 0, 16, 22);
+                surface.commit();
+                p.shown = true;
+            }
+        } else if session.is_none() && p.shown && p.lock.is_some() {
+            p.pointer.set_cursor(p.serial, None, 0, 0);
+            p.shown = false;
+        }
+        session
+    }
+    fn scroll_frame(&mut self, key: ui::Session) -> Option<&mut ScrollFrame> {
+        let pos = self.pointer_position();
+        self.pointer.as_mut()?.scroll.start_axis(key, pos)
+    }
+    fn pointer_position(&self) -> Option<ui::Position> {
+        let p = self.pointer.as_ref()?;
+        let surface = p.surface.as_ref()?;
+        let c = self.wins.values().find(|w| &w.surface == surface)?.content.as_ref()?;
+        fitted(p.xy, c.shown?.1?, c.source?)
+    }
+    fn report_motion(&mut self, key: ui::Session) {
+        let pos = self.pointer_position();
+        ui::motion(key, pos);
+        if let Some(p) = self.pointer.as_mut() {
+            p.scroll.observe_pointer(key, pos);
         }
     }
 
     fn act(&mut self, want: Want, qh: &QueueHandle<Self>) {
         match want {
             Want::Nothing => {}
-            Want::Publish => self.publish_keys(),
+            Want::Publish => self.input.publish_keys(),
             Want::Capture if gameinput::mnk::enabled() && gameinput::mnk::in_menu() => {}
             Want::Capture => self.start_capture(qh),
             Want::Release(why) => self.end_capture(why),
@@ -1749,7 +1367,7 @@ impl State {
     /// everything, the cursor is free again. Publishes the buttons and axes in any case.
     fn end_capture(&mut self, why: &str) {
         let Some(lock) = self.pointer.as_mut().and_then(|p| p.lock.take()) else {
-            self.publish_keys();
+            self.input.publish_keys();
             return;
         };
         lock.destroy();
@@ -1757,12 +1375,13 @@ impl State {
             self.input.set_captured(false);
             gameinput::set_mouse_captured(false, why);
         }
-        self.publish_keys();
+        self.input.publish_keys();
     }
 
     /// Darner's mode: lets the mouse go while the title shows a menu, and takes it back when
     /// it is over (see the module's notes). Called at every `poll_events`.
     fn follow_title(&mut self, qh: &QueueHandle<Self>) {
+        self.update_ui();
         if !gameinput::mnk::enabled() || !self.input.kbm || !self.input.mouse_look {
             return;
         }
@@ -1778,9 +1397,14 @@ impl State {
 
     /// The seat lost its pointer, or the backend gives it up.
     fn drop_pointer(&mut self) {
+        if gameinput::mnk::enabled() {
+            ui::cancel();
+        }
         self.end_capture("pointer gone");
         if let Some(p) = self.pointer.take() {
-            p.relative.destroy();
+            if let Some(relative) = p.relative {
+                relative.destroy();
+            }
             if p.pointer.version() >= 3 {
                 p.pointer.release();
             }
@@ -1814,25 +1438,37 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                         k.release();
                     }
                 }
+                st.key_surface = None;
+                st.input.focused = false;
+                if gameinput::mnk::enabled() {
+                    ui::cancel();
+                }
                 let want = st.input.keyboard_left();
                 st.act(want, qh);
                 super::key_event(super::KeyEvent::Focus(false));
             }
             _ => {}
         }
-        // Mouse look only: without it no pointer object is made at all.
+        // Absolute UI needs only the seat pointer.
         let pointer = caps.contains(wl_seat::Capability::Pointer);
         match (pointer, st.pointer.is_some(), &st.look) {
-            (true, false, Some((relative, _))) => {
+            (true, false, look) if look.is_some() || st.input.kbm && gameinput::mnk::enabled() => {
                 let p = seat.get_pointer(qh, ());
-                let relative = relative.get_relative_pointer(&p, qh, ());
+                let relative = look
+                    .as_ref()
+                    .map(|(r, _)| r.get_relative_pointer(&p, qh, ()));
                 st.pointer = Some(Pointer {
                     pointer: p,
                     relative,
+                    serial: 0,
+                    xy: [0.; 2],
+                    shown: false,
+                    scroll: Default::default(),
+                    session: None,
                     surface: None,
                     lock: None,
                 });
-                st.input.mouse_look = true;
+                st.input.mouse_look = look.is_some();
             }
             (false, true, _) => st.drop_pointer(),
             _ => {}
@@ -1852,7 +1488,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         match event {
             // The keymap fd is dropped (closed) with the event: raw evdev codes are used.
             wl_keyboard::Event::Keymap { .. } => {}
-            wl_keyboard::Event::Enter { keys, .. } => {
+            wl_keyboard::Event::Enter { keys, surface, .. } => {
+                st.key_surface = Some(surface);
                 st.input.pressed.clear();
                 st.input.focused = true;
                 super::key_event(super::KeyEvent::Focus(true));
@@ -1861,10 +1498,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     apply_key(&mut st.input.pressed, code, true);
                     super::key_event(super::KeyEvent::Held(code));
                 }
-                st.publish_keys();
+                st.input.publish_keys();
             }
             wl_keyboard::Event::Leave { .. } => {
                 st.input.focused = false;
+                st.key_surface = None;
+                st.input.focused = false;
+                if gameinput::mnk::enabled() {
+                    ui::cancel();
+                }
                 let want = st.input.keyboard_left();
                 st.act(want, qh);
                 super::key_event(super::KeyEvent::Focus(false));
@@ -1895,35 +1537,101 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { surface, .. } => {
+            wl_pointer::Event::Enter {
+                surface,
+                serial,
+                surface_x,
+                surface_y,
+            } => {
                 if let Some(p) = st.pointer.as_mut() {
+                    p.serial = serial;
+                    p.xy = [surface_x, surface_y];
+                    p.shown = false;
                     p.surface = Some(surface);
+                }
+                if let Some(key) = st.update_ui() {
+                    st.report_motion(key);
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some(p) = st.pointer.as_mut() {
+                    p.xy = [surface_x, surface_y];
+                }
+                if let Some(key) = st.update_ui() {
+                    st.report_motion(key);
                 }
             }
             wl_pointer::Event::Leave { .. } => {
                 if let Some(p) = st.pointer.as_mut() {
+                    if p.session.take().is_some() {
+                        ui::cancel();
+                    }
+                    p.shown = false;
+                    p.scroll = Default::default();
                     p.surface = None;
                 }
             }
             wl_pointer::Event::Button { button, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                if let Some(key) = st.update_ui() {
+                    st.report_motion(key);
+                    st.input.swallow(button, down);
+                    ui::button(key, button, down);
+                    return;
+                }
+                if gameinput::mnk::enabled() && gameinput::mnk::in_menu() {
+                    st.input.swallow(button, down);
+                    return;
+                }
                 let want = st.input.button(button, down);
                 st.act(want, qh);
             }
             // The wheel (PC map, captured): notches from `axis_discrete` where the pointer
             // sends it (version 5), else one per `axis` event. Wayland's positive is toward
             // the player.
-            wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), discrete }
-                if st.input.wheel(-discrete) =>
-            {
-                gameinput::add_wheel(-discrete)
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                discrete,
+            } => {
+                if let Some(key) = st.update_ui() {
+                    if let Some(f) = st.scroll_frame(key) {
+                        let n = f.discrete.unwrap_or(0);
+                        f.discrete = Some(n.saturating_add(discrete));
+                    }
+                } else if st.input.wheel(discrete.saturating_neg()) {
+                    gameinput::add_wheel(discrete.saturating_neg());
+                }
             }
-            wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. }
-                if pointer.version() < 5 =>
-            {
-                let notch = if value > 0.0 { -1 } else if value < 0.0 { 1 } else { 0 };
-                if st.input.wheel(notch) {
-                    gameinput::add_wheel(notch);
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => {
+                if let Some(key) = st.update_ui() {
+                    let Some(f) = st.scroll_frame(key) else {
+                        return;
+                    };
+                    f.value += value;
+                    if pointer.version() < 5 {
+                        f.deliver(key);
+                    }
+                } else if pointer.version() < 5 {
+                    let n = -value.signum() as i32;
+                    if value != 0. && st.input.wheel(n) {
+                        gameinput::add_wheel(n);
+                    }
+                }
+            }
+            wl_pointer::Event::Frame => {
+                if let Some(key) = st.update_ui() {
+                    let pos = st.pointer_position();
+                    if let Some(p) = st.pointer.as_mut() {
+                        p.scroll.end_frame(key, pos);
+                    }
                 }
             }
             _ => {}
@@ -2028,7 +1736,8 @@ impl Dispatch<XdgSurface, usize> for State {
                 };
                 if let Some((m, new)) = size_msg(hwnd, win.size, hint, maximized) {
                     win.size = new;
-                    st.out.extend(size_for_title(hwnd, m, new, win.content.is_some()));
+                    st.out
+                        .extend(size_for_title(hwnd, m, new, win.content.is_some()));
                 }
                 // who resized the window: once per change, at the end of an interactive resize
                 if win.size != win.logged && !win.pending_states.contains("resizing") {
@@ -2070,7 +1779,8 @@ impl Dispatch<XdgToplevel, usize> for State {
                     let (active, maximized) = decode_states(&states);
                     win.pending = Some(((width, height), active, maximized));
                     win.pending_fixed = fixed_size(&states);
-                    win.pending_states = state_names(&states);                }
+                    win.pending_states = state_names(&states);
+                }
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 if let Some(win) = st.wins.get_mut(&hwnd) {
@@ -2112,8 +1822,14 @@ mod tests {
     fn a_typed_size_makes_a_window_of_that_size() {
         let max = Mode::Maximized;
         assert_eq!(mode_with_size(max, None), (max, None));
-        assert_eq!(mode_with_size(Mode::Fullscreen, Some(" ")), (Mode::Fullscreen, None));
-        assert_eq!(mode_with_size(max, Some("1920x1080")), (Mode::Windowed(Some((1920, 1080))), None));
+        assert_eq!(
+            mode_with_size(Mode::Fullscreen, Some(" ")),
+            (Mode::Fullscreen, None)
+        );
+        assert_eq!(
+            mode_with_size(max, Some("1920x1080")),
+            (Mode::Windowed(Some((1920, 1080))), None)
+        );
         assert_eq!(
             mode_with_size(Mode::Fullscreen, Some(" 3000X1300 ")),
             (Mode::Windowed(Some((3000, 1300))), None)
@@ -2131,7 +1847,10 @@ mod tests {
         assert_eq!(parse_told(None), (Told::Window, None));
         assert_eq!(parse_told(Some("window")), (Told::Window, None));
         assert_eq!(parse_told(Some(" own ")), (Told::Own, None));
-        assert_eq!(parse_told(Some("3440x1412")), (Told::Size(3440, 1412), None));
+        assert_eq!(
+            parse_told(Some("3440x1412")),
+            (Told::Size(3440, 1412), None)
+        );
         let (told, complaint) = parse_told(Some("1"));
         assert_eq!(told, Told::Window);
         assert_eq!(
@@ -2146,7 +1865,10 @@ mod tests {
         // the title's own window: nothing, or the size named
         assert_eq!(passed_on(m, true, Told::Own), None);
         let other = passed_on(m, true, Told::Size(3440, 1412)).unwrap();
-        assert_eq!((other.hwnd, other.message, other.wparam), (7, WM_SIZE, SIZE_MAXIMIZED));
+        assert_eq!(
+            (other.hwnd, other.message, other.wparam),
+            (7, WM_SIZE, SIZE_MAXIMIZED)
+        );
         assert_eq!(other.lparam, 3440 | (1412 << 16));
     }
 
@@ -2274,7 +1996,10 @@ mod tests {
         assert_eq!(shown_title(Some(" nativ64 "), "Own"), "nativ64");
         assert_eq!(shown_icon(None), None);
         assert_eq!(shown_icon(Some("")), None);
-        assert_eq!(shown_icon(Some("applications-games")).as_deref(), Some("applications-games"));
+        assert_eq!(
+            shown_icon(Some("applications-games")).as_deref(),
+            Some("applications-games")
+        );
     }
 
     #[test]
@@ -2398,16 +2123,34 @@ mod tests {
         ];
         for (code, bit) in cases {
             assert_eq!(key_button(code, false), bit, "code {code}");
-            assert_eq!(key_button(code, true), bit, "code {code} with keyboard/mouse");
+            assert_eq!(
+                key_button(code, true),
+                bit,
+                "code {code} with keyboard/mouse"
+            );
         }
         // The fallback adds the stick clicks only, and only when on.
         assert_eq!(key_button(KEY_LEFTSHIFT, true), LEFT_THUMB);
         assert_eq!(key_button(KEY_C, true), RIGHT_THUMB);
-        for code in [KEY_LEFTSHIFT, KEY_C, KEY_W, KEY_A, KEY_S, KEY_D, KEY_R, KEY_F, KEY_F10] {
+        for code in [
+            KEY_LEFTSHIFT,
+            KEY_C,
+            KEY_W,
+            KEY_A,
+            KEY_S,
+            KEY_D,
+            KEY_R,
+            KEY_F,
+            KEY_F10,
+        ] {
             assert_eq!(key_button(code, false), 0, "code {code}");
         }
         for code in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_R, KEY_F, KEY_F10] {
-            assert_eq!(key_button(code, true), 0, "code {code} is an axis or the release key");
+            assert_eq!(
+                key_button(code, true),
+                0,
+                "code {code} is an axis or the release key"
+            );
         }
     }
 
@@ -2457,7 +2200,9 @@ mod tests {
                     C::LeftStickDown => axes.left_y == -1.0,
                     C::LeftStickLeft => axes.left_x == -1.0,
                     C::LeftStickRight => axes.left_x == 1.0,
-                    _ => gameinput::pad::BUTTON_CONTROLS.iter().any(|&(b, c)| c == control && b == bit),
+                    _ => gameinput::pad::BUTTON_CONTROLS
+                        .iter()
+                        .any(|&(b, c)| c == control && b == bit),
                 };
                 assert!(found, "{control:?} key {key}");
             }
@@ -2485,7 +2230,8 @@ mod tests {
     #[test]
     fn the_pc_map_replaces_the_keys_and_adds_side_buttons_and_the_wheel() {
         use gameinput::bindings::PcControls;
-        let pc: &'static PcControls = Box::leak(Box::new(PcControls::from_ini(&Default::default()).0));
+        let pc: &'static PcControls =
+            Box::leak(Box::new(PcControls::from_ini(&Default::default()).0));
         let mut i = Input::new(true).with_pc(Some(pc));
         i.mouse_look = true;
         assert_eq!(i.key(57, true), Want::Publish);
@@ -2503,7 +2249,10 @@ mod tests {
         i.set_captured(true);
         assert_eq!(i.button(BTN_SIDE, true), Want::Publish);
         assert_eq!(i.button(BTN_EXTRA, true), Want::Publish);
-        assert_eq!(i.buttons(), gameinput::LEFT_SHOULDER | gameinput::RIGHT_SHOULDER);
+        assert_eq!(
+            i.buttons(),
+            gameinput::LEFT_SHOULDER | gameinput::RIGHT_SHOULDER
+        );
         assert_eq!(i.button(BTN_LEFT, true), Want::Publish);
         assert_eq!(i.axes().right_trigger, 1.0);
         assert!(i.wheel(-1) && !i.wheel(0));
@@ -2518,6 +2267,109 @@ mod tests {
         assert!(!classic.wheel(1));
         let off = Input::new(false).with_pc(Some(pc));
         assert!(off.pc.is_none());
+    }
+
+    #[test]
+    fn darner_side_button_events_reach_the_bound_pad_buttons() {
+        use gameinput::{bindings::virtual_key, mnk, pad::PadControl};
+        use std::{ffi::c_void, ptr::null_mut};
+
+        // The active map is process-wide. Don't enable it for other tests or open a device.
+        const CHILD: &str = "NATIV64_TEST_DARNER_BUTTONS";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("NATIV64_PAD", "off")
+                .env("NATIV64_KBM", "1")
+                .env_remove("NATIV64_CONTROLS")
+                .env_remove("NATIV64_CONTROLS_INI")
+                .env_remove("NATIV64_INPUT_SCRIPT")
+                .env_remove("NATIV64_INPUT_SOCKET")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        assert!(mnk::enable(mnk::Config {
+            bindings: "X=Mouse4\nY=Mouse5".into(),
+            bindings_only: true,
+            ..Default::default()
+        }));
+        let mut i = Input::new(false);
+        i.mouse_look = true;
+        i.set_captured(true);
+        assert_eq!(i.button(BTN_SIDE, true), Want::Nothing, "KBM off");
+        i.kbm = true;
+        i.set_captured(false);
+        assert_eq!(i.button(BTN_SIDE, true), Want::Nothing, "not captured");
+        i.set_captured(true);
+        gameinput::set_mouse_captured(true, "test");
+        let mut pad = null_mut();
+        // Read through the title's GameInput ABI, without connecting a physical pad.
+        unsafe {
+            unsafe fn method<F: Copy>(obj: *mut c_void, slot: usize) -> F {
+                let table = *(obj as *const *const *const ());
+                std::mem::transmute_copy(&*table.add(slot))
+            }
+            assert_eq!(gameinput::GameInputCreate(&mut pad), 0);
+            let poll: unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32 = method(pad.cast(), 4);
+            for (code, bit, control, label_key) in [
+                (BTN_SIDE, gameinput::X, PadControl::X, 5),
+                (BTN_EXTRA, gameinput::Y, PadControl::Y, 6),
+            ] {
+                let (_, keys) = gameinput::pad::prompt_keys()
+                    .into_iter()
+                    .find(|(c, _)| *c == control)
+                    .unwrap();
+                assert_eq!(
+                    keys.into_iter().filter_map(virtual_key).collect::<Vec<_>>(),
+                    [label_key]
+                );
+                for down in [true, false] {
+                    assert_eq!(i.button(code, down), Want::Publish);
+                    i.publish_keys();
+                    mnk::camera_pull(
+                        mnk::Title::Playing {
+                            seat: mnk::Seat::None,
+                            wheel: false,
+                        },
+                        0,
+                    );
+                    let mut reading = null_mut();
+                    assert_eq!(
+                        poll(
+                            pad.cast(),
+                            gameinput::KIND_GAMEPAD,
+                            null_mut(),
+                            &mut reading
+                        ),
+                        0
+                    );
+                    // GameInputGamepadState: a u32 button mask followed by six floats.
+                    let mut state = [0u32; 7];
+                    let get: unsafe extern "win64" fn(*mut c_void, *mut u32) -> bool =
+                        method(reading, 22);
+                    assert!(get(reading, state.as_mut_ptr()));
+                    assert_eq!(state[0], if down { bit } else { 0 });
+                    method::<unsafe extern "win64" fn(*mut c_void) -> u32>(reading, 2)(reading);
+                }
+            }
+            method::<unsafe extern "win64" fn(*mut c_void) -> u32>(pad.cast(), 2)(pad.cast());
+        }
     }
 
     #[test]
@@ -2544,7 +2396,10 @@ mod tests {
         // the arrows stay the dpad and move no stick
         let mut i = Input::new(true);
         i.key(103, true);
-        assert_eq!((i.buttons(), i.axes()), (gameinput::UP, axes(0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(
+            (i.buttons(), i.axes()),
+            (gameinput::UP, axes(0.0, 0.0, 0.0, 0.0))
+        );
     }
 
     #[test]
@@ -2566,7 +2421,10 @@ mod tests {
         assert_eq!(i.button(BTN_LEFT, false), Want::Nothing);
         assert_eq!(i.button(BTN_RIGHT, true), Want::Nothing);
         assert_eq!(i.button(BTN_MIDDLE, true), Want::Nothing);
-        assert_eq!((i.buttons(), i.axes()), (LEFT_THUMB, axes(0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(
+            (i.buttons(), i.axes()),
+            (LEFT_THUMB, axes(0.0, 0.0, 0.0, 0.0))
+        );
         // captured: left / right = right / left trigger, middle = right stick click
         i.set_captured(true);
         assert_eq!(i.button(BTN_LEFT, true), Want::Publish);
@@ -2582,7 +2440,10 @@ mod tests {
         assert_eq!(i.key(KEY_F10, true), Want::Release("F10"));
         assert_eq!(i.key(KEY_F10, false), Want::Nothing);
         i.set_captured(false);
-        assert_eq!((i.buttons(), i.axes()), (LEFT_THUMB, axes(0.0, 0.0, 0.0, 0.0)));
+        assert_eq!(
+            (i.buttons(), i.axes()),
+            (LEFT_THUMB, axes(0.0, 0.0, 0.0, 0.0))
+        );
         // without mouse look (protocols missing) a click asks for nothing
         let mut no_look = Input::new(true);
         assert_eq!(no_look.button(BTN_LEFT, true), Want::Nothing);
@@ -2618,7 +2479,11 @@ mod tests {
         }
         assert_eq!(off.buttons(), LEFT_SHOULDER);
         assert_eq!(off.axes(), gameinput::KeyAxes::default());
-        assert_eq!(off.key(KEY_F10, true), Want::Publish, "F10 is an ordinary key");
+        assert_eq!(
+            off.key(KEY_F10, true),
+            Want::Publish,
+            "F10 is an ordinary key"
+        );
         assert_eq!(off.button(BTN_LEFT, true), Want::Nothing);
         assert_eq!(off.keyboard_left(), Want::Publish);
         assert_eq!(off.buttons(), 0);
@@ -2626,7 +2491,11 @@ mod tests {
         for code in 0..600 {
             assert_eq!(keys_mask(&[code], false), key_button(code, false));
             if ![KEY_LEFTSHIFT, KEY_C].contains(&code) {
-                assert_eq!(key_button(code, true), key_button(code, false), "code {code}");
+                assert_eq!(
+                    key_button(code, true),
+                    key_button(code, false),
+                    "code {code}"
+                );
             }
         }
     }
@@ -2704,5 +2573,181 @@ mod tests {
         b.on_show(0x10000, false);
         b.on_destroy(0x10000);
         assert!(b.surface(0x10000).is_none());
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    #[test]
+    fn wheel_only_on_fresh_menu_does_not_report_hover() {
+        ui::confirm(ui::Mode::Menu, 11);
+        ui::confirm(ui::Mode::Menu, 22);
+        let key = ui::session().unwrap();
+        let pos = fitted([50., 50.], (0, 0, 100, 100), (100, 100));
+        let mut f = ScrollFrame::default();
+        f.start_axis(key, pos).unwrap().discrete = Some(1);
+        f.end_frame(key, pos);
+        assert!(ui::take(ui::Mode::Menu, 22).is_none(), "axis scheduled a hover");
+        assert!(ui::service_wheel(ui::Mode::Menu, 22, |_| Some([0., 0., 100., 100.]), |w, _| w.steps == -1));
+    }
+    #[test]
+    fn fitted_pointer_rejects_bars_without_rounding() {
+        let fit = (440, 0, 2560, 1440);
+        let out = (3840, 2160);
+        assert!(fitted([439.99, 500.], fit, out).is_none());
+        assert!(fitted([3000., 500.], fit, out).is_none());
+        let p = fitted([1720.5, 720.], fit, out).unwrap();
+        assert_eq!(p.norm, [1280.5 / 2560., 0.5]);
+        assert_eq!(p.client, [1720.5, 720.]);
+    }
+    #[test]
+    fn a_ui_button_never_becomes_a_capture_or_shot() {
+        let mut i = Input::new(true);
+        i.focused = true;
+        i.mouse_look = true;
+        assert!(i.ui_route(false, true));
+        assert!(!i.ui_route(true, true));
+        i.focused = false;
+        assert!(!i.ui_route(false, true));
+        i.focused = true;
+        i.swallow(BTN_LEFT, true);
+        i.set_captured(true);
+        assert_eq!(i.button(BTN_LEFT, true), Want::Nothing);
+        assert_eq!(i.button(BTN_LEFT, false), Want::Nothing);
+        assert!(i.mouse.is_empty());
+        assert_eq!(i.button(BTN_LEFT, true), Want::Publish);
+    }
+    #[test]
+    fn rejected_axis_frame_leaves_no_fraction_for_the_stage() {
+        let mut f = ScrollFrame::default();
+        let inside = fitted([50., 50.], (0, 0, 100, 100), (100, 100));
+        let mut feed = |pos: Option<ui::Position>, value| {
+            f.observe(pos.map(|p| (p, Some([0., 0., 100., 100.]))))
+                .map_or(0, |_| {
+                    f.value += value;
+                    f.finish()
+                })
+        };
+        assert_eq!(feed(None, 9.), 0);
+        assert_eq!(feed(inside, 1.), 0);
+        assert_eq!(feed(inside, 9.), -1);
+    }
+    #[test]
+    fn in_stage_motion_preserves_fractions_but_bars_and_fit_changes_drop_them() {
+        let p = |x| fitted([x, 50.], (0, 0, 100, 100), (100, 100)).unwrap();
+        let root = Some([0., 0., 100., 100.]);
+        let mut f = ScrollFrame::default();
+        let mut total = 0;
+        for i in 0..10 {
+            let point = p(40. + f64::from(i));
+            f.pivot = f.observe(Some((point, root)));
+            f.value += 2.;
+            f.observe(Some((p(80.), root))); // Motion before wl_pointer.frame
+            assert_eq!(f.pivot, Some(point));
+            total += f.finish();
+        }
+        assert_eq!(total, -2);
+        for boundary in [None, Some((p(50.), Some([0., 0., 80., 100.])))] {
+            f.observe(None);
+            f.observe(Some((p(50.), root)));
+            f.value = 9.;
+            assert_eq!(f.finish(), 0);
+            f.observe(boundary);
+            f.observe(Some((p(60.), root)));
+            f.value = 1.;
+            assert_eq!(f.finish(), 0);
+        }
+    }
+    #[test]
+    fn provisional_notch_uses_axis_pixel_not_later_motion() {
+        let p = |x| fitted([x, 50.], (0, 0, 100, 100), (100, 100)).unwrap();
+        for (x, expected) in [(49., -1), (24., 0)] {
+            let mut f = ScrollFrame::default();
+            f.observe(Some((p(x), None)));
+            f.axis(p(x));
+            f.discrete = Some(1);
+            f.observe(Some((p(x + 1.), None)));
+            assert_eq!(f.pivot, Some(p(x)));
+            f.observe(Some((p(x + 1.), Some([0., 0., 50., 100.]))));
+            assert_eq!(f.finish(), expected);
+        }
+    }
+    #[test]
+    fn provisional_axis_after_handback_keeps_only_an_in_stage_fraction() {
+        let mut f = ScrollFrame::default();
+        let p = |x| fitted([x, 50.], (0, 0, 200, 100), (200, 100)).unwrap();
+        for (x, n) in [(100., -1), (0., 0)] {
+            f.observe(None);
+            let at = p(x);
+            assert_eq!(f.observe(Some((at, None))), Some(at));
+            f.axis(at);
+            f.value = 9.;
+            assert_eq!(f.finish(), 0);
+            f.pivot.take(); // frame delivered, fraction still provisional
+            f.observe(Some((p(100.), Some([0., 0., 100., 100.]))));
+            f.value = 1.;
+            assert_eq!(f.finish(), n);
+        }
+    }
+    #[test]
+    fn scroll_frame_prefers_discrete_without_leaking_fraction() {
+        let mut f = ScrollFrame::default();
+        f.value = 16.;
+        f.discrete = Some(1);
+        assert_eq!(f.finish(), -1);
+        f.value = 5.;
+        assert_eq!(f.finish(), 0);
+        f.value = 5.;
+        assert_eq!(f.finish(), -1);
+    }
+}
+
+#[cfg(test)]
+mod layout_epoch_tests {
+    use super::*;
+    #[test]
+    fn only_a_replacement_fit_invalidates_an_inflight_pointer() {
+        let a = ((3440, 1440), Some((440, 0, 2560, 1440)));
+        let b = ((3440, 1440), Some((0, 0, 3440, 1440)));
+        let mut shown = None;
+        let mut revoked = 0;
+        assert!(remember_fit(&mut shown, a, || revoked += 1));
+        assert!(!remember_fit(&mut shown, a, || revoked += 1));
+        assert_eq!(revoked, 0);
+        assert!(remember_fit(&mut shown, b, || revoked += 1));
+        assert_eq!(revoked, 1);
+    }
+}
+
+#[cfg(test)]
+mod parity {
+    use super::*;
+
+    #[test]
+    fn odd_fit_and_fractional_pointer_trace() {
+        let fit = aspect_fit(16, 9, 801, 601);
+        assert_eq!(fit, (0, 75, 801, 450));
+        let p = fitted([800.875, 524.5], fit, (1600, 900)).unwrap();
+        assert_eq!(p.norm, [800.875 / 801., 449.5 / 450.]);
+        assert!(fitted([800.875, 525.], fit, (1600, 900)).is_none());
+    }
+
+    #[test]
+    fn repeat_focus_and_discrete_wheel_trace() {
+        let mut i = Input::new(true);
+        assert_eq!(i.key(28, true), Want::Publish);
+        assert_eq!(i.key(28, true), Want::Nothing);
+        assert_eq!(i.buttons(), gameinput::A);
+        assert_eq!(i.keyboard_left(), Want::Release("focus lost"));
+        assert_eq!(i.buttons(), 0);
+        let mut scroll = ScrollFrame::default();
+        scroll.value = 6.;
+        assert_eq!(scroll.finish(), 0);
+        scroll.value = 17.;
+        scroll.discrete = Some(2);
+        assert_eq!(scroll.finish(), -2);
+        scroll.value = 5.;
+        assert_eq!(scroll.finish(), 0);
     }
 }

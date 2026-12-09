@@ -13,9 +13,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::host::{HostList, host};
+use crate::hud_layout::HudWrite;
 use crate::object::This;
 
 macro_rules! once {
@@ -59,15 +60,17 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// it).
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::ResourceRef) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let source = owner.this();
+    let (Some(dest), Some(src)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let (to, from) = (&dest.texture, &src.texture);
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,11 +165,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    let written = list.uses(source, &src, COPY_SOURCE, HudWrite::ReadOnly);
     if !first && !written {
         return true;
     }
-    crate::list::uses(list, placed, COPY_DEST);
+    list.uses(placed, &dest, COPY_DEST, HudWrite::AfterRecord);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -242,6 +245,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
+    crate::list::copied_picture(list, placed, source);
     list.keep(&through.buffer);
     true
 }

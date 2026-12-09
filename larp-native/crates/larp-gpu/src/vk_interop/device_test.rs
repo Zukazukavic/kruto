@@ -3,14 +3,37 @@
 use crate::{gputest, host::HostList, vk_interop::Device};
 use ash::vk;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
+
+pub(crate) const EXPOSURE_PHASE: usize = 8;
+
+fn light(frame: usize) -> f32 {
+    if frame / EXPOSURE_PHASE == 1 {
+        1. / 16.
+    } else {
+        4.
+    }
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum Output {
+    Float,
+    Packed,
+    // Record, discard, then keep 65 dispatches live through two submissions.
+    PackedReplay,
+    Automatic,
+    TitlePacked,
+    TitleStorage,
+    Fallback,
+}
 
 pub(crate) fn pan<F: Send + 'static>(
     gpu: &gputest::Gpu,
     bridge: &Device,
     trace: bool,
+    mode: Output,
     create: impl FnOnce(&HostList) -> F,
     mut evaluate: impl FnMut(
         &HostList,
@@ -24,10 +47,21 @@ pub(crate) fn pan<F: Send + 'static>(
     // Third frame repeats the second input with history discarded. Keep the
     // temporal assertion independent of this diagnostic control.
     const WIDTH: usize = 640;
-    const FRAMES: usize = 8; // all eight recordings are held by the same list
-    const PASSES: usize = 2 * FRAMES;
-    const BYTES: u64 = (PASSES * WIDTH * 2 * 4) as u64;
-    const SENTINEL: f32 = -4.;
+    let replay = matches!(mode, Output::PackedReplay);
+    let title = matches!(mode, Output::TitlePacked | Output::TitleStorage);
+    let rgb9e5 = !matches!(mode, Output::Float | Output::TitleStorage | Output::Fallback);
+    let auto = matches!(mode, Output::Automatic) || title;
+    let (ow, oh) = if title { (3840, 2160) } else { (640, 360) };
+    let frames = if title { 1 } else if auto {
+        3 * EXPOSURE_PHASE
+    } else if replay {
+        65
+    } else {
+        8
+    };
+    let passes = 2 * frames;
+    let bytes = (passes * WIDTH * 2 * 4) as u64;
+    let sentinel = if rgb9e5 || title { 2. } else { -4. };
     let dev = gpu.device();
     let tex = |w: u64, h: u32, format: DXGI_FORMAT, flags| {
         let properties = D3D12_HEAP_PROPERTIES {
@@ -63,27 +97,68 @@ pub(crate) fn pan<F: Send + 'static>(
         r.unwrap()
     };
     let rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    let color = tex(320, 180, DXGI_FORMAT_R16G16B16A16_FLOAT, rt);
-    let depth = tex(320, 180, DXGI_FORMAT_R32_FLOAT, rt);
-    let motion = tex(320, 180, DXGI_FORMAT_R16G16_FLOAT, rt);
+    let converted = matches!(mode, Output::TitleStorage);
+    let (w,h) = if title { (3072, 1728) } else { (320,180) };
+    let color = tex(w, h, if converted { DXGI_FORMAT_R11G11B10_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT }, rt);
+    let depth = if converted { tex(w, h, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) }
+                else { tex(w, h, DXGI_FORMAT_R32_FLOAT, rt) };
+    let motion = tex(w, h, if converted { DXGI_FORMAT_R32G32_FLOAT } else { DXGI_FORMAT_R16G16_FLOAT }, rt);
     let exposure = tex(1, 1, DXGI_FORMAT_R32_FLOAT, rt);
+    let storage = unsafe {
+        bridge.instance.get_physical_device_format_properties(
+            bridge.physical,
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        )
+    }
+    .optimal_tiling_features
+    .contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
     let output = tex(
-        640,
-        360,
-        DXGI_FORMAT_R16G16B16A16_FLOAT,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | rt,
+        u64::from(ow + if matches!(mode, Output::TitleStorage) { 64 } else { 0 }),
+        oh,
+        if rgb9e5 {
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        } else if matches!(mode, Output::TitleStorage) {
+            DXGI_FORMAT_R11G11B10_FLOAT
+        } else {
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        },
+        if !rgb9e5 {
+            rt | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else if storage {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
     );
+    // NVIDIA supports neither an RTV clear nor a typed UAV for RGB9E5.
+    // Initialize the exact same real packed texture by transfer on both cards.
+    let clear = rgb9e5.then(|| {
+        let upload = gputest::buffer(
+            dev,
+            D3D12_HEAP_TYPE_UPLOAD,
+            u64::from(ow * oh * 4),
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        unsafe {
+            let mut addr = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut addr)).unwrap();
+            std::slice::from_raw_parts_mut(addr.cast::<u32>(), (ow * oh) as usize).fill((17 << 27) | 256); // red = 2
+            upload.Unmap(0, None);
+        }
+        upload
+    });
     let observe = gputest::buffer(
         dev,
         D3D12_HEAP_TYPE_DEFAULT,
-        BYTES,
+        bytes,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
     let back = gputest::buffer(
         dev,
         D3D12_HEAP_TYPE_READBACK,
-        BYTES,
+        bytes,
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
@@ -94,7 +169,7 @@ pub(crate) fn pan<F: Send + 'static>(
         let r = gputest::buffer(
             dev,
             D3D12_HEAP_TYPE_READBACK,
-            (PACKET * PASSES) as u64,
+            (PACKET * passes) as u64,
             D3D12_RESOURCE_FLAG_NONE,
             D3D12_RESOURCE_STATE_COPY_DEST,
         );
@@ -111,11 +186,11 @@ pub(crate) fn pan<F: Send + 'static>(
         Texture2D<float4> image : register(t0);
         Texture2D<float4> inputColor : register(t1);
         RWByteAddressBuffer observed : register(u0);
-        cbuffer Address : register(b0) { uint base; };
-        [RootSignature("DescriptorTable(SRV(t0,numDescriptors=2)), UAV(u0), RootConstants(num32BitConstants=1,b0)")] [earlydepthstencil]
+        cbuffer Address : register(b0) { uint base; uint last; uint border; };
+        [RootSignature("DescriptorTable(SRV(t0,numDescriptors=2)), UAV(u0), RootConstants(num32BitConstants=3,b0)")] [earlydepthstencil]
         void main(float4 at:SV_Position) {
             uint x=uint(at.x);
-            observed.Store2(base+8*x, asuint(float2(inputColor.Load(int3(x/2,90,0)).r,image.Load(int3(x,180,0)).r)));
+            observed.Store2(base+8*x, asuint(float2(inputColor.Load(int3(x/2,90,0)).r,image.Load(int3(x==639 ? last : (x==638 ? border : x),180,0)).r)));
         }"#,
     );
     let heap: ID3D12DescriptorHeap = unsafe {
@@ -134,6 +209,38 @@ pub(crate) fn pan<F: Send + 'static>(
             dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         dev.CreateShaderResourceView(&color, None, h);
     }
+    let sr_state = if rgb9e5 && !storage {
+        D3D12_RESOURCE_STATE_COPY_DEST
+    } else {
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    };
+    let mut create = Some(create);
+    let mut saved = None;
+    if replay {
+        let discarded = crate::list::TestList::new();
+        crate::list::with_state(discarded.0, |l, _| {
+            let f = create.take().unwrap()(l);
+            let resources = [&color, &depth, &motion, &output, &exposure];
+            for (i, r) in resources.iter().enumerate() {
+                let to = if i == 3 {
+                    sr_state
+                } else {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                };
+                unsafe {
+                    l.list.ResourceBarrier(&[gputest::transition(
+                        r,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        to,
+                    )])
+                };
+            }
+            evaluate(l, &f, resources, -0.5, false, &mut |_, _, _| {});
+            saved = Some(f);
+        });
+        discarded.close();
+        drop(discarded); // must not consume the next list's temporal initialization
+    }
     let guest = crate::list::TestList::new();
     crate::list::with_state(guest.0, |l, state| {
         let cmd = &l.list;
@@ -143,10 +250,16 @@ pub(crate) fn pan<F: Send + 'static>(
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         let resources = [&color, &depth, &motion, &exposure];
+        let depth_state = if converted { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { target };
         for r in resources {
-            transition(r, D3D12_RESOURCE_STATE_COMMON, target);
+            transition(r, D3D12_RESOURCE_STATE_COMMON, if r == &depth { depth_state } else { target });
         }
-        transition(&output, D3D12_RESOURCE_STATE_COMMON, target);
+        let clear_state = if rgb9e5 {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        } else {
+            target
+        };
+        transition(&output, D3D12_RESOURCE_STATE_COMMON, clear_state);
         state.set_topology(l, 4);
         state.set_viewports(
             l,
@@ -165,74 +278,117 @@ pub(crate) fn pan<F: Send + 'static>(
                 ..Default::default()
             }],
         );
-        let feature = create(l);
+        let feature = saved.take().unwrap_or_else(|| create.take().unwrap()(l));
         let draw = |pass: usize| unsafe {
-            cmd.SetDescriptorHeaps(&[Some(heap.clone())]);
+            cmd.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(heap.clone())]));
             cmd.SetGraphicsRootSignature(&root);
             cmd.SetPipelineState(&pso);
             cmd.SetGraphicsRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
             cmd.SetGraphicsRootUnorderedAccessView(1, observe.GetGPUVirtualAddress());
             cmd.SetGraphicsRoot32BitConstant(2, (pass * WIDTH * 8) as u32, 0);
+            cmd.SetGraphicsRoot32BitConstant(2, ow - 1, 1);
+            cmd.SetGraphicsRoot32BitConstant(2, if converted { ow } else { 638 }, 2);
             cmd.DrawInstanced(3, 1, 0, 0);
         };
-        for frame in 0..FRAMES {
+        for frame in 0..frames {
             let edge = if frame == 0 { 160 } else { 176 };
             let jitter = if frame == 0 { -0.25 } else { 0.25 };
             // Rasterize the translated half-plane, including the partially
             // covered pixel column. Motion is current -> previous, in pixels.
             let c = gpu.host.rtv(0, Some(&color), None);
             unsafe {
-                cmd.ClearRenderTargetView(c, &[0., 0., 0., 1.], None);
-                cmd.ClearRenderTargetView(
-                    c,
-                    &[1.; 4],
-                    Some(&[RECT {
-                        left: edge + 1,
-                        top: 0,
-                        right: 320,
-                        bottom: 180,
-                    }]),
-                );
-                cmd.ClearRenderTargetView(
-                    c,
-                    &[0.5 + jitter; 4],
-                    Some(&[RECT {
-                        left: edge,
-                        top: 0,
-                        right: edge + 1,
-                        bottom: 180,
-                    }]),
-                );
+                if auto {
+                    let v = light(frame);
+                    if title {
+                        cmd.ClearRenderTargetView(c, &[0.; 4], None);
+                        cmd.ClearRenderTargetView(c, &[v, v, v, 1.], Some(&[RECT {
+                            left: 0, top: 0, right: 2560, bottom: 1440,
+                        }]));
+                    } else { cmd.ClearRenderTargetView(c, &[v, v, v, 1.], None); }
+                } else {
+                    cmd.ClearRenderTargetView(c, &[0., 0., 0., 1.], None);
+                    cmd.ClearRenderTargetView(
+                        c,
+                        &[1.; 4],
+                        Some(&[RECT {
+                            left: edge + 1,
+                            top: 0,
+                            right: 320,
+                            bottom: 180,
+                        }]),
+                    );
+                    cmd.ClearRenderTargetView(
+                        c,
+                        &[0.5 + jitter; 4],
+                        Some(&[RECT {
+                            left: edge,
+                            top: 0,
+                            right: edge + 1,
+                            bottom: 180,
+                        }]),
+                    );
+                }
                 for (r, value) in [
                     (&depth, [0.5; 4]),
                     (&motion, [-16., 0., 0., 0.]),
                     (&exposure, [1.; 4]),
                 ] {
-                    cmd.ClearRenderTargetView(gpu.host.rtv(0, Some(r), None), &value, None);
+                    if converted && r == &depth {
+                        cmd.ClearDepthStencilView(gpu.host.dsv(r, None), D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                    } else {
+                        cmd.ClearRenderTargetView(gpu.host.rtv(0, Some(r), None), &value, None);
+                    }
                 }
             }
             unsafe {
-                cmd.ClearRenderTargetView(
-                    gpu.host.rtv(0, Some(&output), None),
-                    &[SENTINEL; 4],
-                    None,
-                )
+                if let Some(upload) = &clear {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&output),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                    Width: ow,
+                                    Height: oh,
+                                    Depth: 1,
+                                    RowPitch: ow * 4,
+                                },
+                            },
+                        },
+                    };
+                    cmd.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                } else {
+                    cmd.ClearRenderTargetView(
+                        gpu.host.rtv(0, Some(&output), None),
+                        &[sentinel; 4],
+                        None,
+                    );
+                }
             };
             transition(&color, target, pixel);
-            transition(&output, target, pixel);
+            transition(&output, clear_state, pixel);
             state.after_foreign(l);
             draw(frame * 2);
             transition(&color, pixel, input);
-            transition(&output, pixel, uav);
+            transition(&output, pixel, sr_state);
             for r in [&motion, &depth, &exposure] {
-                transition(r, target, input);
+                transition(r, if r == &depth { depth_state } else { target }, input);
             }
             evaluate(
                 l,
                 &feature,
                 [&color, &depth, &motion, &output, &exposure],
                 jitter,
-                frame != 1,
+                if auto { frame == 0 } else { frame != 1 },
                 &mut |cmd, image, after| {
                     if let Some((_, buffer, offset)) = direct.as_ref() {
                         let pass = 2 * frame + usize::from(after);
@@ -296,28 +452,45 @@ pub(crate) fn pan<F: Send + 'static>(
                 },
             );
             state.after_foreign(l);
-            transition(&output, uav, pixel);
+            transition(&output, sr_state, pixel);
             transition(&color, input, pixel);
             draw(frame * 2 + 1);
-            if frame + 1 < FRAMES {
+            if frame + 1 < frames {
                 for r in [&depth, &motion, &exposure] {
                     transition(r, input, target);
                 }
                 transition(&color, pixel, target);
-                transition(&output, pixel, target);
+                transition(&output, pixel, clear_state);
             }
         }
         transition(&observe, uav, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        unsafe { cmd.CopyBufferRegion(&back, 0, &observe, 0, BYTES) };
+        unsafe { cmd.CopyBufferRegion(&back, 0, &observe, 0, bytes) };
+        if replay {
+            // Return resources to the recorded start states before resubmission.
+            for r in [&depth, &motion, &exposure] {
+                transition(r, input, D3D12_RESOURCE_STATE_COMMON);
+            }
+            for r in [&color, &output] {
+                transition(r, pixel, D3D12_RESOURCE_STATE_COMMON);
+            }
+            transition(&observe, D3D12_RESOURCE_STATE_COPY_SOURCE, uav);
+        }
         l.hold(Box::new(feature));
     });
     guest.close();
     gpu.host.execute(&guest.parts());
     gputest::check("SR followed by normal D3D12 draw");
-    let v = gputest::words(&back, BYTES as usize / 4)
-        .into_iter()
-        .map(f32::from_bits)
-        .collect::<Vec<_>>();
+    let first = gputest::words(&back, bytes as usize / 4);
+    if replay {
+        gpu.host.execute(&guest.parts());
+        gputest::check("retained SR list resubmission");
+        assert_eq!(
+            first,
+            gputest::words(&back, bytes as usize / 4),
+            "resubmission changed the draw/readback"
+        );
+    }
+    let v = first.into_iter().map(f32::from_bits).collect::<Vec<_>>();
     let rows = v.chunks_exact(WIDTH * 2).collect::<Vec<_>>();
     if crate::vk_interop::trace() {
         for (pass, row) in rows.iter().enumerate() {
@@ -329,7 +502,7 @@ pub(crate) fn pan<F: Send + 'static>(
         }
     }
     if let Some((r, _, _)) = direct {
-        let packets = gputest::words(&r, PASSES * PACKET / 4);
+        let packets = gputest::words(&r, passes * PACKET / 4);
         for (pass, packet) in packets.chunks_exact(PACKET / 4).enumerate() {
             let red = [packet[2], packet[4], packet[6]].map(|x| x as u16);
             eprintln!(
@@ -354,28 +527,45 @@ pub(crate) fn pan<F: Send + 'static>(
         let edge = if frame == 0 { 160 } else { 176 };
         let partial = if frame == 0 { 0.25 } else { 0.75 };
         for (x, pair) in row.chunks_exact(2).enumerate() {
-            let input = match (x / 2).cmp(&edge) {
-                std::cmp::Ordering::Less => 0.,
-                std::cmp::Ordering::Equal => partial,
-                std::cmp::Ordering::Greater => 1.,
+            let input = if auto {
+                light(frame)
+            } else {
+                match (x / 2).cmp(&edge) {
+                    std::cmp::Ordering::Less => 0.,
+                    std::cmp::Ordering::Equal => partial,
+                    std::cmp::Ordering::Greater => 1.,
+                }
             };
             assert_eq!(pair[0], input, "pass {pass} input x={x}");
-            if pass % 2 == 0 {
-                assert_eq!(pair[1], SENTINEL, "frame {frame} pre-eval x={x}");
+            if pass % 2 == 0 || (converted && x == 638) {
+                assert_eq!(pair[1], sentinel, "frame {frame} pre-eval x={x}");
             } else {
                 assert!(
-                    pair[1].is_finite() && pair[1] != SENTINEL,
+                    pair[1].is_finite() && pair[1] != sentinel,
                     "frame {frame} output not written x={x}: {}",
                     pair[1]
                 );
             }
         }
-        if pass % 2 != 0 {
+        if !auto && pass % 2 != 0 {
             assert!(
                 row[2 * 80 + 1] < 0.25 && row[2 * 560 + 1] > 0.75,
                 "frame {frame} outer probes"
             );
         }
+    }
+    if title {
+        assert!(rows[1][673] > 0.5 && rows[1][2*639+1] > 0.5, "4K HDR output was dark: {}", rows[1][673]);
+        return;
+    }
+    if auto {
+        let center = |frame: usize| rows[2 * frame + 1][2 * (WIDTH / 2) + 1];
+        let [a, b, c] = [1, 2, 3].map(|i| center(i * EXPOSURE_PHASE - 1));
+        assert!(
+            a > b * 2. && c > b * 2.,
+            "packed output did not follow input: {a} {b} {c}"
+        );
+        return;
     }
     assert!(
         rows[1][673] > 0.75 && rows[5][673] < 0.25,

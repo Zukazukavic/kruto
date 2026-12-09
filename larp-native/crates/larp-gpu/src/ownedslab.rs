@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::core::GUID;
 
-use windows::Win32::Graphics::Direct3D12::{
+use crate::d3d12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
 };
@@ -236,10 +236,14 @@ pub(crate) fn buffer(size: u64) -> Option<ID3D12Resource> {
 }
 
 fn try_buffer(slabs: &Mutex<Slabs<ID3D12Heap>>, size: u64) -> Option<ID3D12Resource> {
-    let (offset, place) = slabs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)?;
+    let (offset, place) = {
+        let mut slabs = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::buffer_trace::enabled() && size > 0 && size <= LARGEST
+            && let Some(n) = &slabs.now && fit(n.next, size).is_none() {
+            crate::buffer_trace::emit(format_args!("op=rollover id={} reason=ownedslab-full", crate::buffer_trace::id(&n.heap)));
+        }
+        slabs.place(size, make)?
+    };
     // keep() drops its payload on refusal. Even if another thread rolled the
     // cursor over, retain the heap until the unpublished buffer is released.
     let heap = place.heap.clone();
@@ -306,6 +310,7 @@ fn make(counts: &'static Counts) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::keep(&heap, &CHARGE, Book::new(counts)).ok()?;
+    crate::buffer_trace::heap(&heap, "ownedslab");
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
     Some(heap)

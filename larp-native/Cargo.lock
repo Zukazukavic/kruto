@@ -321,6 +321,7 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "libc",
+ "libloading",
  "object",
  "once_cell",
  "tracing",

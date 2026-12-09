@@ -13,7 +13,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
+use crate::d3d12::ID3D12Device10;
 
 /// The pairs (format written, format read through a placed view): the
 /// title states one (R32_UINT written, R9G9B9E5 read).

@@ -15,7 +15,9 @@ from PySide6.QtCore import Qt, Signal
 
 from . import WINDOW_TITLE, checksums, history, saves
 from . import prepare as prep
-from .core import Core
+from .core import Core, PAD_PREFERENCE, picker_rows
+from .larp_saves import Importer
+from .save_import_dialog import ImportDialog
 from .paths import mask_user
 from .runs import RunError, RunRecord
 
@@ -94,6 +96,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.core = core
         self.combos: dict[str, QtWidgets.QComboBox] = {}
         self._stamp = None
+        self.pad_inventory = ""
 
         left = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(left)
@@ -133,6 +136,13 @@ class SettingsPage(QtWidgets.QWidget):
                 grid.addWidget(combo, row, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
                 grid.addWidget(desc, row + 1, 0, 1, 2)
                 row += 2
+                if s.id == PAD_PREFERENCE:
+                    self.detect_btn = QtWidgets.QPushButton("Detect controllers")
+                    self.show_devices = QtWidgets.QCheckBox("Show all devices")
+                    self.show_devices.toggled.connect(self.refresh)
+                    grid.addWidget(self.detect_btn, row, 0)
+                    grid.addWidget(self.show_devices, row, 1)
+                    row += 1
             lv.addWidget(box)
 
         extra_box = QtWidgets.QGroupBox("Extra variables")
@@ -229,6 +239,19 @@ class SettingsPage(QtWidgets.QWidget):
                 else:
                     tip = f"{s.var or s.id}={c.value}" if c.value else f"{s.var or s.id} not set"
                 combo.setItemData(combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+            if s.id == PAD_PREFERENCE:
+                rows = picker_rows(self.pad_inventory, self.show_devices.isChecked())
+                for pad in rows:
+                    combo.addItem(pad.label, pad.key)
+                    combo.model().item(combo.count() - 1).setEnabled(pad.usable)
+                auto = next((p for p in rows if p.automatic), None)
+                if auto:
+                    combo.setItemText(0, f"Automatic: {auto.label}")
+                if v and combo.findData(v) < 0:
+                    combo.addItem("Saved controller (not in this list)", v)
+                combo.setCurrentIndex(combo.findData(v))
+                combo.blockSignals(False)
+                continue
             chosen = s.choice_for(v)
             if chosen is None and s.free:
                 combo.setCurrentIndex(-1)
@@ -286,7 +309,11 @@ class SettingsPage(QtWidgets.QWidget):
         self.changed.emit()
 
     def _picked(self, sid: str) -> None:
-        value = self.combos[sid].currentData()
+        combo = self.combos[sid]
+        if sid == PAD_PREFERENCE and not combo.model().item(combo.currentIndex()).isEnabled():
+            self.refresh()
+            return
+        value = combo.currentData()
         self.core.store.set(sid, value)
         self._stamp = self._file_stamp()
         self.update_diff()
@@ -678,7 +705,8 @@ class SavesPage(QtWidgets.QWidget):
         super().__init__()
         self.core = core
         self.run_up = run_up
-        self.where = Label(f"Save folder: {core.paths.saves}")
+        self.where = Label()
+        self.where.setTextFormat(Qt.TextFormat.PlainText)
         self.where.setWordWrap(True)
         self.where.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.files = QtWidgets.QTreeWidget()
@@ -692,11 +720,13 @@ class SavesPage(QtWidgets.QWidget):
         self.status.setWordWrap(True)
         self.backup_btn = QtWidgets.QPushButton("Back up now")
         self.restore_btn = QtWidgets.QPushButton("Restore chosen backup…")
+        self.import_btn = QtWidgets.QPushButton("Import from larp (Wine/Windows)…")
+        self.import_btn.clicked.connect(self._import_saves)
         self.open_btn = QtWidgets.QPushButton("Open save folder")
         self.refresh_btn = QtWidgets.QPushButton("Refresh")
         self.backup_btn.clicked.connect(self._backup)
         self.restore_btn.clicked.connect(self._restore)
-        self.open_btn.clicked.connect(lambda: open_path(core.paths.saves))
+        self.open_btn.clicked.connect(self._open)
         self.refresh_btn.clicked.connect(self.refresh)
         split = QtWidgets.QSplitter(Qt.Orientation.Vertical)
         for title, w in (("What is in the save folder", self.files), ("Backups", self.backups)):
@@ -708,7 +738,7 @@ class SavesPage(QtWidgets.QWidget):
             split.addWidget(box)
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(self.status, 1)
-        for b in (self.refresh_btn, self.open_btn, self.backup_btn, self.restore_btn):
+        for b in (self.refresh_btn, self.open_btn, self.backup_btn, self.restore_btn, self.import_btn):
             bar.addWidget(b)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.where)
@@ -716,17 +746,35 @@ class SavesPage(QtWidgets.QWidget):
         lay.addLayout(bar)
         self.refresh()
 
+    def _open(self) -> None:
+        try:
+            open_path(self.core.save_root())
+        except ValueError as e:
+            self.status.setText(str(e))
+
     def refresh(self) -> None:
+        self.recovery_notice = ''
         self.files.clear()
-        for e in saves.listing(self.core.paths.saves):
+        self.backups.clear()
+        try:
+            root = self.core.save_root()
+        except ValueError as e:
+            self.where.setText(f"Cannot determine save folder: {e}")
+            for b in (self.open_btn, self.backup_btn, self.restore_btn, self.import_btn):
+                b.setEnabled(False)
+            return
+        self.open_btn.setEnabled(True)
+        self.import_btn.setEnabled(True)
+        self.recovery_notice = saves.recovery_notice(root)
+        self.where.setText(f'Save folder: {root}\n{self.recovery_notice}'.rstrip())
+        for e in saves.listing(root):
             item = QtWidgets.QTreeWidgetItem([e.path + ("/" if e.is_dir else ""),
                                               "" if e.is_dir else human_size(e.size), when(e.mtime)])
             item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight)
             self.files.addTopLevelItem(item)
         if self.files.topLevelItemCount() == 0:
             self.files.addTopLevelItem(QtWidgets.QTreeWidgetItem(["(empty: the title has not saved yet)"]))
-        self.backups.clear()
-        for path, size, mtime in saves.list_backups(self.core.paths.backups):
+        for path, size, mtime in saves.list_backups(root / saves.BACKUPS):
             item = QtWidgets.QTreeWidgetItem([path.name, human_size(size), when(mtime)])
             item.setData(0, Qt.ItemDataRole.UserRole, str(path))
             item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight)
@@ -734,7 +782,7 @@ class SavesPage(QtWidgets.QWidget):
         for t in (self.files, self.backups):
             t.resizeColumnToContents(0)
             t.resizeColumnToContents(1)
-        self.backup_btn.setEnabled(bool(saves.top_items(self.core.paths.saves)))
+        self.backup_btn.setEnabled(bool(saves.top_items(root)))
         self._selection()
 
     def _chosen(self) -> Path | None:
@@ -744,11 +792,21 @@ class SavesPage(QtWidgets.QWidget):
     def _selection(self) -> None:
         self.restore_btn.setEnabled(self._chosen() is not None and not self.run_up())
 
+    def _import_saves(self) -> None:
+        try:
+            dialog = ImportDialog(Importer(self.core), self)
+            dialog.exec()
+            dialog.deleteLater()
+        except (ValueError, RunError, OSError) as e:
+            self.status.setText(f"Cannot import saves: {e}")
+        self.refresh()
+
     def _backup(self) -> None:
         try:
-            p = saves.backup(self.core.paths.saves, self.core.paths.backups)
+            root = self.core.save_root()
+            p = saves.backup(root, root / saves.BACKUPS)
             self.status.setText(f"Backed up to {p}")
-        except OSError as e:
+        except (ValueError, OSError) as e:
             self.status.setText(f"Backup failed: {e}")
         self.refresh()
 
@@ -759,19 +817,29 @@ class SavesPage(QtWidgets.QWidget):
         if self.run_up():
             self.status.setText("A run is up: restore only with no run.")
             return
+        try:
+            root = self.core.save_root()
+        except ValueError as e:
+            self.status.setText(str(e))
+            return
         answer = QtWidgets.QMessageBox.question(
             self, "Restore saves",
-            f"Replace the saves in\n{self.core.paths.saves}\nwith the backup {chosen.name}?\n\n"
+            f"Replace the saves in\n{root}\nwith the backup {chosen.name}?\n\n"
             "The saves there now are backed up first.",
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
             QtWidgets.QMessageBox.StandardButton.Cancel)
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
         try:
-            before = saves.restore(self.core.paths.saves, self.core.paths.backups, chosen, self.run_up)
-            self.status.setText(f"Restored {chosen.name}." + (f" The saves before are in {before.name}." if before else ""))
-        except (saves.RestoreRefused, OSError) as e:
-            self.status.setText(f"Not restored: {e}")
+            result = saves.restore(root, root / saves.BACKUPS, chosen, self.run_up)
+            message = f"Restored {chosen.name}."
+            if result.before:
+                message += f" Backup available to Restore: {result.before}. Previous saves kept in {result.retained}."
+            if result.notice_warning:
+                message += f" {result.notice_warning}"
+            self.status.setText(message)
+        except (saves.RestoreRefused, ValueError, OSError) as e:
+            self.status.setText(f"Restore failed: {e}")
         self.refresh()
 
 
@@ -919,11 +987,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.was_running = self.rec is not None
         self.term_sent = False
         self.checking = False
-        self.message = "No run up."
+        self.message = ""
         self.setWindowTitle(WINDOW_TITLE)
         self.resize(1180, 820)
 
         self.settings = SettingsPage(core)
+        self.settings.detect_btn.clicked.connect(self.detect_controllers)
         self.run_page = RunPage(core)
         self.prepare_page = PreparePage(core)
         self.preparing = core.preparer.running()
@@ -940,8 +1009,11 @@ class MainWindow(QtWidgets.QMainWindow):
                            (self.saves, "Saves"), (self.files, "Files"), (HelpPage(), "Help")):
             self.tabs.addTab(page, name)
 
+        self.tabs.currentChanged.connect(lambda _: self.saves.refresh() if self.tabs.currentWidget() is self.saves else None)
         self.state = Label("")
         self.state.setWordWrap(True)
+        self.pads_btn = QtWidgets.QPushButton("Controllers")
+        self.pads_btn.clicked.connect(self.controllers)
         self.check_btn = QtWidgets.QPushButton("Check")
         self.check_btn.setToolTip("run-native.sh --check: the windowless import check, with the larp binary")
         self.play_btn = QtWidgets.QPushButton("Play")
@@ -955,6 +1027,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stop_btn.clicked.connect(self.stop)
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(self.state, 1)
+        bar.addWidget(self.pads_btn)
         bar.addWidget(self.check_btn)
         bar.addWidget(self.stop_btn)
         bar.addWidget(self.play_btn)
@@ -972,6 +1045,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer.start(1000)
         self.tick()
         self.history.reload()
+
+    def closeEvent(self, event):
+        dialog = self.findChild(ImportDialog)
+        if dialog is not None and dialog.isVisible():
+            if dialog.scanning:
+                dialog.request_cancel()
+            else:
+                dialog.status.setText('Read the result, then close this dialog before exiting.')
+            dialog.raise_()
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
     def settings_changed(self) -> None:
         self.run_warnings = self.core.compose().warnings
@@ -1027,7 +1112,7 @@ class MainWindow(QtWidgets.QMainWindow):
         elif preparing:
             self.state.setText(f"A prepare is running: Play is off until it ends. {self.prepare_page.progress_state.status()}")
         else:
-            self.state.setText(self.message)
+            self.state.setText(self.message or self.saves.recovery_notice or "No run up.")
         run_up = running or bool(others)
         self.prepare_page.update_state(preparing, run_up)
         lines = list(self.run_warnings)
@@ -1040,6 +1125,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stop_btn.setEnabled(running)
         self.stop_btn.setText("Kill (SIGKILL)" if running and self.term_sent else "Stop")
         self.check_btn.setEnabled(not running and not others and not self.checking)
+        self.pads_btn.setEnabled(self.check_btn.isEnabled())
+        self.settings.detect_btn.setEnabled(self.check_btn.isEnabled())
         self.saves._selection()
 
     def play(self) -> None:
@@ -1094,17 +1181,37 @@ class MainWindow(QtWidgets.QMainWindow):
             self.run_page.result.setText(f"No {self.rec.name} of this run found yet; nothing sent.")
         self.tick()
 
+    def detect_controllers(self) -> None:
+        self.settings._extra_done()
+        self._start_check("Detect controllers", lambda: self.core.list_pads(picker=True))
+
+    def controllers(self) -> None:
+        self.settings._extra_done()
+        self.tabs.setCurrentWidget(self.run_page)
+        self._start_check("Controllers", self.core.list_pads)
+
     def check(self) -> None:
+        self._start_check("Check", self.core.check)
+
+    def _start_check(self, label, action) -> None:
         self.checking = True
-        self.message = "Check under way (windowless)…"
+        self.check_label = label
+        self.message = f"{label} under way…"
         self.tick()
-        run_in_thread(lambda: self.bridge.check_done.emit(*self.core.check()))
+        run_in_thread(lambda: self.bridge.check_done.emit(*action()))
 
     def _check_done(self, code: int, text: str) -> None:
         self.checking = False
+        if self.check_label == "Detect controllers" and code == 0:
+            self.settings.pad_inventory = text
+            self.settings.refresh()
+            rows = picker_rows(text, False)
+            self.message = f"Found {len(rows)} usable controller(s)." if rows else "No usable controller found."
+            self.tick()
+            return
         last = [line for line in text.splitlines() if line.strip()][-12:]
-        self.message = f"Check: exit {code}" + (" (passed)" if code == 0 else " (failed)")
-        self.run_page.result.setText(f"Check: exit {code}")
+        self.message = f"{self.check_label}: exit {code}" + (" (passed)" if code == 0 else " (failed)")
+        self.run_page.result.setText(f"{self.check_label}: exit {code}")
         self.run_page.log.setPlainText(text[-200000:])
         if code != 0:
             self.tabs.setCurrentWidget(self.run_page)

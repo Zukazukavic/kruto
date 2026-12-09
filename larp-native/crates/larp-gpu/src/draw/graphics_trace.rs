@@ -148,7 +148,7 @@ impl State {
                 max,
                 &record,
                 0,
-                count.map(|(b, _)| b),
+                count.map(|(b, _)| &**b),
                 count.map_or(0, |(_, at)| at),
             );
             list.list.ResourceBarrier(&[crate::host::transition(

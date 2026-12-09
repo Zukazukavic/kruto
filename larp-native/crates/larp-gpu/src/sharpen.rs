@@ -51,7 +51,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
@@ -447,12 +447,12 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        host.device.CreateUnorderedAccessView(output, None, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(pass.views.clone())]));
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);

@@ -103,6 +103,7 @@ win32! {
     // Ends the process at once, without the CRT's exit handlers, as the real call does.
     Native fn TerminateProcess(h: usize, code: u32) -> i32 {
         if h == usize::MAX {
+            crate::gameinput::stop_before_exit();
             libc::_exit(code as i32)
         }
         set_last_error(ERROR_INVALID_HANDLE);

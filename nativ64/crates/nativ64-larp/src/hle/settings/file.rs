@@ -226,8 +226,9 @@ pub(super) fn default_text() -> String {
         out.push_str(&format!("[{}]\n", section(page)));
         for s in SETTINGS.iter().filter(|s| s.page == page) {
             out.push('\n');
-            out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+            let (about, timing) = if s.target == super::Target::DarnerMouse { (super::MOUSE_HELP, super::MOUSE_WHEN) } else { (s.about, s.when) };
+            out.push_str(&format!("; {}. {}\n", s.label, about));
+            let mut tail = format!("Values: {}. {}", values(s), when(timing));
             if let Some(var) = s.env {
                 tail.push_str(&format!(" {var} wins over it."));
             }
@@ -241,6 +242,13 @@ pub(super) fn default_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_help_matches_linux_capture_and_startup_timing() {
+        let text = default_text();
+        let option = text.split(super::super::MOUSE_HELP).nth(1).unwrap().split("darner_mouse = default").next().unwrap();
+        assert!(option.contains("next start"));
+    }
 
     #[test]
     fn damaged_locations_include_comments_keys_and_values() {

@@ -181,8 +181,8 @@ fn look() -> MutexGuard<'static, Look> {
     crate::hold::set_pressure(l.pressure);
     // Credit outstanding releases once per budget sample. Both holds draw
     // from one relief request, rather than each flushing for the same bytes.
-    let pending = crate::heaphold::retiring_bytes() + crate::hold::retiring_bytes();
-    RELIEF.store(desired.saturating_sub(pending), Relaxed);
+    let mut relief = relief();
+    relief.sample(desired, crate::heaphold::retiring_bytes() + crate::hold::retiring_bytes());
     l
 }
 
@@ -201,11 +201,26 @@ fn pressure_request(figures: Option<Figures>, active: bool) -> u64 {
     f.used.saturating_add(f.reserve()).saturating_sub(low)
 }
 
-static RELIEF: AtomicU64 = AtomicU64::new(0);
-pub(crate) fn relief() -> u64 { RELIEF.load(Relaxed) }
-pub(crate) fn relieving(bytes: u64) {
-    if bytes != 0 {
-        let _ = RELIEF.fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(bytes)));
+/// Sample replacement and held→retiring transfer share this lock. The sample
+/// either sees the reservation or precedes its credit, never both.
+#[derive(Default)]
+pub(crate) struct Relief(pub u64);
+impl Relief {
+    fn sample(&mut self, desired: u64, pending: u64) { self.0 = desired.saturating_sub(pending); }
+    pub(crate) fn credit(&mut self, bytes: u64) { self.0 = self.0.saturating_sub(bytes); }
+}
+static RELIEF: Mutex<Relief> = Mutex::new(Relief(0));
+pub(crate) fn relief() -> MutexGuard<'static, Relief> { RELIEF.lock().unwrap_or_else(|e| e.into_inner()) }
+
+#[cfg(test)]
+#[test]
+fn sample_on_either_side_of_transfer_credits_one_exit_once() {
+    for sample_first in [true, false] {
+        let mut r = Relief(64);
+        if sample_first { r.sample(64, 0); }
+        r.credit(32);
+        if !sample_first { r.sample(64, 32); }
+        assert_eq!(r.0, 32);
     }
 }
 

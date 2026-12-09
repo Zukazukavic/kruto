@@ -8,7 +8,7 @@ use std::sync::{
     OnceLock,
     atomic::{AtomicBool, Ordering::Relaxed},
 };
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::core::Interface;
 
 #[repr(C)]
@@ -48,6 +48,8 @@ unsafe extern "C" {
         paths: &Paths,
         capability: &mut [i32; 3],
         trace: bool,
+        initialized: &mut bool,
+        caps: &mut usize,
     ) -> u32;
     fn larp_sr_shutdown(device: vk::Device);
     fn larp_sr_create(
@@ -193,7 +195,12 @@ fn check_descriptor_mode(enabled: &[std::ffi::CString]) -> Result<(), &'static s
     }
 }
 
+// Startup needs a synchronous cleanup result before publishing the provider.
+// Do not enter vendor init (or cache failure) from a protected queue turn.
 pub(super) fn prepare() -> Result<String, String> {
+    if crate::release_scope::locked() {
+        return Err("NGX preparation inside a protected renderer lock".into());
+    }
     let p = PROVIDER
         .get_or_init(|| {
             let host = crate::host::host().ok_or("no host D3D12 device")?;
@@ -203,7 +210,8 @@ pub(super) fn prepare() -> Result<String, String> {
             requirements(&bridge, &search)?;
             let _guard = lock();
             let mut capability = [0; 3];
-            check("NGX Vulkan init/capability", unsafe {
+            let (mut initialized, mut caps) = (false, 0);
+            let init = check("NGX Vulkan init/capability", unsafe {
                 larp_sr_init(
                     bridge.instance.handle(),
                     bridge.physical,
@@ -212,9 +220,13 @@ pub(super) fn prepare() -> Result<String, String> {
                     bridge.instance.fp_v1_0().get_device_proc_addr,
                     &search.paths(),
                     &mut capability,
-                    crate::vk_interop::trace(),
+                    crate::vk_interop::trace(), &mut initialized, &mut caps,
                 )
-            })?;
+            });
+            if let Err(e) = init.and(release_checked(0, caps)) {
+                if initialized { unsafe { larp_sr_shutdown(bridge.device.handle()) }; }
+                return Err(e);
+            }
             let p = Provider {
                 bridge: bridge.into(),
                 search,
@@ -246,7 +258,7 @@ pub(super) fn prepare() -> Result<String, String> {
                         )
                     },
                     |(list, _)| unsafe { list.Close() }.map_err(|e| e.to_string()),
-                    |(h, p)| check("releasing probe", unsafe { larp_sr_release(h, p) }),
+                    |(h, p)| release_checked(h, p),
                 )
             });
             if let Err(e) = probe {
@@ -319,19 +331,21 @@ impl Provider {
         let mut hp = (0, 0);
         if let Err(e) = self.create_on(&list.list, render, output, quality, flags, &mut hp) {
             // Even a refused create (or failed End) can have recorded work.
-            list.hold(Box::new(Retired(hp.0, hp.1)));
+            list.hold(Box::new(crate::release_scope::Owner::from(Retired(hp.0, hp.1))));
             disable(&e);
             return None;
         }
         Some(hp)
     }
-    pub fn evaluate(&self, list: &HostList, feature: &Feature, raw: [*mut c_void; 5], frame: Frame) -> u32 {
-        self.evaluate_observed(list, feature, raw, frame, |_, _, _| {})
+    pub fn evaluate(&self, list: &HostList, feature: &Feature, raw: [*mut c_void; 5], frame: Frame, recorded: Option<impl Fn([u32; 2])>) -> u32 {
+        self.evaluate_observed(list, feature, raw, frame, |_, _, after| {
+            if after && let Some(recorded) = &recorded { recorded(feature.output); }
+        })
     }
 
-    // Test seam on the actual evaluation, not a second interop session: a
-    // transfer here observes the exact image and cmd given to NGX, before
-    // End or any D3D12 layout transition. Compiles away outside the test.
+    // The after hook observes a recorded output, even if End subsequently
+    // fails. Device tests also use the hooks to read the exact image and cmd
+    // given to NGX before any D3D12 layout transition.
     fn evaluate_observed(
         &self,
         list: &HostList,
@@ -450,10 +464,12 @@ pub(super) fn check_sampled_formats(resources: &[crate::ffx::Resource; 5]) -> Re
 
 // Caller holds the NGX mutex and no command buffer can still execute this pair.
 pub(super) fn release(h: usize, p: usize) {
-    let r = unsafe { larp_sr_release(h, p) };
-    if !succeeded(r) {
-        disable(&format!("Vulkan NGX release failed: {}", result_text(r)));
-    }
+    if let Err(e) = release_checked(h, p) { disable(&e); }
+}
+fn release_checked(h: usize, p: usize) -> Result<(), String> {
+    #[cfg(all(test, not(feature = "linux-dxgi-forward")))]
+    crate::gputest::witness("Vulkan NGX release");
+    check("Vulkan NGX release", unsafe { larp_sr_release(h, p) })
 }
 struct Retired(usize, usize);
 impl Drop for Retired {
@@ -466,6 +482,12 @@ impl Drop for Retired {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_probe_cannot_enter_ngx_inside_a_release_scope() {
+        let mutex = crate::release_scope::Mutex::<()>::new(());
+        let _guard = mutex.lock().unwrap();
+        assert_eq!(prepare().unwrap_err(), "NGX preparation inside a protected renderer lock");
+    }
     #[test]
     fn explicit_model_override_replaces_both_system_search_locations() {
         assert_eq!(model_path(Some("/models:/extra".into())), "/models:/extra");

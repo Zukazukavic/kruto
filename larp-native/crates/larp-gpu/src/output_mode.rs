@@ -13,6 +13,11 @@ pub fn set_present_size(width: u32, height: u32) {
     }
 }
 
+/// The explicit startup mode, independent of any overlay plane or implicit cap.
+pub fn selected_present_size() -> Option<(u32, u32)> {
+    SELECTED.get().copied()
+}
+
 /// Caps implicit swapchain sizing (used when no explicit resolution was requested)
 /// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
 pub fn set_default_present_cap(width: u32, height: u32) {
@@ -22,7 +27,7 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
-    resolve(SELECTED.get().copied(), MAX_IMPLICIT.get().copied(), scene, overlays)
+    resolve(selected_present_size(), MAX_IMPLICIT.get().copied(), scene, overlays)
 }
 
 fn resolve(selected: Option<Size>, cap: Option<Size>, scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
@@ -43,8 +48,8 @@ mod tests {
     fn menus_gameplay_and_hud_toggles_do_not_resize_an_explicit_output() {
         let hd = (1920, 1080);
         let uhd = (3840, 2160);
-        for output in [hd, (2560, 1440), uhd] {
-            for (scene, planes) in [(uhd, &[][..]), (hd, &[uhd][..]), (hd, &[][..])] {
+        for output in [hd, (2560, 1440), uhd, (3440, 1440), (5120, 1440), (2560, 1080)] {
+            for (scene, planes) in [(output, &[uhd][..]), (uhd, &[][..]), (hd, &[uhd][..]), (hd, &[][..])] {
                 assert_eq!(resolve(Some(output), None, scene, planes.iter().copied()), output);
             }
         }

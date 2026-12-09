@@ -288,6 +288,7 @@ fn test_hooks() {
         }),
         add_vectored_exception_handler: None,
         title_window: None,
+        title_output: None,
         set_window_text: None,
         presenting: None,
     };

@@ -94,7 +94,7 @@ class Composed:
             return self.set.get(key, default if key in self.unset else base.get(key, default))
 
         # preinit supplies off only when absent. larp probes DLSS for an
-        # automatic selection, FSR for fsr/2, and neither for own or DittoSR.
+        # automatic selection, FSR for fsr, fsr4 or 2, and neither for own or DittoSR.
         if effective("LARP_UPSCALER", "off").strip().lower() in {"off", "0", "dittosr", "3"}:
             return self
         key = "VKD3D_CONFIG"

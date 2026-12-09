@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 
 use crate::host::{HostList, Landing, host};
 use crate::watch::PAGE;
@@ -57,7 +57,7 @@ pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
-    host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
+    host_shape: std::sync::OnceLock<(u64, crate::d3d12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -150,7 +150,7 @@ pub(crate) struct Shadow {
 /// and the buffers placed in it from another 64 KiB line on
 /// ([`Shadow::on_element`]).
 struct Lines {
-    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    heap: crate::d3d12::ID3D12Heap,
     /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
     bytes: u64,
     /// By the heap byte it starts at: the buffer from there to the heap's
@@ -1656,7 +1656,7 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
 /// these grew with it).
-pub(crate) fn memory_line() {
+pub(crate) fn memory_line(reaper_baseline: &mut crate::host::reaper_meter::Sample) {
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -1674,9 +1674,11 @@ pub(crate) fn memory_line() {
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();
     let waiting = crate::host::retired_waiting();
+    let reaper = crate::host::reaper_meter::Sample::now();
+    let previous = std::mem::replace(reaper_baseline, reaper);
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}; {}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1684,6 +1686,7 @@ pub(crate) fn memory_line() {
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        reaper.line(previous),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -1709,6 +1712,7 @@ pub(crate) fn memory_line() {
         numbered[5] >> 20,
     );
     crate::descriptor::host::returned_line();
+    crate::lifetime::backing::line();
     crate::descriptor::stage::memory_line();
     crate::host::landed_line();
     crate::hold::line();
@@ -1926,7 +1930,7 @@ impl Shadow {
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once, a
     /// call into it otherwise at every view.
-    pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
+    pub(crate) fn host_shape(&self) -> (u64, crate::d3d12::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
@@ -1935,6 +1939,9 @@ impl Shadow {
     }
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        if crate::buffer_trace::enabled() && len != 0 {
+            crate::buffer_trace::emit(format_args!("op=shadow id={} guest={start:#x} logical={len} host={gpu:#x}", crate::buffer_trace::id(&buffer)));
+        }
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);

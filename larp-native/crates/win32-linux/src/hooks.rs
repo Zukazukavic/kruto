@@ -10,6 +10,23 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
 
+/// A stable DXGI descriptor and its pinned native resources, not just an HWND.
+/// Detachment prevents future frames; it must not revoke the descriptor.
+///
+/// # Safety
+/// The returned address must be a readable DXGI descriptor (including
+/// its native handles) for the entire lifetime of this owner.
+pub unsafe trait AttachedWindow: Send + Sync {
+    fn descriptor(&self) -> usize;
+    fn attached(&self) -> bool;
+    fn presenting(&self, width: u32, height: u32);
+}
+pub enum TitleOutput {
+    Legacy,
+    Unavailable,
+    Attached(std::sync::Arc<dyn AttachedWindow>),
+}
+
 /// The host process's hooks.
 #[derive(Clone, Copy, Default)]
 pub struct Hooks {
@@ -49,6 +66,8 @@ pub struct Hooks {
     /// The window the title presents to, as the DXGI layer takes an HWND;
     /// the layer then makes no window of its own.
     pub title_window: Option<fn() -> Option<usize>>,
+    /// If supplied, distinguish a missing embedded output from permission to create a fallback.
+    pub title_output: Option<fn() -> TitleOutput>,
     /// A window's caption (the layer writes the frame rate into it).
     pub set_window_text: Option<fn(hwnd: usize, text: &str) -> bool>,
     /// The layer presents `width` x `height` buffers to the window `hwnd` from now on (its
@@ -67,6 +86,7 @@ static NONE: Hooks = Hooks {
     set_foreign_event: None,
     add_vectored_exception_handler: None,
     title_window: None,
+    title_output: None,
     set_window_text: None,
     presenting: None,
 };

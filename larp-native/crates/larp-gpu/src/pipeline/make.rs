@@ -32,7 +32,7 @@
 //! and a supported title watchdog, an existing cached compute pipeline is
 //! loaded on first dispatch. Newly compiled compute pipelines stay resident.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -321,6 +321,8 @@ impl Pending {
         }
         self.diag.publish();
         self.warmed.store(true, Ordering::Relaxed);
+        // Relinquish this claim before even a title-thread maker can take over.
+        self.maker.store(0, Ordering::SeqCst);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -332,6 +334,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
 
@@ -1395,6 +1407,11 @@ fn quad_key(key: &str) -> String {
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
+#[cfg(test)]
+pub(super) fn has_host_pipeline(key: &str) -> bool {
+    SHARED.lock().unwrap().as_ref().is_some_and(|shared| shared.contains_key(key))
+}
+
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1450,7 +1467,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// with fading draws but never use the mask. A first request for a new
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    begin_input_hold(&HOLD, HOLD_STARTED.get().copied());
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         super::manifest::load();
@@ -1500,6 +1517,27 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
+
+pub(super) static HOLD_STARTED: OnceLock<fn()> = OnceLock::new();
+
+fn begin_input_hold(hold: &AtomicBool, started: Option<fn()>) {
+    hold.store(true, Ordering::Relaxed);
+    if let Some(started) = started {
+        started();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn starting_the_hold_notifies_the_host_with_the_gate_closed() {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static CALLED: AtomicBool = AtomicBool::new(false);
+    begin_input_hold(&HELD, Some(|| {
+        assert!(HELD.load(Ordering::Relaxed));
+        CALLED.store(true, Ordering::Relaxed);
+    }));
+    assert!(CALLED.load(Ordering::Relaxed));
+}
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
@@ -1751,6 +1789,12 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
@@ -1759,6 +1803,12 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 impl Queue {
@@ -1767,7 +1817,14 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
@@ -1794,6 +1851,7 @@ impl Queue {
     }
 
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
@@ -1803,14 +1861,40 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| {
-                std::iter::from_fn(|| self.queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })?;
+            .or_else(|| self.pop_graphics())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         p.diag.claim("worker");
         Some(p)
+    }
+
+    /// The first queued graphics pipeline none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of
+    /// the front; else the front one. Only the order changes, never what is made.
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        // A queued entry can have been asked for since, and claimed.
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1917,13 +2001,68 @@ pub(super) fn published_before_registration() {
     });
 }
 
-fn next(worker: usize) -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+/// Owns the worker's first-compile marks until its next pop or thread exit.
+struct WorkerSlot<'a> {
+    index: usize,
+    queue: &'a Mutex<Queue>,
+}
+
+impl Drop for WorkerSlot<'_> {
+    fn drop(&mut self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).done(self.index);
+        WORKERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl<'a> WorkerSlot<'a> {
+    fn new(index: usize, queue: &'a Mutex<Queue>) -> Self {
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        Self { index, queue }
+    }
+
+    fn next(&self) -> Arc<Pending> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(p) = queue.pop(self.index) {
+                return p;
+            }
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+
+    fn run_next(&self, run: impl FnOnce(&Arc<Pending>)) {
+        let p = self.next();
+        let _making = Making::new(&p.maker, worker_id(self.index));
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        let _job = WorkerJob { worker: self, p: &p };
+        run(&p);
+    }
+}
+
+/// Retire the claim before `Making` clears its owner. A parked driver-fault
+/// thread never runs these destructors; `lost` still accounts for it instead.
+struct WorkerJob<'a> {
+    worker: &'a WorkerSlot<'a>,
+    p: &'a Pending,
+}
+
+impl Drop for WorkerJob<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let queue = self.worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+            // A blob-only warmup may already have released p for another maker.
+            if self.p.maker.load(Ordering::Acquire) == worker_id(self.worker.index)
+                && self.p.made.set(None).is_ok()
+            {
+                self.p.diag.publish();
+            }
+            drop(queue);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+        finished();
     }
 }
 
@@ -2109,6 +2248,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         builder = builder.stack_size(stack);
     }
     let spawned = builder.spawn(move || {
+        let worker = WorkerSlot::new(slot, &QUEUE);
         WORKER_SLOT.set(slot);
         let boost = worker_boost_enabled();
         let _handle = boost.then(|| WorkerHandle::register(slot));
@@ -2119,40 +2259,35 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             if let Some((i, steady)) = hold_role
                 && leaves(i, steady, holding_input())
             {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
             }
             let asked = Instant::now();
-            let p = next(slot);
-            if boost_on_pop(boost, lock, mark, &p, || set_own_thread_priority(true)) {
-                BOOSTS.fetch_add(1, Ordering::Relaxed);
-            }
-            let want = raised_now(holding_input(), raise_in_hold());
-            raised = set_own_priority(boost, lock, mark, raised, want, |normal| { set_own_thread_priority(normal); });
-            let began = Instant::now();
-            BUSY.fetch_add(1, Ordering::Relaxed);
-            {
-                // If the compiler crashes in here this thread never
-                // returns: `lost` accounts for what follows for it.
-                let _making = Making::new(&p.maker, worker_id(slot));
-                let _compile = Compile::begin(slot, &p);
-                p.make();
-            }
+            worker.run_next(|p| {
+                if boost_on_pop(boost, lock, mark, p, || set_own_thread_priority(true)) {
+                    BOOSTS.fetch_add(1, Ordering::Relaxed);
+                }
+                let want = raised_now(holding_input(), raise_in_hold());
+                raised = set_own_priority(boost, lock, mark, raised, want, |normal| { set_own_thread_priority(normal); });
+                let began = Instant::now();
+                {
+                    // If the compiler crashes in here this thread never
+                    // returns: `lost` accounts for what follows for it.
+                    let _compile = Compile::begin(slot, p);
+                    p.make();
+                }
+                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+            });
             if boost {
                 raised = after_made(lock, mark, raised);
             }
-            BUSY.fetch_sub(1, Ordering::Relaxed);
-            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-            finished();
         }
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "host pipeline workers: one not started");
         false
     } else {
-        WORKERS.fetch_add(1, Ordering::Relaxed);
         true
     }
 }
@@ -2554,15 +2689,29 @@ fn amd_host() -> bool {
 /// A translator or driver update retries guarded pipelines automatically;
 /// bare-key lines apply regardless.
 fn warm_fingerprint() -> String {
+    warm_fingerprint_for(larp_shader::emit::fence_global_writes(), amd_host(), driver_version())
+}
+
+fn warm_fingerprint_for(global_fence: bool, amd: bool, driver: i64) -> String {
     let mut h = blake3::Hasher::new();
-    for source in larp_shader::sources() {
-        h.update(&(source.len() as u64).to_le_bytes());
-        h.update(source.as_bytes());
+    // warm-bad hashes translator sources only. Replay just the fence edit,
+    // not the older translation-cache compatibility recipes.
+    for &source in larp_shader::sources() {
+        crate::source_spans::Source::for_fence(source, global_fence).feed_prefixed(&mut h);
     }
+    if global_fence { h.update(b"LARP_FENCE_GLOBAL_WRITES=1"); }
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
-    h.update(&[u8::from(amd_host())]);
-    h.update(&driver_version().to_le_bytes());
+    h.update(&[u8::from(amd)]);
+    h.update(&driver.to_le_bytes());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+#[test]
+fn warm_bad_fingerprints_preserve_legacy_off_and_tag_fence_on() {
+    // Independent hashes of the upstream-130-picks sources, and those sources
+    // with owner-1208's fence edit and tag, for the same non-AMD adapter and driver.
+    assert_eq!(warm_fingerprint_for(false, false, 1234), "133f20482d0fc638");
+    assert_eq!(warm_fingerprint_for(true, false, 1234), "e42dca373b1cf833");
 }
 
 /// The host adapter's user-mode driver version (DXGI's
@@ -2929,6 +3078,7 @@ fn lost(slot: usize) {
     let Some(p) = job else {
         return;
     };
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
         key = p.key,
@@ -3126,15 +3276,7 @@ mod tests {
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-        let shader = Arc::new(Shader {
-            stage,
-            hash: name.to_owned(),
-            container: Default::default(),
-            original_rows: false, fallback: OnceLock::new(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-        });
-        Arc::new(Pending::new(vec![shader], None))
+        Arc::new(Pending::new(vec![shader(stage, name)], None))
     }
 
     #[cfg(all(larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
@@ -3328,6 +3470,91 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            original_rows: false,
+            fallback: OnceLock::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+        })
+    }
+
+    /// What worker `worker` pops, by its shaders' names.
+    fn took(queue: &mut Queue, worker: usize) -> String {
+        let p = queue.pop(worker).expect("a pipeline queued");
+        p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+    }
+
+    #[test]
+    fn graphics_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] = ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| Arc::new(Pending::new(vec![m.clone(), p.clone()], None));
+        let mut queue = Queue::new();
+        let [a1, a2, b1, c1] = [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)];
+        for p in [&a1, &a2, &b1, &c1] {
+            queue.push(p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: a2 waits, not compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        let asked = of(&m1, &pe);
+        queue.push(&asked, REQUESTED);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 made a1: m1 is compiled, a2 is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        let [e1, e2] = [of(&m4, &pf), of(&m4, &pg)];
+        queue.push(&e1, QUEUED);
+        queue.push(&e2, QUEUED);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
+        // A quad mask variant shares its base's mesh program, not its pixel one.
+        let quad = Pending::quad_of(&a1);
+        let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
+        assert_eq!(base[0], variant[0]);
+        assert_ne!(base[1], variant[1]);
+    }
+
+    #[test]
+    fn worker_unwind_does_not_bypass_a_matching_front_job() {
+        for released in [false, true] {
+            let queue = Mutex::new(Queue::new());
+            let shared = shader("mesh", "shared");
+            let of = |m| Arc::new(Pending::new(vec![m], None));
+            let [first, matching, other] = [of(shared.clone()), of(shared), of(shader("mesh", "other"))];
+            for p in [&first, &matching, &other] {
+                queue.lock().unwrap().push(p, QUEUED);
+            }
+            WAITING.fetch_add(1, Ordering::Relaxed); // run_next retires one job
+            let unwind = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let worker = WorkerSlot::new(0, &queue);
+                    worker.run_next(|p| {
+                        assert!(Arc::ptr_eq(p, &first));
+                        if released {
+                            // A draw reclaimed the warmed pipeline before the old maker unwound.
+                            assert!(p.release_if_unasked(false));
+                            queue.lock().unwrap().push(p, REQUESTED);
+                            assert!(claim(p));
+                        }
+                        panic!("after claim");
+                    });
+                }).join()
+            });
+            assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"after claim"));
+            assert!(Arc::ptr_eq(&queue.lock().unwrap().pop(1).unwrap(), &matching));
+            assert_eq!(first.made.get().map(Option::is_none), (!released).then_some(true));
+            assert_eq!(first.maker.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]
@@ -4184,4 +4411,16 @@ mod leave_out_tests {
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
     }
+}
+
+/// Exercise the normal title draw path with a compiled test PSO, without a retail shader.
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn with_test_pipeline(host: HostPipeline, run: impl FnOnce(crate::object::This)) {
+    let pending = Pending::new(vec![], None);
+    assert!(pending.made.set(Some(host)).is_ok());
+    let mut pipe = super::Pipeline {
+        object: super::Object::new(&super::FUNCTIONS), packet: [0; 8], shaders: vec![],
+        bound: Default::default(), host: Arc::new(pending), quad: Default::default(), builder: false,
+    };
+    run((&raw mut pipe).cast());
 }

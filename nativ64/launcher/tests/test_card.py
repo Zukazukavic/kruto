@@ -351,8 +351,8 @@ class Vkd3dChoices(CardHome):
         self.assertEqual([c.value for c in config.choices], ["fault", "fault,breadcrumbs", "fault,no_descriptor_heap", ""])
         self.assertEqual((prefix.default, config.default), ("prefix-diag2", "fault"))
         self.assertIn("1,000,000", prefix.description)
-        self.assertIn("mouths", config.description)
-        self.assertIn("kHqDK7", config.description)
+        self.assertIn("older descriptor path", config.description)
+        self.assertIn("command-list breadcrumbs", config.description)
 
     def test_they_reach_the_run(self):
         c = self.compose("amd", values={"VKD3D_PREFIX": "prefix-bigheap", "VKD3D_CONFIG": "fault,no_descriptor_heap"})

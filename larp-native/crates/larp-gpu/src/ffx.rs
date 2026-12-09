@@ -154,7 +154,7 @@ pub fn surface_format(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMA
 /// `ffxApiGetResourceDX12`: a texture of the host device in `state`, as a
 /// description names it.
 pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Resource {
-    use windows::Win32::Graphics::Direct3D12::{
+    use crate::d3d12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };

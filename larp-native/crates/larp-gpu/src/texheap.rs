@@ -41,12 +41,26 @@
 use std::ffi::c_void;
 use once_cell::sync::OnceCell;
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use crate::d3d12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FailedPlace {
+    resource: *mut c_void,
+    allocation: *mut c_void,
+}
+
+// The shim transfers one IUnknown reference per non-null output.
+unsafe fn release_native(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        crate::release_scope::com(unsafe { windows::core::IUnknown::from_raw(ptr) });
+    }
+}
+
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void, failed: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -59,6 +73,8 @@ unsafe extern "C" {
         saved: *mut u64,
         heap: *mut *mut c_void,
         offset: *mut u64,
+        failed: *mut FailedPlace,
+        refuse_attach: i32,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
@@ -98,7 +114,10 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
-            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+            let mut failed = [std::ptr::null_mut(); 4];
+            let hr = larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator, failed.as_mut_ptr());
+            for owner in failed { release_native(owner); } // pools before allocator
+            hr.ok()?;
             Ok(Allocator(allocator))
         })()
     };
@@ -128,12 +147,24 @@ pub(crate) fn texture(
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
+    place(host, desc, state, false, |_| {})
+}
+
+#[track_caller]
+fn place(
+    host: &crate::host::Host,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    refuse_attach: bool,
+    mut observe_failure: impl FnMut(&ID3D12Resource),
+) -> Option<ID3D12Resource> {
     let allocator = ALLOCATOR.get_or_init(|| make_allocator(host)).as_ref()?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved, mut heap, mut offset) = (0u64, 0u32, 0u64, std::ptr::null_mut(), 0u64);
     let grow = crate::cardmem::may_grow(BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
+    let mut failed = [FailedPlace::default(); 2];
     let made = unsafe {
         larp_d3d12ma_texture(
             allocator.0,
@@ -147,8 +178,20 @@ pub(crate) fn texture(
             &mut saved,
             &mut heap,
             &mut offset,
+            failed.as_mut_ptr(),
+            refuse_attach.into(),
         )
     };
+    for attempt in failed {
+        // The failed attachment did not transfer ownership to the resource.
+        // Enqueue in dependency order; the allocation still backs the image.
+        if !attempt.resource.is_null() {
+            let resource = unsafe { ID3D12Resource::from_raw(attempt.resource) };
+            observe_failure(&resource);
+            drop(resource);
+        }
+        unsafe { release_native(attempt.allocation) };
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -175,6 +218,7 @@ pub(crate) fn texture(
     let texture = unsafe { ID3D12Resource::from_raw(texture) };
     // Its heap, held a while once the allocator lets it go (larp #1181): a
     // heap of the pools, or one of its own (the texture's size).
+    crate::lifetime::backing::allocate(&texture, heap as usize, offset, bytes, if how & 3 == 2 { bytes } else { BLOCK });
     crate::heaphold::placed(heap, if how & 3 == 2 { bytes } else { BLOCK });
     if crate::heaphold::tracing() {
         // SAFETY: the caller's whole description.
@@ -218,7 +262,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 /// releases the `D3D12MA::Allocation` held as the texture's private data).
 #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
 mod tests {
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
     use windows::core::Interface;
@@ -249,6 +293,28 @@ mod tests {
             Flags: flags,
             ..Default::default()
         }
+    }
+
+    #[test]
+    #[ignore = "requires placed D3D12 resources"]
+    fn device_outer_unlock_failed_placed_attachment() {
+        let gpu = gputest::gpu();
+        let before = super::bytes().map_or(0, |b| b[1]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = crate::queue::split_tests::PresentQueue::new();
+        q.during_turn(|| {
+            let result = super::place(gpu.host, &desc(256, 256, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                D3D12_RESOURCE_STATE_RENDER_TARGET, true, |resource| {
+                    let tx = tx.clone();
+                    assert!(crate::host::on_destroy(resource, move || {
+                        let _ = tx.send(super::bytes().unwrap()[1]);
+                    }));
+                });
+            assert!(result.is_none());
+            assert!(rx.try_recv().is_err());
+        });
+        assert!(rx.try_recv().unwrap() > before, "allocation must outlive the resource");
+        assert_eq!(super::bytes().unwrap()[1], before);
     }
 
     #[test]
@@ -316,7 +382,7 @@ mod tests {
             list.ResourceBarrier(&[transition(&small, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyTextureRegion(&at(&back), 0, 0, 0, &whole, None);
             list.Close().unwrap();
-            direct.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            direct.ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(list.cast().unwrap())]));
             finish(device, &direct, "a copy into the placed texture and back");
         }
         assert!(words(&back, pattern.len()) == pattern, "the placed texture did not hold what was copied into it");

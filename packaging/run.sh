@@ -18,6 +18,11 @@ export NATIV64_VKD3D_ROOT=${NATIV64_VKD3D_ROOT:-$here/lib/vkd3d}
 export LARP_SHADER_REPLACE=${LARP_SHADER_REPLACE:-$here/nativ64/target/shader-replace}
 export LARP_DXCOMPILER=${LARP_DXCOMPILER:-$here/lib/dxc/libdxcompiler.so}
 
+export LARP_FSR4_LIBRARY=${LARP_FSR4_LIBRARY:-$here/lib/fsr4/liblarp_fsr4.so}
+if [[ -d $here/lib/fsr4/assets ]]; then
+    export LARP_FSR4_ASSETS=${LARP_FSR4_ASSETS:-$here/lib/fsr4/assets}
+fi
+
 # The launcher's card names: the first NVIDIA and the first AMD card by PCI vendor, each named
 # by the part of its pci.ids name that its Vulkan name holds too ("GeForce RTX 4080",
 # "Radeon RX 7900 XT"), else "NVIDIA" or "AMD". config.toml's card_nvidia and card_amd win.
@@ -67,7 +72,16 @@ note() { printf '  note  %s\n' "$*"; }
 # ldd_clean <file>: every library the file needs is found (with the release's own copies).
 ldd_clean() {
     local out
-    out=$(LD_LIBRARY_PATH="$here/lib/deps:$here/lib/dxc:$here/lib/dxil-spirv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$1" 2>&1) || true
+    out=$(LD_LIBRARY_PATH="$here/lib/deps:$here/lib/dxc:$here/lib/dxil-spirv${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ldd "$1" 2>&1) || {
+        fail "$(basename -- "$1"): cannot inspect ELF dependencies: $out"
+        return
+    }
+    # ldd includes transitive dependencies. Neither runner may require X libraries
+    # at process startup; the X11 backend loads libxcb only when selected.
+    if [[ ${1##*/} == nativ64-run ]] && grep -Eq '^[[:space:]]*([^[:space:]]*/)?lib(X11|xcb|Xi)[.-]' <<<"$out"; then
+        fail "$(basename -- "$1"): X11 libraries in startup dependency closure"
+        return
+    fi
     if grep -q 'not found' <<<"$out"; then
         fail "$(basename -- "$1"): $(grep 'not found' <<<"$out" | awk '{print $1}' | tr '\n' ' ')not found"
         return
@@ -94,6 +108,13 @@ self_check() {
         && pass "vkd3d-proton: $(cd "$NATIV64_VKD3D_ROOT" && ls -d prefix-* | tr '\n' ' ')" \
         || fail "no vkd3d-proton prefix-diag2 in $NATIV64_VKD3D_ROOT"
     [[ -f $LARP_DXCOMPILER ]] && pass "DirectX Shader Compiler library" || fail "no libdxcompiler.so at $LARP_DXCOMPILER"
+    ldd_clean "$LARP_FSR4_LIBRARY"
+    if [[ -d $here/lib/fsr4/assets ]]; then
+        (cd "$here/lib/fsr4/assets" && sha256sum --quiet -c ../assets.sha256) \
+            && pass "bundled model and shader checksums" || fail "damaged model assets"
+    else
+        note "no bundled model assets; native FSR 3.1 remains available"
+    fi
     local n
     n=$(find "$LARP_SHADER_REPLACE" -name '*.dxil' 2>/dev/null | wc -l)
     [[ $n -gt 0 ]] && pass "larp's replacement shaders: $n compiled" || fail "no compiled replacement shaders in $LARP_SHADER_REPLACE"
@@ -106,7 +127,7 @@ self_check() {
             printf '%s\n%s\n' "$need" "$have" | sort -V -C && pass "glibc $have (needs $need)" || fail "glibc $have is older than the $need the binaries need: build from source"
         fi
     fi
-    # The system's side: the Vulkan loader and a driver, Wayland, systemd's user scopes.
+    # The system's side: the Vulkan loader and a driver, display libraries, systemd's user scopes.
     local cache
     cache=$(ldconfig -p 2>/dev/null || /sbin/ldconfig -p 2>/dev/null || true)
     if grep -q 'libvulkan\.so\.1 ' <<<"$cache"; then pass "Vulkan loader (libvulkan.so.1)"; else fail "no Vulkan loader (libvulkan.so.1): install vulkan-icd-loader / libvulkan1"; fi
@@ -115,8 +136,13 @@ self_check() {
     else
         fail "no Vulkan driver manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d"
     fi
-    if grep -q 'libwayland-client\.so\.0 ' <<<"$cache"; then pass "Wayland client library"; else fail "no libwayland-client.so.0"; fi
-    [[ -n ${WAYLAND_DISPLAY:-} ]] && pass "Wayland session ($WAYLAND_DISPLAY)" || note "no Wayland session now (WAYLAND_DISPLAY unset): play runs need one"
+    if grep -q 'libwayland-client\.so\.0 ' <<<"$cache"; then pass "Wayland client library"; else note "no libwayland-client.so.0 for Wayland"; fi
+    if grep -q 'libxcb\.so\.1 ' <<<"$cache"; then pass "X11 client library"; else note "no libxcb.so.1 for X11"; fi
+    if [[ -n ${WAYLAND_DISPLAY:-} || -n ${DISPLAY:-} ]]; then
+        pass "graphical display configured (Wayland or X11)"
+    else
+        note "no graphical display configured: play needs Wayland or X11 unless explicitly headless"
+    fi
     [[ -n ${NATIV64_CARD_NVIDIA:-} ]] && pass "NVIDIA card: ${NATIV64_CARD_NVIDIA}" || note "no NVIDIA card found"
     [[ -n ${NATIV64_CARD_AMD:-} ]] && pass "AMD card: ${NATIV64_CARD_AMD}" || note "no AMD card found"
     command -v systemd-run >/dev/null && pass "systemd-run (memory bound of a run)" || note "no systemd-run: runs are not memory bounded"

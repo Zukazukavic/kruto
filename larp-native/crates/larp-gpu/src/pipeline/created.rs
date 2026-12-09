@@ -45,7 +45,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, TryLockError};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use super::Shader;
 use super::host::GraphicsState;

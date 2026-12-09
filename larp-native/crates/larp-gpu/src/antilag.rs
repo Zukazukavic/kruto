@@ -193,7 +193,7 @@ fn api(make: bool) -> Option<&'static Api> {
     loaded.as_ref().ok()
 }
 
-fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Api, String> {
+fn create(device: &crate::d3d12::ID3D12Device) -> Result<Api, String> {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows::core::s;
     type Create = unsafe extern "system" fn(

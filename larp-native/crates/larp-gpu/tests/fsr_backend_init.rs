@@ -158,6 +158,7 @@ unsafe extern "system" fn gdpa(_: vk::Device, name: *const c_char) -> vk::PFN_vk
     Some(unsafe { std::mem::transmute::<*const (), unsafe extern "system" fn()>(p) })
 }
 unsafe extern "C" {
+    fn larp_fsr_release(handle: usize);
     fn larp_fsr_create(
         p: vk::PhysicalDevice,
         d: vk::Device,
@@ -199,7 +200,8 @@ fn preactivation_errors_release_all_acquired_handles() {
             acquired[(step - 1) as usize],
             "wrong allocation path at step {step}"
         );
-        assert_eq!(handle, 0);
+        assert_ne!(handle, 0, "creation must hand the partial owner back to Rust");
+        unsafe { larp_fsr_release(handle) };
         assert_eq!(LIVE.load(Relaxed), 0, "leaked objects after step {step}");
     }
 }

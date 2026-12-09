@@ -725,7 +725,7 @@ mod blend {
     use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::core::s;
 
@@ -907,9 +907,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use crate::release_scope::Mutex;
 
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};

@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::host::{Host, HostList};
 
@@ -69,7 +69,50 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+pub(crate) struct Back<K = Arc<buffers::Kept>, I = Arc<crate::resource::HostTexture>> {
+    kept: K,
+    _pin: Option<crate::lifetime::backing::Pin>,
+    _source: I,
+    sent: u64,
+}
+
+fn recorded_with<K, I>(work: Vec<(K, I)>, frame: u64, pin: impl Fn(&I) -> Option<crate::lifetime::backing::Pin>) -> Vec<Back<K, I>> {
+    work.into_iter().map(|(kept, source)| Back { kept, _pin: pin(&source), _source: source, sent: frame }).collect()
+}
+
+fn recorded(work: Vec<(Arc<buffers::Kept>, Arc<crate::resource::HostTexture>)>, frame: u64) -> Vec<Back> {
+    use crate::lifetime::backing::{pin, Owner};
+    recorded_with(work, frame, |source| pin(&source.texture, Owner::Recording))
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn first_back_for_test(list: &HostList, resource: crate::object::This) -> std::sync::Weak<buffers::Kept> {
+    // As after behind(): the submission has the first copy, no main-list writer.
+    let _copy = crate::resource::host_copy(resource).unwrap();
+    buffers::texture_buffer(resource as usize, buffers::Case::ReadMap).unwrap();
+    let work = buffers::written(&[]);
+    assert_eq!(work.len(), 1);
+    let weak = Arc::downgrade(&work[0].0);
+    list.defer_texture_backs(recorded(work, 0));
+    weak
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires the device"]
+fn device_first_back_counts_withdrawn_allocation_without_writer() {
+    use crate::{gputest, lifetime::backing, list::TestList, queue::split_tests::Target};
+    let _gpu = gputest::gpu();
+    let source = Target::of(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
+    let allocation = backing::get(&crate::resource::host_copy(source.0).unwrap().texture).unwrap();
+    let list = TestList::new();
+    first_back_for_test(crate::list::host_list(list.0).unwrap(), source.0);
+    drop(source);
+    assert!(allocation.bytes > 0);
+    assert_eq!(backing::withdrawn_for_test(allocation.clone()), allocation.bytes);
+    drop(list);
+    assert_eq!(backing::withdrawn_for_test(allocation), 0);
+}
 
 /// Explicit CPU mirror of a size qword in otherwise GPU-owned staging: the bytes
 /// `[from, to)` of it that a submission's card writes changed. Keep the
@@ -333,16 +376,16 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(recorded(kept, frame));
     }
     Some(list)
 }
 
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
-pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+pub(crate) fn ran(backs: &[Back]) {
+    for back in backs {
+        buffers::ran(&back.kept, back.sent);
     }
 }
 
@@ -453,6 +496,16 @@ pub(crate) fn report(frames: f64) {
 mod source_dedup_tests {
     use super::first_pointer;
     use std::sync::Arc;
+
+    #[test]
+    fn first_copy_without_a_main_list_writer_owns_its_source_until_landing() {
+        let source = Arc::new(());
+        let live = Arc::downgrade(&source);
+        let behind = super::recorded_with(vec![((), source)], 7, |_| None);
+        assert_eq!(live.strong_count(), 1);
+        drop(behind);
+        assert_eq!(live.strong_count(), 0);
+    }
 
     #[test]
     fn first_pointer_skips_only_prior_occurrences_of_the_same_allocation() {

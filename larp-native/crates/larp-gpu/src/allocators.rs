@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.

@@ -28,7 +28,7 @@
 //! it is handed.
 
 #[cfg(larp_vk_fsr)]
-mod vulkan;
+pub(crate) mod vulkan;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -199,6 +199,8 @@ pub fn version(library: ffx::Library) -> Option<String> {
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
 /// releases its resources at once.
 struct Runtime {
+    /// A zero dispatch size selects the context's maximum, not the output image size.
+    max_upscale: [u32; 2],
     #[cfg(larp_vk_fsr)]
     native: Option<Box<dyn vulkan::ContextBackend>>,
     /// The runtime that made it.
@@ -316,6 +318,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
                 (
                     Context {
                         runtime: Some(Arc::new(Runtime {
+                            max_upscale: title.max_upscale,
                             library,
                             native: Some(feature),
                             context: Mutex::new(std::ptr::null_mut()),
@@ -408,6 +411,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     (
         Context {
             runtime: Some(Arc::new(Runtime {
+                max_upscale: title.max_upscale,
                 library,
                 context: Mutex::new(context),
                 #[cfg(larp_vk_fsr)]
@@ -508,7 +512,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let output_state = ffx::STATE_UNORDERED_ACCESS;
+        #[cfg(larp_vk_fsr)]
+        let output_state = if runtime.native.is_some() && crate::resource::host_resource(named[OUTPUT]).is_some_and(|r| {
+            let desc = unsafe { r.GetDesc() };
+            desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+                && !desc.Flags.contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        }) { 1 << 5 /* FFX COPY_DEST */ } else { output_state };
+        let needs = |i: usize| if i == OUTPUT { output_state } else { ffx::STATE_COMPUTE_READ };
         let moved: Vec<(usize, u32, u32)> = (0..7)
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
             .filter(|&i| title.resources[i].state & needs(i) == 0)
@@ -517,15 +528,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
+        let mut host: Vec<_> = (0..OUTPUT).map(|i| crate::dlss::input_resource(list, named[i])).collect();
+        let output = crate::dlss::UpscaleOutput::lookup(list, named[OUTPUT], legacy_state(output_state));
+        host.push(output.as_ref().map(|o| o.texture()));
+        let recorded = output.as_ref().and_then(|o| o.observer(list));
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        #[cfg(larp_vk_fsr)]
-        let mut native_inputs = Ok(());
         #[cfg(larp_vk_fsr)]
         if runtime.native.is_some() {
             for i in 0..OUTPUT {
@@ -535,19 +542,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 if let Some((copy, _)) = crate::resource::host_side(named[i]) {
                     list.brackets_layout(&copy);
                 }
-                let dxgi = crate::resource::declared_format(named[i]);
-                if crate::vk_interop::requires_srgb_decode(
-                    title.resources[i].description.format,
-                    dxgi,
-                ) {
-                    native_inputs = Err(format!(
-                        "FSR input {i} needs an sRGB sampled view (DXGI {dxgi})"
-                    ));
-                }
             }
         }
         let mut result = None;
-        if missing.is_empty() {
+        // Native interop diagnoses even missing images with the title slot and format.
+        #[cfg(larp_vk_fsr)]
+        let check_resources = runtime.native.is_some();
+        #[cfg(not(larp_vk_fsr))]
+        let check_resources = false;
+        if missing.is_empty() || check_resources {
             let mut d = title;
             crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
@@ -561,12 +564,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             #[cfg(larp_vk_fsr)]
             if let Some(native) = &runtime.native {
                 result = Some(
-                    match native_inputs.and_then(|()| native.evaluate(list, &host, &mut d)) {
+                    match native.evaluate(list, &host, &mut d, recorded.as_ref().map(|f| f as &dyn Fn([u32; 2]))) {
                         Ok(()) => ffx::OK,
-                        Err(why) => {
-                            vulkan::disable(&why);
-                            ffx::ERROR
-                        }
+                        Err(_) => ffx::ERROR,
                     },
                 );
             }
@@ -588,7 +588,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     };
                 }
                 let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+                let code = unsafe { (api.dispatch)(&mut *context, &d.header) };
+                if code == ffx::OK && let Some(recorded) = &recorded {
+                    recorded(if d.upscale == [0; 2] { runtime.max_upscale } else { d.upscale });
+                }
+                result = Some(code);
             }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -639,8 +643,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     #[cfg(larp_vk_fsr)]
-    if code != ffx::OK && runtime.native.is_some() {
-        vulkan::disable("FSR dispatch recorded no output");
+    if !ran && let Some(native) = &runtime.native {
+        native.missing_list();
     }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
@@ -734,3 +738,6 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
     }
 }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+mod hud_tests;

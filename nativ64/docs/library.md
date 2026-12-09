@@ -110,13 +110,51 @@ the event node of js0, set from a thread of ours (`src/gameinput/rumble.rs`). A 
 force feedback or a node that cannot be opened for writing is one log line. A DualSense's
 light bar (`NATIV64_DS_LIGHTBAR=RRGGBB`) and adaptive triggers (asked for by a title's patches)
 go to its `/dev/hidraw*` node in Sony's output report, without the motor flags
-(`src/gameinput/playstation.rs`).
-A title's patches can turn on Darner's mouse and keyboard (`src/gameinput/mnk.rs`): the keys
-and mouse buttons held then make the keyboard's share of each reading by Darner's table and
-`bindings.ini`, the mouse buttons by the player's seat, and mouse motion goes to the title's
-camera instead of the stick; the window lets the mouse go while the title shows a menu and
-takes it back after.
-Reading callbacks are stored and never fire.
+(`src/gameinput/playstation.rs`). Reading callbacks are stored and never fire.
+
+### Direct mouse and keyboard prompts
+
+Set `LARP_MNK=1` to request direct camera input at startup, or save `darner_mouse = on`
+in `larp-settings.ini`. `LARP_MNK=0` overrides the file and keeps mouse-to-stick input. A refused camera
+hook leaves the ordinary controls in place. `NATIV64_KBM=0` prevents activation.
+
+Click to capture the pointer. Motion adds to stick look in play and selects a segment
+while the weapon wheel is open. F10 releases the pointer. Neither the camera nor the
+wheel takes motion while input is gated.
+
+The same request installs the menu and map hooks (`src/hooks/menuhook.rs`,
+`src/hooks/mapmouse.rs`), and only after the camera hook succeeds. In a menu the pointer is
+free: a click selects the item under it, and the wheel moves through a list one row per
+notch. The hook checks that the item is still live before it confirms a click. On the pause
+map the drag pans and the wheel zooms around the pointer. Positions go through the window's
+fit and then the 16:9 stage. On wide output a press in a side band is not a click, even if
+the pointer moves into the stage before the title reads it.
+
+An explicit PC map or `NATIV64_CONTROLS_INI` keeps its bindings. Otherwise the direct
+camera uses the Darner map. `LARP_MNK_BINDINGS` names a replacement Darner file.
+Its built-in map uses `Sprint = Shift` and `SprintMode = TapA`. Hold Shift while moving
+on foot. `Click` clicks the left stick once, `HoldLs` holds it, `TapA` taps A repeatedly,
+and `HoldA` holds A. Without `SprintMode`, a custom sprint key still presses A.
+For a ground driver, forward and back become gas and brake. Left and right steer, and
+the interact key sounds the horn. These rules do not apply to a passenger or pilot.
+
+Set `LARP_PROMPTS=keys` to request key labels for supported static pad icons. If the icon
+movie cannot be redrawn, the game keeps its original icons. A label names a button, not its current action. Animated prompts stay stock. Reconnecting a pad does not change
+the labels. Restart to change maps or prompt style.
+
+## Native wide output
+
+`LARP_RESOLUTION` overrides `resolution` in `larp-settings.ini`. Only `3440x1440`,
+`5120x1440` and `2560x1080` select the native wide profile. It reports one 60 Hz SDR
+mode to guest DXGI. The presenter uses that size even with a 3840x2160 UI plane.
+A mismatched image or display patch stops startup before the device opens.
+
+For native wide output, radar placement defaults to `centered` and scale to `100%`. The
+scene fills the screen and the HUD is drawn in a centered 16:9 area. In that mode larp does
+no HUD tracking at all. `LARP_HUD_PLACEMENT='screen edges'` is experimental: larp then
+tracks which overlay writes carry a corrected picture, fixed for the whole run at startup.
+After an indirect write or a mixed overlay update it can stretch a piece of the HUD for a
+frame. These settings do not change the window or the camera FOV.
 
 ## Windowing (`src/windowing.rs`)
 

@@ -59,6 +59,9 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+const MOUSE_HELP: &str = "Startup only. The mouse turns the camera directly. F10 releases it; click to capture again. With the default bindings, hold Shift while moving to sprint.";
+const MOUSE_WHEN: When = When::Start("the mouse camera hook is installed at startup");
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -73,7 +76,7 @@ impl Opt {
         let value = self.written();
         if matches!(self.def.target, Target::OutputSize { .. }) {
             // A 4K UI plane must not enlarge an explicitly requested output.
-            if let Some((w, h)) = value.map(size_of) {
+            if let Some((w, h)) = value.map(size_of).filter(|&s| !crate::hooks::ultrawide::supports(s)) {
                 set_present_size(w, h);
             }
         } else if self.def.target != Target::Language || value.is_some() {
@@ -85,6 +88,7 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::DarnerMouse => MOUSE_WHEN,
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -219,6 +223,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         // One of the option's own values, by its text, or its number; off
         // also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
+        Target::Upscaler if larp_gpu::dlss::is_fsr_upscaler(text) => Some(larp_gpu::dlss::FSR.into()),
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
@@ -294,6 +299,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
+    if matches!(target, Target::HudPlacement | Target::HudScale) && larp_core::NATIVE_OUTPUT.get().is_none() { return; }
     use larp_gpu::reflex::{self, Mode};
     match target {
         Target::Reflex => reflex::set(match value {
@@ -319,7 +325,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::hle::firstperson::set(value == Some(1.0)),
-        Target::DarnerMouse => crate::hle::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::DarnerMouse => {} // Read by the startup installer, not a live input switch.
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -385,6 +391,10 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+pub(crate) fn mouse_requested() -> bool {
+    state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.target == Target::DarnerMouse)?.written()) == Some(1.0)
+}
+
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
 pub fn requested_resolution() -> Option<(u32, u32)> {
@@ -395,8 +405,24 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 /// if there is none, and says in the log what it changes. Call before the
 /// title runs.
 pub fn load(path: PathBuf) {
+    let _ = load_for_image(path, true);
+}
+
+pub(crate) fn apply_native_radar() {
+    if let Some(s) = state().as_ref() {
+        for opt in &s.opts {
+            if matches!(opt.def.target, Target::HudPlacement | Target::HudScale) {
+                ours(opt.def.target, opt.written());
+            }
+        }
+    }
+}
+
+/// On a rejected image only resolve the request. Do not initialize settings or save defaults.
+pub(crate) fn load_for_image(path: PathBuf, accepted: bool) -> Option<(u32, u32)> {
     let text = match std::fs::read(&path) {
         Ok(bytes) => file::decode(&bytes),
+        Err(_) if !accepted => String::new(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
@@ -465,6 +491,11 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    if !accepted {
+        let output = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+        output.running = output.wanted;
+        return output.written().map(size_of);
+    }
     for o in &mut opts {
         o.start(larp_gpu::set_present_size);
     }
@@ -506,7 +537,7 @@ pub fn load(path: PathBuf) {
             (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
             (None, None) => "the title's own, its saved setting".to_owned(),
         };
-        println!("resolution     the title's output size this run: {given}");
+        println!("resolution     requested output: {given}");
     }
     *state() = Some(State {
         path,
@@ -519,6 +550,7 @@ pub fn load(path: PathBuf) {
         lod_scale: None,
         applied: false,
     });
+    requested_resolution()
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -922,6 +954,9 @@ mod tests {
             (Some("1920x1080"), "2560x1440", Some((1920, 1080))),
             (None, "2560x1440", Some((2560, 1440))),
             (None, "default", None),
+            (None, "2560x1080", None),
+            (Some("3440x1440"), "default", None),
+            (Some("5120x1440"), "default", None),
         ] {
             let mut opt = Opt {
                 def,
@@ -934,7 +969,8 @@ mod tests {
             let mut presented = None;
             opt.start(|w, h| presented = Some((w, h)));
             assert_eq!(presented, expected);
-            assert_eq!(presented, opt.written().map(size_of));
+            let request = env.unwrap_or(file);
+            assert_eq!(opt.written().map(size_of), request.split_once('x').map(|(w,h)| (w.parse().unwrap(), h.parse().unwrap())));
         }
     }
 
@@ -952,6 +988,8 @@ mod tests {
         }
         assert_eq!(parse(Target::FrameGenerator, "4"), Some(4.0));
         assert_eq!(parse(Target::Upscaler, "4"), None);
+        assert_eq!(parse(Target::Upscaler, " FSR4 "), Some(2.0));
+        assert_eq!(parse(Target::FrameGenerator, "fsr4"), None);
         assert_eq!(parse(Target::Upscaler, "off"), Some(0.0));
         assert_eq!(parse(Target::FrameGeneration, "2x"), Some(1.0));
     }

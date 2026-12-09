@@ -231,7 +231,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
@@ -552,15 +552,73 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+pub(crate) fn indexed() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("LARP_MIP_INDEXED").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+struct OpQueue<T> {
+    items: Mutex<Vec<T>>,
+    published: std::sync::atomic::AtomicBool,
+}
+impl<T> OpQueue<T> {
+    const fn new() -> Self {
+        Self { items: Mutex::new(Vec::new()), published: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn append<R>(&self, indexed: bool, publish: impl FnOnce(&mut Vec<T>) -> R) -> R {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if indexed {
+            // Before publishing a registry entry: a racing drain either precedes
+            // publication or takes the lock and sees the whole batch. A false
+            // positive (empty batch, unwind) just costs one lock acquisition.
+            self.published.store(true, std::sync::atomic::Ordering::Release);
+        }
+        publish(&mut items)
+    }
+
+    fn take(&self, indexed: bool) -> Vec<T> {
+        if indexed && !self.published.load(std::sync::atomic::Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if indexed {
+            self.published.store(false, std::sync::atomic::Ordering::Release);
+        }
+        std::mem::take(&mut *items)
+    }
+}
+static OPS: OpQueue<Op> = OpQueue::new();
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.append(indexed(), |items| items.extend(ops));
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    OPS.take(indexed())
+}
+
+#[test]
+fn indexed_queue_skips_empty_lock_and_publishes_in_order() {
+    let q = OpQueue::new();
+    let a = Arc::new(1);
+    q.append(true, |v| v.extend([a.clone(), Arc::new(2)]));
+    q.append(true, |v| v.push(a.clone()));
+    let batch = q.take(true);
+    assert_eq!(batch.iter().map(|n| **n).collect::<Vec<_>>(), [1, 2, 1]);
+    assert!(Arc::ptr_eq(&batch[0], &batch[2]));
+    let guard = q.items.lock().unwrap();
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = &q;
+        s.spawn(move || tx.send(q.take(true)).unwrap());
+        let fast = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        assert!(fast.unwrap().is_empty());
+    });
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -596,7 +654,7 @@ fn open_change(store: &mut Store, next_change: &mut u64, r: &mut Record, first: 
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => (shape.as_deref().and_then(|s| Hosted::for_handle(s, r.range.texinfo)), false, None),
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -897,7 +955,7 @@ pub fn probe_change(handle: u64) -> impl Fn() -> (Option<u32>, bool) {
     });
     move || with_mips(|m| {
         let first = record(m, handle).unwrap().shown.as_ref().map(|(first, ..)| *first);
-        let ops = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let ops = OPS.items.lock().unwrap_or_else(|e| e.into_inner());
         (first, ops.iter().any(|op| matches!(op, Op::Upload { into, .. } if Arc::ptr_eq(into, &target))))
     })
 }
@@ -1689,12 +1747,11 @@ fn exchange(
 ) -> Option<(Name, Arc<Hosted>)> {
     ops.push(Op::Shows { handle, hosted: hosted.clone(), last_io });
     add(EXCHANGED, 1);
-    let previous = {
-        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = OPS.append(indexed(), |queued| {
         crate::texevents::handle_shows(handle, r.key, first, shape.clone(), hosted.clone());
         queued.extend(ops);
         r.shown.replace((first, shape, hosted))
-    };
+    });
     r.shown_name.take().zip(previous.map(|(_, _, old)| old))
 }
 
@@ -2117,7 +2174,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
-    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    let hosted = shape.as_deref().and_then(|s| Hosted::for_loaded(s, l.texture));
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -2195,9 +2252,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            OPS.append(indexed(), |queued| {
+                crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+                queued.extend(ops);
+            });
         }
         handle
     });
@@ -2244,7 +2302,7 @@ pub(crate) enum AtHandle {
     Mip,
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
-    Loaded(ID3D12Resource, u32),
+    Loaded(Arc<crate::lifetime::backing::Image>, u32),
     /// Refused (said).
     Refused,
 }
@@ -2317,7 +2375,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
     };
     // Made outside the handles' lock (the object names the handle already,
     // so it lives meanwhile).
-    match hosted.texture(crate::texevents::Maker::Slot) {
+    match hosted.texture(crate::texevents::Maker::Slot).and_then(|_| hosted.image()) {
         Some(texture) => {
             // The reference acquired above pins the record. Invalidate before
             // publishing the object, even if it starts in a read-only layout.

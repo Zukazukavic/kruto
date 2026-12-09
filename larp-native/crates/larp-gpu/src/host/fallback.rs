@@ -59,6 +59,8 @@ extern "C" fn shutdown_fallback() {
 }
 
 fn close_fallback(host: &Host, deadline: Instant) {
+    let Ok(output) = crate::queue::OUTPUT_ORDER.try_lock() else { return };
+    if output.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)) { return; }
     let Ok(mut presenter) = host.presenter.try_lock() else { return };
     let Ok(mut creation) = host.creation.try_lock() else { return };
     if creation.owned.is_none() || Instant::now() >= deadline { return; }

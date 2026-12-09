@@ -4,6 +4,9 @@ members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "cra
 # Build the larp integration explicitly with the native larp config.
 default-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader"]
 
+[workspace.dependencies]
+dxgi = { package = "dxgi-wayland", path = "../native-d3d12/dxgi-wayland" }
+
 # Linux Windows bindings used by the native D3D12 renderer.
 [patch.crates-io]
 windows = { path = "../native-d3d12/winrs/windows" }

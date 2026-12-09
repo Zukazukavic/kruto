@@ -201,35 +201,35 @@ LARP_RESOLUTION = "3840x2160"
 [[profile]]
 name = "AMD 1080p FSR"
 played = false
-about = "FSR at native scale renders 1920x1072 on the 16-pixel grid for 1920x1080 output. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+about = "FSR 4 at native scale renders 1920x1072 on the 16-pixel grid for 1920x1080 output. If the FSR 4 files are not installed, this profile uses FSR 3.1. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
 base = { profile = "AMD 1080p" }
 
 [profile.values]
 card = "amd"
 # Native keeps as much of the output resolution as the 16-pixel grid allows.
-LARP_UPSCALER = "fsr"
+LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "1"
 
 [[profile]]
 name = "AMD 1440p FSR"
 played = false
-about = "FSR Quality scales a 1712x960 scene to 2560x1440. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+about = "FSR 4 Quality scales a 1712x960 scene to 2560x1440. If the FSR 4 files are not installed, this profile uses FSR 3.1. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
 base = { profile = "AMD 1440p" }
 
 [profile.values]
 card = "amd"
 # Quality renders at two thirds of each output dimension.
-LARP_UPSCALER = "fsr"
+LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"
 
 [[profile]]
 name = "AMD 4K FSR"
 played = false
-about = "FSR Quality scales a 2560x1440 scene to 3840x2160. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
+about = "FSR 4 Quality scales a 2560x1440 scene to 3840x2160. If the FSR 4 files are not installed, this profile uses FSR 3.1. Not yet played; the CPU-bound RTX 5090 run at 1080p left room for detail (about 2 ms of GPU work per frame at 50 fps)."
 base = { profile = "AMD 4K" }
 
 [profile.values]
 card = "amd"
 # Quality renders at two thirds of each output dimension.
-LARP_UPSCALER = "fsr"
+LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"

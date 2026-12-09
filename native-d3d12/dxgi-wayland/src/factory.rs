@@ -2,7 +2,7 @@
 
 use crate::adapter::Adapter;
 use crate::swapchain::SwapChain;
-use crate::window::DxgiWaylandWindow;
+use crate::window::Window;
 use crate::{PrivateData, log, query};
 use ash::vk;
 use core::ffi::c_void;
@@ -63,11 +63,11 @@ impl Factory_Impl {
     ) -> windows_core::Result<IDXGISwapChain1> {
         let device = device.ok_or(windows_core::Error::from(E_INVALIDARG))?;
         let desc = unsafe { desc.as_ref() }.ok_or(windows_core::Error::from(E_INVALIDARG))?;
-        let window = unsafe { DxgiWaylandWindow::from_hwnd(hwnd.0) }.ok_or_else(|| {
-            eprintln!("dxgi-wayland: the HWND {:p} is not a DxgiWaylandWindow", hwnd.0);
+        let window = unsafe { Window::from_hwnd(hwnd.0) }.ok_or_else(|| {
+            eprintln!("dxgi-wayland: the HWND {:p} is not a valid DXWL/DXCB descriptor", hwnd.0);
             windows_core::Error::from(DXGI_ERROR_INVALID_CALL)
         })?;
-        SwapChain::create(self.to_interface(), device, hwnd, window, desc)
+        SwapChain::for_window(self.to_interface(), device, hwnd, window, desc)
     }
 }
 

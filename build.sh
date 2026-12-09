@@ -21,6 +21,7 @@
 #   DXC=FILE                   a dxc program to use instead of downloading the pinned release
 #                              (its ../lib must hold libdxcompiler.so and libdxil.so)
 #   LARP_DLSS_SDK, LARP_FSR_SDK   existing SDK checkouts holding the pinned commits
+#   LARP_FSR4_ASSETS=DIR       prepared model assets (e.g. from the release tarball)
 #   CARGO_NET_OFFLINE=true     cargo uses only its cache
 #
 # It downloads crates from crates.io, vkd3d-proton (with its submodules, among them
@@ -409,6 +410,29 @@ upscaler_sdks() {
     cp "$ROOT/larp-native/crates/larp-gpu/src/nis/LICENSE.txt" "$BUILD/licenses/NIS-MIT.txt"
 }
 
+fsr4() {
+    local dest="$STAGE/lib/fsr4" assets=${LARP_FSR4_ASSETS:-} list="$BUILD/fsr4-assets.sha256"
+    cmake -G Ninja -S "$ROOT/fsr4-sidecar" -B "$BUILD/fsr4-sidecar" -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$BUILD/fsr4-sidecar" --parallel "$JOBS"
+    ctest --test-dir "$BUILD/fsr4-sidecar" --output-on-failure
+    mkdir -p "$dest"
+    install -m755 "$BUILD/fsr4-sidecar/liblarp_fsr4.so" "$dest/"
+    python3 -I "$ROOT/scripts/fsr4-assets.py" >"$list"
+    install -m644 "$list" "$dest/assets.sha256"
+    rm -rf "$dest/assets"
+    if [[ -n $assets ]]; then
+        local sum path
+        while read -r sum path; do
+            install -Dm644 "$assets/$path" "$dest/assets/$path"
+        done <"$list"
+        (cd "$dest/assets" && sha256sum --quiet -c ../assets.sha256)
+    else
+        say "No prepared model assets: FSR 4 (experimental) needs assets from the release."
+    fi
+    cp "$ROOT/fsr4-sidecar/LICENSE" "$BUILD/licenses/fsr4-sidecar-GPL-3.0.txt"
+    cp "$ROOT"/licenses/AMD-FidelityFX-SDK-*.md "$BUILD/licenses/"
+}
+
 # 7. nativ64-run
 
 cargo_config() {  # cargo_config <file> <cfg> <rpath...>: rustflags and build variables
@@ -532,6 +556,7 @@ main() {
     larp_shaders
     dxc
     upscaler_sdks
+    fsr4
     larp
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"

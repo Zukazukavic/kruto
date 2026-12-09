@@ -49,9 +49,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 use windows::core::Interface;
 
+use crate::hud_layout::HudWrite;
 use crate::object::This;
 
 #[cfg(larp_vk_ngx)]
@@ -276,7 +277,10 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let reset = taken != NOT_TAKEN && taken != asked_for();
+    #[cfg(larp_vk_fsr)]
+    let reset = reset || crate::fsr::vulkan::fallback_reset_requested();
+    if request != 0 && reset {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -303,9 +307,14 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    #[cfg(larp_vk_fsr)]
+    crate::fsr::vulkan::take_fallback_reset();
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
+    if was != NOT_TAKEN && upscaler_of(was) != OWN && upscaler_of(asked) == OWN {
+        crate::dlssfg::title_upscaler_selected();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -945,6 +954,12 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+/// Both native FSR backends use the title's FSR mode and settings.
+pub fn is_fsr_upscaler(value: &str) -> bool {
+    let v = value.trim();
+    v.eq_ignore_ascii_case("fsr") || v.eq_ignore_ascii_case("fsr4") || v == "2"
+}
+
 #[cfg(larp_linux_d3d12)]
 pub(crate) fn wants_native_fsr() -> bool {
     native_fsr_selected(
@@ -958,7 +973,7 @@ fn native_fsr_selected(request: u32, env: Option<&str>) -> bool {
         return false;
     }
     match request {
-        DEFAULT => env.is_some_and(|s| s.trim().eq_ignore_ascii_case("fsr") || s.trim() == "2"),
+        DEFAULT => env.is_some_and(is_fsr_upscaler),
         _ => request == FSR,
     }
 }
@@ -976,6 +991,7 @@ fn native_fsr_probes_only_for_explicit_fsr() {
         assert!(!native_fsr_selected(DEFAULT, value));
     }
     assert!(native_fsr_selected(DEFAULT, Some(" FsR ")));
+    assert!(native_fsr_selected(DEFAULT, Some(" FsR4 ")));
     assert!(native_fsr_selected(FSR, None));
     assert!(!native_fsr_selected(FSR, Some("off")));
     assert!(!native_fsr_selected(DLSS, Some("fsr")));
@@ -988,7 +1004,7 @@ fn wants_native_dlss(request: u32, env: Option<&str>) -> bool {
     match request {
         DEFAULT => !env.is_some_and(|s| {
             let s = s.trim();
-            ["0", "off", "2", "fsr", "3", "dittosr"].iter().any(|v| s.eq_ignore_ascii_case(v))
+            is_fsr_upscaler(s) || ["0", "off", "3", "dittosr"].iter().any(|v| s.eq_ignore_ascii_case(v))
         }),
         _ => request == DLSS,
     }
@@ -997,7 +1013,7 @@ fn wants_native_dlss(request: u32, env: Option<&str>) -> bool {
 #[cfg(all(test, larp_vk_ngx))]
 #[test]
 fn only_prepare_native_ngx_for_dlss_or_automatic_selection() {
-    for value in [" FSR ", "DittoSR", "2", "3", "off", "0"] {
+    for value in [" FSR ", " FsR4 ", "DittoSR", "2", "3", "off", "0"] {
         assert!(!wants_native_dlss(DEFAULT, Some(value)));
     }
     for request in [FSR, DITTO, OWN] {
@@ -1160,7 +1176,8 @@ pub fn mode_picked(picked: u32, answered: u32) {
 /// A DLSS feature and the parameter map it is evaluated with. Released
 /// when the last share goes: the context's, and each host list's that
 /// evaluated it ([`crate::host::HostList::hold`]), let go once it has run.
-struct Feature {
+type Feature = crate::release_scope::Owner<NativeFeature>;
+struct NativeFeature {
     handle: usize,
     params: usize,
     history: History,
@@ -1200,7 +1217,7 @@ impl History {
     }
 }
 
-impl Drop for Feature {
+impl Drop for NativeFeature {
     fn drop(&mut self) {
         let _held = lock();
         #[cfg(larp_vk_ngx)]
@@ -1226,7 +1243,7 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
+    feature: crate::release_scope::Mutex<Option<Arc<Feature>>>,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
@@ -1407,7 +1424,7 @@ fn create_replacement(context: *mut *mut c_void, desc: *const u8, upscaler: u32)
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(None),
+        feature: crate::release_scope::Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
         fsr,
@@ -1598,7 +1615,7 @@ fn make_feature(
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
-    Some(Feature {
+    Some(NativeFeature {
         handle,
         params,
         history: History::default(),
@@ -1607,7 +1624,7 @@ fn make_feature(
         auto_exposure,
         #[cfg(larp_vk_ngx)]
         display_resolution_mv: flags & DLSS_MV_LOW_RES == 0,
-    })
+    }.into())
 }
 
 fn create_flags(flags_ffx: u32, auto_exposure: bool) -> i32 {
@@ -1693,7 +1710,7 @@ impl Ngx {
         Some((handle as usize, params as usize))
     }
 
-    fn evaluate(&self, list: &crate::host::HostList, feature: &Feature, resources: [*mut c_void; 5], frame: Frame) -> u32 {
+    fn evaluate(&self, list: &crate::host::HostList, feature: &Feature, resources: [*mut c_void; 5], frame: Frame, recorded: Option<impl Fn([u32; 2])>) -> u32 {
         let map = Map { params: feature.params as *mut Params, layout: self.layout };
         let [color, depth, vectors, out, exposure] = resources;
         let Frame { render, jitter, scale, exposure: pre_exposure, ms: frame_ms, reset } = frame;
@@ -1714,7 +1731,9 @@ impl Ngx {
         map.set_f32(c"DLSS.Exposure.Scale", 1.0);
         map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
         // SAFETY: an open host list, a live feature and its map.
-        unsafe { (self.evaluate)(list.list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null()) }
+        let result = unsafe { (self.evaluate)(list.list.as_raw(), feature.handle as *const c_void, map.params, std::ptr::null()) };
+        if succeeded(result) && let Some(recorded) = recorded { recorded(feature.output); }
+        result
     }
 }
 
@@ -1748,24 +1767,38 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = aliased;
-    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE);
+    crate::list::uses(list, resource, NON_PIXEL_SHADER_RESOURCE, HudWrite::ReadOnly);
     crate::resource::host_resource(resource)
 }
 
-/// The output's host copy: the title hands its upscaler an output in the
-/// unordered access layout.
-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
-}
+/// Keep the output synchronized even if another argument fails validation.
+/// Only the provider knows when it has actually recorded output pixels.
+pub(crate) struct UpscaleOutput(Arc<crate::resource::HostTexture>);
 
-/// As [`output`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
-    const UNORDERED_ACCESS: u32 = 0x8;
-    if resource.is_null() {
-        return None;
+impl UpscaleOutput {
+    pub(crate) fn lookup(list: &crate::host::HostList, resource: This, state: u32) -> Option<Self> {
+        let copy = crate::resource::host_copy(resource)?;
+        list.uses(resource, &copy, state, HudWrite::AfterRecord);
+        Some(Self(copy))
     }
-    crate::list::uses(list, resource, UNORDERED_ACCESS);
-    crate::resource::host_resource(resource)
+
+    pub(crate) fn texture(&self) -> &ID3D12Resource { &self.0.texture }
+
+    /// Install no provider callback for an untracked output, including every
+    /// output in the default centered mode. Resource synchronization is unchanged.
+    pub(crate) fn observer<'a>(&'a self, list: &'a crate::host::HostList) -> Option<impl Fn([u32; 2]) + 'a> {
+        self.0.hud_carrier.then(|| move |extent| self.recorded(list, extent))
+    }
+
+    fn recorded(&self, list: &crate::host::HostList, extent: [u32; 2]) {
+        use crate::hud_layout::PictureWrite;
+        let base = HudWrite::Subresource(0);
+        if extent.contains(&0) { return; }
+        // SAFETY: this output owns a reference to the texture.
+        let desc = unsafe { self.texture().GetDesc() };
+        let whole = (u64::from(extent[0]), extent[1]) == (desc.Width, desc.Height);
+        list.note_hud_write(&self.0, base, if whole { PictureWrite::Replace(None) } else { PictureWrite::Partial });
+    }
 }
 
 /// What the card's time in the feature's making and evaluation goes under
@@ -1877,8 +1910,8 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+        let found = (input(list, color), input(list, depth), input(list, vectors), UpscaleOutput::lookup(list, out, 0x8));
+        let (Some(color), Some(depth), Some(vectors), Some(output)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1893,6 +1926,7 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
             }
             return;
         };
+        let out = output.texture().as_raw();
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -1962,6 +1996,7 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
             let result = ngx.evaluate(
                 list, &feature, [color, depth, vectors, out, exposure.unwrap_or(std::ptr::null_mut())],
                 Frame { render, jitter, scale, exposure: pre_exposure, ms: frame_ms, reset: i32::from(reset) },
+                output.observer(list),
             );
             feature.history.evaluated(dispatch, result);
             (result, reset)

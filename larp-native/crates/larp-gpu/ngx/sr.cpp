@@ -51,7 +51,7 @@ uint32_t larp_sr_requirements(VkInstance instance, VkPhysicalDevice physical, co
                   : NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&discovery, n, props);
 }
 uint32_t larp_sr_init(VkInstance instance, VkPhysicalDevice physical, VkDevice device, PFN_vkGetInstanceProcAddr gipa,
-                      PFN_vkGetDeviceProcAddr gdpa, const Paths *paths, int *capability, bool trace) {
+                      PFN_vkGetDeviceProcAddr gdpa, const Paths *paths, int *capability, bool trace, bool *initialized, NVSDK_NGX_Parameter **caps) {
     // One initialized runtime on the host device; Rust keeps the model paths
     // alive as long as this common information block is in use.
     static NVSDK_NGX_FeatureCommonInfo ci;
@@ -64,19 +64,14 @@ uint32_t larp_sr_init(VkInstance instance, VkPhysicalDevice physical, VkDevice d
                                                   physical, device, gipa, gdpa, &ci);
     if (NVSDK_NGX_FAILED(r))
         return r;
-    NVSDK_NGX_Parameter *caps = nullptr;
-    r = NVSDK_NGX_VULKAN_GetCapabilityParameters(&caps);
-    if (!NVSDK_NGX_FAILED(r) && caps) {
-        caps->Get(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &capability[1]);
-        caps->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &capability[2]);
-        r = caps->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &capability[0]);
-        auto destroyed = NVSDK_NGX_VULKAN_DestroyParameters(caps);
-        if (NVSDK_NGX_SUCCEED(r))
-            r = destroyed;
+    *initialized = true; // Rust owns shutdown on a later failure
+    r = NVSDK_NGX_VULKAN_GetCapabilityParameters(caps);
+    if (!NVSDK_NGX_FAILED(r) && *caps) {
+        (*caps)->Get(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &capability[1]);
+        (*caps)->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &capability[2]);
+        r = (*caps)->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &capability[0]);
     } else if (NVSDK_NGX_SUCCEED(r))
         r = NVSDK_NGX_Result_Fail;
-    if (NVSDK_NGX_FAILED(r))
-        NVSDK_NGX_VULKAN_Shutdown1(device);
     return r;
 }
 void larp_sr_shutdown(VkDevice device) { NVSDK_NGX_VULKAN_Shutdown1(device); }

@@ -76,6 +76,13 @@ pub(crate) extern "win64" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// The caller holds the directory lock that excludes deallocation. Last Release may
+/// have reached zero already and be waiting to unregister: never resurrect it.
+pub(crate) unsafe fn try_add_ref(this: This) -> bool {
+    unsafe { &*this }.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n|
+        if n == 0 { None } else { n.checked_add(1) }).is_ok()
+}
+
 pub(crate) extern "win64" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

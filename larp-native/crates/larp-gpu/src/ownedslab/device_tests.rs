@@ -1,7 +1,7 @@
 use super::*;
 use crate::{gputest, host, list, queues, regions, shadow};
 use std::sync::atomic::Ordering::Relaxed;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 thread_local! {
     pub(super) static REFUSE_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -74,7 +74,7 @@ fn device_owned_slab_retirement_follows_the_queue_fence() {
     let (parts, order) = list::detach(&[guest.0]);
     let resume = gpu.host.hold_queue_for_test(queues::GRAPHICS);
     gpu.host
-        .execute_late(parts, order, queues::GRAPHICS, [0; 2]);
+        .execute_late(parts, order, queues::GRAPHICS, [0; 2], &mut Default::default());
     host::retire_release(HEAP as usize, (copies, descriptor));
     let waiting = COUNTS.get();
     resume();
@@ -197,7 +197,7 @@ fn device_owned_slab_gate_follows_private_store_destruction() {
     assert_eq!(host::references(&b), 1);
     let resume = gpu.host.hold_queue_for_test(queues::GRAPHICS);
     gpu.host
-        .execute_late(parts, order, queues::GRAPHICS, [0; 2]);
+        .execute_late(parts, order, queues::GRAPHICS, [0; 2], &mut Default::default());
     drop(b); // Last public Release; only vkd3d's internal reference remains.
     let still_held = std::sync::Arc::strong_count(&witness) == 2;
     let waiting = counts.get();

@@ -44,7 +44,7 @@ fn child(mode: &str) -> ! {
         }
         "fence" => {
             let gate = wait_test_support::QueueGate::new(host, crate::queues::GRAPHICS, Duration::from_secs(60));
-            crate::dlssfg::park_gated_output(host, PresentChain::Offscreen(screen.clone()), FORMAT);
+            crate::dlssfg::park_gated_output(host, crate::host::chain::Offscreen::installed_chain(host), FORMAT);
             assert!(!crate::dlssfg::finish_output(host, Instant::now() + Duration::from_millis(20)));
             assert!(gate.is_closed());
             std::mem::forget(gate); // keep the queue stalled past exit

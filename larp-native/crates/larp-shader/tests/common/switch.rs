@@ -1,5 +1,9 @@
 /// Check default-on switch digests in fresh processes: the emitter caches its switches.
 pub fn check_modes(switch: &str, fixed: &[(&str, &str)], off: &str, on: &str, digest: impl FnOnce() -> blake3::Hash) {
+    check_default(switch, fixed, true, off, on, digest);
+}
+
+pub fn check_default(switch: &str, fixed: &[(&str, &str)], default_on: bool, off: &str, on: &str, digest: impl FnOnce() -> blake3::Hash) {
     const EXPECTED: &str = "TEST_SWITCH_EXPECTED_DIGEST";
     if let Ok(expected) = std::env::var(EXPECTED) {
         assert_eq!(digest().to_hex().as_str(), expected);
@@ -7,7 +11,8 @@ pub fn check_modes(switch: &str, fixed: &[(&str, &str)], off: &str, on: &str, di
     }
     let thread = std::thread::current();
     let test = thread.name().expect("test thread name");
-    for (mode, expected) in [(None, on), (Some("1"), on), (Some(""), on), (Some("0"), off)] {
+    let default = if default_on { on } else { off };
+    for (mode, expected) in [(None, default), (Some("1"), on), (Some(""), default), (Some("0"), off)] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("LARP_") {

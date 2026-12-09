@@ -25,7 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 
 use crate::host::host;
 
@@ -120,10 +120,14 @@ impl Staging {
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().unwrap().used = 0;
+            let arena = self.arenas[i].as_mut().unwrap();
+            if crate::buffer_trace::enabled() {
+                crate::buffer_trace::emit(format_args!("op=rewind id={} reason=staging-reuse fence={finished}", crate::buffer_trace::id(&arena.buffer)));
+            }
+            arena.used = 0;
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(len, piece))
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -139,6 +143,7 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
+            crate::buffer_trace::cut(&made.buffer, "staging", self.name, None, 0, len, made.len);
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
@@ -155,7 +160,7 @@ impl Staging {
         if !self.has_room(piece) {
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        Ok(self.cut_current(len, piece))
     }
 
     /// [`Staging::cut_with`] of `made` where there is some and it holds the
@@ -178,10 +183,11 @@ impl Staging {
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
     /// room for it.
-    fn cut_current(&mut self, piece: u64) -> Piece {
+    fn cut_current(&mut self, len: u64, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
         let at = a.used;
+        crate::buffer_trace::cut(&a.buffer, "staging", self.name, None, at, len, piece);
         a.used += piece;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
@@ -194,7 +200,11 @@ impl Staging {
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
         if let Some(i) = arena {
-            let usage = &mut self.arenas[i].as_mut().unwrap().usage;
+            let arena = self.arenas[i].as_mut().unwrap();
+            if crate::buffer_trace::enabled() {
+                crate::buffer_trace::emit(format_args!("op=take id={} execution={number} reason=staging-ticket", crate::buffer_trace::id(&arena.buffer)));
+            }
+            let usage = &mut arena.usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
         }
@@ -291,4 +301,23 @@ mod tests {
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
     }
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires a device and submission lock"]
+fn device_outer_unlock_staging_trim() {
+    let gpu = crate::gputest::gpu();
+    let q = crate::queue::split_tests::PresentQueue::new();
+    let mut pool = Staging::new("trim probe", |_, _| {});
+    let (buffer, data) = gpu.host.upload_buffer(crate::hostmem::Pool::Upload, 64).unwrap();
+    let (probe, rx) = q.probe();
+    assert!(crate::host::on_destroy(&buffer, probe));
+    pool.arenas.push(Some(Arena { buffer, data, used: 64, usage: Usage::default() }));
+    q.during_turn(|| gpu.host.during_submission(|| {
+        assert!(pool.trim(0, 0).is_empty());
+        assert_eq!(pool.trim(0, IDLE_MS).len(), 1);
+        assert!(pool.arenas[0].is_none());
+    }));
+    assert_eq!(rx.try_recv().unwrap(), (true, true));
 }

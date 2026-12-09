@@ -92,6 +92,7 @@ pub static HOOKS: Hooks = Hooks {
     set_foreign_event: Some(set_foreign_event),
     add_vectored_exception_handler: None,
     title_window: Some(title_window),
+    title_output: Some(title_output),
     set_window_text: Some(set_window_text),
     presenting: Some(presenting),
 };
@@ -140,6 +141,9 @@ pub fn install() {
         }
         if !nativ64::gameinput::set_input_held(larp_gpu::pipeline::holding_input) {
             tracing::warn!("nativ64-larp: the gamepad had an input hold already");
+        }
+        if !larp_gpu::pipeline::on_input_hold_started(nativ64::gameinput::discard_mouse_input) {
+            tracing::warn!("nativ64-larp: the renderer had an input hold observer already");
         }
         if !nativ64::gameinput::set_keyboard_taken(crate::hle::settings::is_open) {
             tracing::warn!("nativ64-larp: the keyboard was taken by another menu already");
@@ -534,6 +538,27 @@ fn set_foreign_event(handle: usize) -> bool {
 fn set_window_text(_hwnd: usize, _text: &str) -> bool {
     // The caption stays the title's (the layer would put its frame rate there).
     true
+}
+
+// Guest and DXGI handles are deliberately distinct. No descriptor-address
+// cache for XCB: the worker gives out one strong pin per chain creation.
+struct EmbeddedOutput(usize, std::sync::Arc<dyn nativ64::windowing::ContentOutput>);
+// SAFETY: the ContentOutput pin carries the same descriptor lifetime guarantee.
+unsafe impl win32_linux::hooks::AttachedWindow for EmbeddedOutput {
+    fn descriptor(&self) -> usize { self.1.descriptor() }
+    fn attached(&self) -> bool { self.1.attached() }
+    fn presenting(&self, width: u32, height: u32) {
+        nativ64::windowing::set_window_content_size(self.0, width, height);
+    }
+}
+fn title_output() -> win32_linux::hooks::TitleOutput {
+    use nativ64::windowing::TitleOutput as Host;
+    use win32_linux::hooks::TitleOutput as Renderer;
+    match nativ64::windowing::title_output() {
+        Host::Attached(hwnd, pin) => Renderer::Attached(std::sync::Arc::new(EmbeddedOutput(hwnd, pin))),
+        Host::Unavailable => Renderer::Unavailable,
+        Host::Legacy => Renderer::Legacy,
+    }
 }
 
 /// The dxgi-wayland `HWND` made for each of nativ64's windows, by nativ64 `HWND` (made once,
@@ -1241,3 +1266,6 @@ mod tests {
         assert_eq!(out, [(1, [2, 3])]);
     }
 }
+
+#[cfg(test)]
+mod xcb_test;

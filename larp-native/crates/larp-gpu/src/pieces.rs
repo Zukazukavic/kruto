@@ -68,13 +68,9 @@
 //!   with the system copy: every piece whose system range meets memory the
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
-//!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   for. Release withdraws the address from new descriptor resolution. The
+//!   extent returns after already-started work settles and the last physical
+//!   descriptor, recording or queued copy using its bytes lets go.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -111,10 +107,10 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
@@ -212,12 +208,8 @@ fn kind_of(vtable: usize) -> Kind {
 }
 
 struct Piece {
-    /// Which making this is (a copy queued for an older one is dropped).
-    id: u64,
-    /// The slot of its buffer, its offset there and its bytes (on 256).
+    extent: Arc<Extent>,
     slot: u32,
-    offset: u64,
-    len: u64,
     /// The system copy: the buffer object's memory, and the bytes it uses
     /// (count x stride).
     system: usize,
@@ -229,9 +221,6 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
-    /// The chunks of its buffer it lies on, where the buffer is a reserved
-    /// one: they keep their memory while this is held.
-    span: Option<crate::sparse::Span>,
     /// A bind was answered from it (diagnostics).
     #[cfg(feature = "diagnostics")]
     bound: bool,
@@ -246,6 +235,7 @@ impl Piece {
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
+    pages: BTreeMap<u32, std::sync::Weak<DirectoryPage>>,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
@@ -255,13 +245,165 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// A partially occupied directory page exposes even its unallocated units.
+/// Its extents keep sparse storage resident; while any recording holds the
+/// page, first-fit must skip the gaps too. Buffer keeps only a weak index.
+const PAGE_UNITS: u32 = ((1 << 16) / UNIT) as u32;
+pub(crate) struct DirectoryPage { extents: Vec<Arc<Extent>> }
+impl DirectoryPage {
+    /// Stable order (descending child address), even if the last page guard
+    /// retired and this guard was acquired for the same set of reservations.
+    pub(crate) fn incarnations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.extents.iter().map(|e| e.id)
+    }
+}
+
+pub(crate) fn directory_page(start: u64, parent: &ID3D12Resource) -> Option<Arc<DirectoryPage>> {
+    let mut g = state();
+    let s = g.as_mut()?;
+    let end = start + u64::from(PAGE_UNITS) * UNIT;
+    let mut pieces = s.pieces.range(..end).rev().take_while(|&(&at, p)| at + p.extent.len > start);
+    let (&at, first) = pieces.next()?;
+    let slot = first.slot;
+    if !first.extent.covers(parent, at - slot_address(slot), 1) { return None; }
+    let b = s.buffers.get_mut(&slot)?;
+    let unit = ((start - slot_address(slot)) / UNIT) as u32;
+    if let Some(page) = b.pages.get(&unit).and_then(std::sync::Weak::upgrade) { return Some(page); }
+    let extents = std::iter::once(first).chain(pieces.map(|(_, p)| p)).map(|p| {
+        p.extent.number(); // STATE excludes concurrent publication and withdrawal
+        p.extent.clone()
+    }).collect();
+    let page = Arc::new(DirectoryPage { extents });
+    b.pages.insert(unit, Arc::downgrade(&page));
+    Some(page)
+}
+
+/// What the allocator recovers after the last extent lease drops.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
     Units(u32, u32, u32, Option<crate::sparse::Span>),
     /// An own buffer's slots.
     Own(u32),
+}
+
+/// A strong reservation of one incarnation, including its sparse mappings.
+/// The slot's buffer cannot be removed before its reservation is returned.
+/// Last drop can run under descriptor or allocator locks: only hand the
+/// reservation back here; never acquire STATE or destroy a span in Drop.
+pub(crate) struct Extent {
+    id: u64,
+    trace_id: u64,
+    offset: u64,
+    len: u64,
+    used: u64,
+    parent: usize,
+    start: u64,
+    // Bit 0: withdrawn; bit 1: a directory author may have indexed it.
+    publication: AtomicU8,
+    #[cfg(any(test, feature = "diagnostics"))]
+    owners: AtomicUsize,
+    rest: Option<Rest>,
+}
+
+/// A queued upload is distinct from a descriptor/recording lease in the
+/// byte gauge. Bit zero means the already-started-work lease has settled;
+/// the other bits count outstanding uploads. Only state 1 is charged.
+#[cfg(any(test, feature = "diagnostics"))]
+static LEASE_ONLY_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct UploadExtent(#[allow(dead_code)] Arc<Extent>);
+impl UploadExtent {
+    fn new(extent: Arc<Extent>) -> Self {
+        #[cfg(any(test, feature = "diagnostics"))]
+        extent.owners.fetch_add(2, Relaxed); // only while published, under STATE
+        Self(extent)
+    }
+}
+#[cfg(any(test, feature = "diagnostics"))]
+impl Drop for UploadExtent {
+    fn drop(&mut self) {
+        if self.0.owners.fetch_sub(2, Relaxed) == 3 { LEASE_ONLY_BYTES.fetch_add(self.0.len, Relaxed); }
+    }
+}
+
+impl std::fmt::Debug for Extent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Extent").field("piece", &self.id).field("offset", &self.offset).field("len", &self.len).finish()
+    }
+}
+
+impl Extent {
+    pub(crate) fn logical_left(&self, at: u64) -> u64 {
+        at.checked_sub(self.start).map_or(0, |bias| self.used.saturating_sub(bias))
+    }
+
+    pub(crate) fn interval(&self) -> (u64, u64) { (self.start, self.len) }
+    pub(crate) fn published(&self) -> bool { self.publication.load(Ordering::Acquire) & 1 == 0 }
+
+    pub(crate) fn number(&self) -> bool {
+        self.publication.fetch_or(2, Ordering::AcqRel) & 1 == 0
+    }
+
+    pub(crate) fn hold(self: Arc<Self>, list: &crate::host::HostList) {
+        if list.first(Arc::as_ptr(&self) as usize) { list.hold(Box::new(self)); }
+    }
+
+    pub(crate) fn covers(&self, parent: &ID3D12Resource, at: u64, len: u64) -> bool {
+        self.parent == windows::core::Interface::as_raw(parent) as usize
+            && contains_bytes(self.offset, self.len, at, len)
+    }
+}
+
+// Subtraction avoids overflow on either end of the physical envelope.
+fn contains_bytes(offset: u64, reserved: u64, at: u64, bytes: u64) -> bool {
+    bytes != 0 && at.checked_sub(offset).and_then(|bias| bias.checked_add(bytes)).is_some_and(|end| end <= reserved)
+}
+
+#[test]
+fn physical_view_must_fit_the_piece_not_just_its_parent() {
+    assert!(contains_bytes(256, 256, 256, 256)); // rounded CBV
+    assert!(contains_bytes(256, 256, 496, 16)); // biased raw window
+    assert!(!contains_bytes(256, 256, 240, 32));
+    assert!(!contains_bytes(256, 256, 512, 4)); // live sibling
+    assert!(!contains_bytes(256, 256, 260, 256));
+    assert!(!contains_bytes(256, 256, u64::MAX, 512));
+}
+
+impl Drop for Extent {
+    fn drop(&mut self) {
+        #[cfg(any(test, feature = "diagnostics"))]
+        if *self.owners.get_mut() == 1 { LEASE_ONLY_BYTES.fetch_sub(self.len, Relaxed); }
+        let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+        ready.push((self.rest.take().expect("only final drop returns a piece"), self.trace_id));
+        HAS_RETURNS.store(true, Ordering::Release);
+    }
+}
+
+static READY: Mutex<Vec<(Rest, u64)>> = Mutex::new(Vec::new());
+static HAS_RETURNS: AtomicBool = AtomicBool::new(false);
+
+// Only published producers appear here. Descriptor writers may hold a staging
+// lock: never take the allocator lock around their lookup (it also creates
+// resources and settles returns). The address index itself is not a lease.
+static WITHDRAWALS: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn withdrawals() -> u64 { WITHDRAWALS.load(Ordering::Acquire) }
+static PUBLISHED: RwLock<BTreeMap<u64, std::sync::Weak<Extent>>> = RwLock::new(BTreeMap::new());
+
+/// None refuses a hole/withdrawn address; Some(None) is an ordinary buffer.
+pub(crate) fn lease(address: u64) -> Option<Option<Arc<Extent>>> {
+    range_lease(address, 1)
+}
+
+/// Resolve while the guest operand still names its producer. A successful
+/// resolution pins the units, so the subsequent shadow lookup cannot find a
+/// different parent incarnation at the same address.
+pub(crate) fn range_lease(address: u64, bytes: u64) -> Option<Option<Arc<Extent>>> {
+    if !holds(address, bytes) { return Some(None); }
+    let published = PUBLISHED.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, weak) = published.range(..=address).next_back()?;
+    let extent = weak.upgrade()?;
+    (extent.published() && contains_bytes(start, extent.len, address, bytes)).then_some(Some(extent))
 }
 
 struct Upload {
@@ -293,7 +435,7 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: VecDeque<(u64, Arc<Extent>)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
@@ -333,7 +475,7 @@ fn slot_address(slot: u32) -> u64 {
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
-        self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
+        self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.extent.len.max(UNIT))
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
@@ -351,11 +493,24 @@ impl State {
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
-        let finished = crate::host::submissions().1;
+        let finished = crate::host::settled();
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+            let (_, extent) = self.resting.pop_front().unwrap();
+            #[cfg(any(test, feature = "diagnostics"))]
+            if extent.owners.fetch_or(1, Relaxed) == 0 { LEASE_ONLY_BYTES.fetch_add(extent.len, Relaxed); }
+            drop(extent);
+        }
+        let returns = if HAS_RETURNS.load(Ordering::Acquire) {
+            let mut ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+            HAS_RETURNS.store(false, Ordering::Release);
+            std::mem::take(&mut *ready)
+        } else { Vec::new() };
+        for (rest, trace_id) in returns {
             add(SETTLED, 1);
+            if trace_id != 0 {
+                crate::buffer_trace::emit(format_args!("op=return id={trace_id} reason=pieces-settle fence={finished}"));
+            }
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
@@ -418,7 +573,7 @@ impl State {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                crate::d3d12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
             if sparse.is_none() {
@@ -456,7 +611,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, pages: BTreeMap::new() });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -480,7 +635,10 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            let first = if b.pages.is_empty() { take_units(free, n) } else {
+                take_around_pages(free, &mut b.pages, n)
+            };
+            if let Some(first) = first {
                 found = Some((slot, first));
                 break;
             }
@@ -511,13 +669,18 @@ impl State {
         Some((slot, offset, span))
     }
 
-    /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
+    /// Withdraw this producer. Already-started submissions keep one lease;
+    /// physical views and pending copies have independent leases. End the
+    /// staged lookup entries for views the title made of it
     /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
+    fn release(&mut self, address: u64, reason: &'static str) {
         let Some(p) = self.pieces.remove(&address) else { return };
-        crate::descriptor::stage::left(address, address + p.len.max(1));
+        if p.extent.publication.fetch_or(1, Ordering::AcqRel) & 2 != 0 {
+            WITHDRAWALS.fetch_add(1, Ordering::Release);
+        }
+        PUBLISHED.write().unwrap_or_else(|e| e.into_inner()).remove(&address);
+        crate::descriptor::stage::changed(address, address + p.extent.len);
+        crate::descriptor::stage::left(address, address + p.extent.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -530,9 +693,10 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
-        let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
-        let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        if p.extent.trace_id != 0 {
+            crate::buffer_trace::emit(format_args!("op=release id={} reason={reason} fence={started}", p.extent.trace_id));
+        }
+        self.resting.push_back((started, p.extent));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
@@ -545,7 +709,10 @@ impl State {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
+                Some(Made::Own(buffer, data)) => {
+                    crate::buffer_trace::cut(&buffer, "pieces-upload", "own", None, 0, len, len);
+                    Ok(((buffer, 0, data), None))
+                }
                 _ => Err(Want::Own(len)),
             };
         }
@@ -561,6 +728,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
+        crate::buffer_trace::cut(&a.buffer, "pieces-upload", "upload", None, at, len, len16);
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -634,6 +802,38 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
+/// First fit with immutable partial pages. Even a withdrawn child whose
+/// units were already returned cannot be replaced inside an executable page.
+fn take_around_pages<T>(free: &mut BTreeMap<u32, u32>, pages: &mut BTreeMap<u32, std::sync::Weak<T>>, n: u32) -> Option<u32> {
+    pages.retain(|_, page| page.strong_count() != 0);
+    let (begin, end, at) = free.iter().find_map(|(&begin, &len)| {
+        if len < n { return None; }
+        let end = begin + len;
+        let mut at = begin;
+        for (&page, _) in pages.range(begin / PAGE_UNITS * PAGE_UNITS..end) {
+            if page >= at + n { break; }
+            at = page + PAGE_UNITS;
+            if at + n > end { return None; }
+        }
+        Some((begin, end, at))
+    })?;
+    free.remove(&begin);
+    if at > begin { free.insert(begin, at - begin); }
+    if at + n < end { free.insert(at + n, end - at - n); }
+    Some(at)
+}
+
+#[test]
+fn partial_page_guard_blocks_holes_and_expires_without_allocator_cleanup() {
+    let guard = Arc::new(());
+    let mut pages = BTreeMap::from([(PAGE_UNITS, Arc::downgrade(&guard))]);
+    let mut free = BTreeMap::from([(PAGE_UNITS - 2, PAGE_UNITS + 8)]);
+    assert_eq!(take_around_pages(&mut free, &mut pages, 3), Some(2 * PAGE_UNITS));
+    assert_eq!(take_around_pages(&mut free, &mut pages, 2), Some(PAGE_UNITS - 2));
+    drop(guard);
+    assert_eq!(take_around_pages(&mut free, &mut pages, PAGE_UNITS), Some(PAGE_UNITS));
+}
+
 /// Units `[first, first + n)` free again, joined with their neighbours.
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
@@ -675,11 +875,15 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            s.release(old);
+            s.release(old, "object-remade");
             add(REMADE, 1);
         }
         return None;
     }
+    make_in_arena(object, vtable, system, len, bind)
+}
+
+pub(crate) fn make_in_arena(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     let _zone = larp_tracy::zone!("pieces: made");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -693,7 +897,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            s.release(old, "object-remade");
             add(REMADE, 1);
         }
         let meeting = s.meeting(system, system + len.max(1));
@@ -721,20 +925,30 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        let trace_id = crate::buffer_trace::cut(&s.buffers[&slot].resource, "pieces", match kind {
+            Kind::VertexCopy => "vertex-copy", Kind::Placed => "placed", Kind::Other => "other",
+        }, Some(address), offset, len as u64, plen);
+        if trace_id != 0 {
+            let epoch = span.as_ref().map_or(0, |_| crate::buffer_trace::mapping_epoch(&s.buffers[&slot].resource));
+            crate::buffer_trace::emit(format_args!("op=units epoch={epoch} id={trace_id} piece={id} slot={slot} first={} count={} sparse={}", offset / UNIT, plen / UNIT, span.is_some()));
+        }
         s.pieces.insert(
             address,
             Piece {
-                id,
+                extent: Arc::new(Extent { id, trace_id, offset, len: plen, used: len as u64, start: address, publication: AtomicU8::new(0),
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    owners: AtomicUsize::new(0),
+                    parent: windows::core::Interface::as_raw(&s.buffers[&slot].resource) as usize,
+                    rest: Some(if s.buffers[&slot].free.is_none() { Rest::Own(slot) }
+                        else { Rest::Units(slot, (offset / UNIT) as u32, (plen / UNIT) as u32, span) }),
+                }),
                 slot,
-                offset,
-                len: plen,
                 system,
                 used: len,
                 object,
                 bind,
                 kind,
                 written: false,
-                span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
@@ -743,6 +957,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
+        PUBLISHED.write().unwrap_or_else(|e| e.into_inner()).insert(address, Arc::downgrade(&s.pieces[&address].extent));
+        crate::descriptor::stage::changed(address, address + plen);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -763,7 +979,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 pub fn unmade(address: u64) {
     let mut g = state();
     if let Some(s) = g.as_mut() {
-        s.release(address);
+        s.release(address, "creation-cancelled");
     }
 }
 
@@ -779,7 +995,7 @@ pub fn ended(object: usize, system: usize) {
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
-            s.release(address);
+            s.release(address, "object-ended");
             add(ENDED, 1);
         }
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
@@ -809,14 +1025,18 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
+    let Some(to) = s.pieces.get(&address).filter(|p| p.extent.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.extent.offset, p.extent.clone())))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
         return;
     };
-    let (to, offset_in) = to;
+    let (to, offset_in, extent) = to;
+    if crate::buffer_trace::enabled() {
+        crate::buffer_trace::emit(format_args!("op=copy-enqueue id={} offset={at} logical={len} reason=pieces-upload", extent.trace_id));
+    }
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
+        _extent: Some(UploadExtent::new(extent)),
         to,
         from: buffer,
         offset,
@@ -855,8 +1075,8 @@ fn release_room(len: u64) {
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+    if !HAS_COPIES.load(Ordering::Acquire) && !HAS_RETURNS.load(Ordering::Acquire)
+        && NEXT_REST.load(Ordering::Acquire) > crate::host::settled()
     {
         return Vec::new();
     }
@@ -900,7 +1120,7 @@ pub(crate) fn filled(system: usize, len: usize) {
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
+                (to > from).then(|| (address, p.extent.id, from, to - from, (from - p.system) as u64))
             })
             .collect()
     };
@@ -923,7 +1143,7 @@ pub(crate) fn released(system: usize, len: usize) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
+        s.release(address, "system-range-released");
         add(RELEASED, 1);
     }
 }
@@ -1013,23 +1233,22 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     p.system as u64 + (at - a)
 }
 
-/// [`readable`] for a piece no program was declared to write: None for
-/// the address of one that was (its bytes on the card are not the system
-/// copy's).
-pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
-    if !holds(at, len) {
-        return Some(at);
-    }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        add(READ_NO_PIECE, 1);
-        return Some(at);
+/// An extent reserves GPU bytes, not the producer's CPU pages. Copy from
+/// the system mirror only while it names the same live, unwritten piece.
+/// Do not hold STATE through scratch allocation or the fault-checked read.
+pub(crate) fn copy_unwritten<T>(at: u64, len: u64, reader: Reader, copy: impl FnOnce(u64) -> Option<T>) -> Option<T> {
+    let source = || {
+        let g = state();
+        let (a, p) = g.as_ref()?.at(at)?;
+        let bias = at - a;
+        (!p.written && contains_bytes(0, p.used as u64, bias, len))
+            .then(|| (p.extent.id, p.system as u64 + bias))
     };
-    if p.written {
-        return None;
-    }
+    let before = source()?;
+    let value = copy(before.1)?;
+    if source()? != before { return None; }
     add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    Some(value)
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -1039,24 +1258,24 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
-        add(WRITES_NO_PIECE, 1);
-        return;
-    };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
-    #[cfg(feature = "diagnostics")]
-    {
-        WRITERS.note(std::panic::Location::caller(), 1);
-        add(WRITES + p.kind as usize, 1);
-        add(WRITE_BYTES, len);
-        let bind = p.bind;
-        drop(g);
-        let mut binds = WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner());
-        *binds.entry(bind).or_default() += 1;
+    let end = address.saturating_add(len);
+    // Raw directory UAVs cover an entire page, including a possible gap at
+    // its beginning. Mark every overlapping mirror stale, not just the first.
+    let mut found = false;
+    for (&at, p) in s.pieces.range_mut(..end).rev().take_while(|&(at, ref p)| *at + p.extent.len > address) {
+        found = true;
+        p.written = true;
+        #[cfg(feature = "diagnostics")]
+        {
+            WRITERS.note(std::panic::Location::caller(), 1);
+            add(WRITES + p.kind as usize, 1);
+            add(WRITE_BYTES, end.min(at + p.extent.len) - at.max(address));
+            *WRITE_BINDS.lock().unwrap_or_else(|e| e.into_inner()).entry(p.bind).or_default() += 1;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = at;
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = len;
+    if !found { add(WRITES_NO_PIECE, 1); }
 }
 
 /// A write the layer would make itself at a piece's address.
@@ -1127,7 +1346,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
-    if s.at(address).is_some_and(|(a, p)| address - a + size > p.len) {
+    if s.at(address).is_some_and(|(a, p)| address - a + size > p.extent.len) {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -1220,8 +1439,7 @@ pub(crate) fn copies_waited() {
     add(COPY_WAITS, 1);
 }
 
-/// The rectangle expansion found a piece's system copy gone at submission
-/// (`crate::draw`): its vertices were zeroed.
+/// Rectangle expansion could not snapshot a live, unwritten system copy.
 pub(crate) fn rects_gone() {
     add(RECTS_GONE, 1);
 }
@@ -1332,7 +1550,7 @@ fn made_over(address: u64, old: &Piece, made: u64, object: usize, vtable: usize,
             old.bind,
             old.system,
             old.used,
-            made.saturating_sub(old.id),
+            made.saturating_sub(old.extent.id),
             if as_made { "as it was made" } else { "changed" },
             kind_of(vtable),
             crate::writers::chain_text(&crate::writers::title_chain()),
@@ -1386,10 +1604,11 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
+    let leased = LEASE_ONLY_BYTES.load(Relaxed);
     let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
-            s.pieces.values().map(|p| p.len).sum::<u64>(),
+            s.pieces.values().map(|p| p.extent.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
@@ -1401,9 +1620,9 @@ pub(crate) fn report(frames: f64) {
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
          released by the allocator {:.2}, at their object's end {:.2} (ends of objects in the arena with no piece \
          {:.2}), at their object's making again {:.2}; spaces free again once the submissions started at their \
-         release finished {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
+         release finished and the last extent lease ended {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
          buffers made {:.3}, own buffers made {:.3}; now \
-         {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
+         {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {leased} released bytes held only by bindings, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
          not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
@@ -1446,7 +1665,7 @@ pub(crate) fn report(frames: f64) {
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
-                let end = (address + p.len).div_ceil(*step);
+                let end = (address + p.extent.len).div_ceil(*step);
                 if end > first {
                     held[i] += (end - first) * step;
                     next[i] = end;
@@ -1498,7 +1717,7 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces per frame, the layer's reads at a piece's address, from its system copy: {}; of pieces a program was \
          declared to write (the card's bytes differ): {}; at an address of the range with no piece {:.2}; rectangles \
-         whose system copy was gone at submission (not drawn) {:.2}; writes of ours refused (expected 0): {}; \
+         whose system copy could not be captured (not drawn) {:.2}; writes of ours refused (expected 0): {}; \
          writes of ours into a live piece's system copy (expected 0): bottom-of-pipe \
          {:.2}, title copies {:.2}",
         READERS.iter().enumerate().map(|(i, r)| format!("{r} {:.2}", per(READS + i))).collect::<Vec<_>>().join(", "),
@@ -1550,3 +1769,6 @@ pub(crate) fn report(frames: f64) {
         }
     }
 }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+mod replay_tests;

@@ -249,7 +249,7 @@ pub(super) fn driver<T, E>(cached: bool, create: impl FnOnce() -> Result<T, E>) 
     result
 }
 
-pub(super) fn root(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, bytes: &[u8]) {
+pub(super) fn root(device: &crate::d3d12::ID3D12Device, bytes: &[u8]) {
     if !enabled() {
         return;
     }

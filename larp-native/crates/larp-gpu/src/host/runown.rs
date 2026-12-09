@@ -33,7 +33,7 @@ pub(super) fn executed() {
     counts().executions += 1;
 }
 
-pub(super) fn lock<T>(submitted: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+pub(super) fn lock<T>(submitted: &crate::release_scope::Mutex<T, { crate::release_scope::SUBMIT }>) -> Option<crate::release_scope::Guard<'_, T, { crate::release_scope::SUBMIT }>> {
     if !enabled() {
         return None;
     }
@@ -154,7 +154,7 @@ fn device_run_own_between_compute_flights_orders_only_the_later_landing() {
     use super::{finished, retire, settle_for_fence, started, wait_test_support::QueueGate};
     use crate::queues::COMPUTE;
     use std::{sync::Arc, thread, time::Duration};
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
 
     fn until(what: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -175,7 +175,7 @@ fn device_run_own_between_compute_flights_orders_only_the_later_landing() {
     let send = |list: &crate::list::TestList| {
         let (lists, order) = crate::list::detach(&[list.0]);
         assert_eq!(order.len(), 1);
-        host.execute_late(lists, order, COMPUTE, [0; 2]);
+        host.execute_late(lists, order, COMPUTE, [0; 2], &mut Default::default());
         started()
     };
     let own = host.new_list().unwrap();
@@ -186,9 +186,10 @@ fn device_run_own_between_compute_flights_orders_only_the_later_landing() {
     let earlier = send(&a);
     assert!(finished() < earlier);
     let graphics_gate = QueueGate::new(host, GRAPHICS, watchdog);
+    let own_list = &own.list;
     thread::scope(|s| {
         let submitted = host.submitted.lock().unwrap();
-        let runner = s.spawn(|| host.run_own(&own.list, &caller, 1).unwrap());
+        let runner = s.spawn(|| host.run_own(own_list, &caller, 1).unwrap());
         if on {
             until("run_own to contend for submitted", || {
                 counts().submit_waits > initial.submit_waits

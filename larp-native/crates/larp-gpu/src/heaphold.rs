@@ -38,7 +38,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, ID3D12Heap, ID3D12Object, ID3D12Resource};
+use crate::d3d12::{D3D12_RESOURCE_DESC, ID3D12Heap, ID3D12Object, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::hold::{Charge, Queue, Why};
@@ -257,10 +257,11 @@ pub(crate) fn sweep(now_ms: u64) {
         // are charged as resident, but must not trigger a second eviction.
         let retiring = retiring_bytes();
         let unlocated = TRACKED.load(Relaxed).saturating_sub(allocator.saturating_add(heaps.left.bytes()).saturating_add(retiring));
-        let out = heaps.drain(now_ms, hold_ms, cap.saturating_sub(unlocated), crate::cardmem::relief());
+        let mut relief = crate::cardmem::relief();
+        let out = heaps.drain(now_ms, hold_ms, cap.saturating_sub(unlocated), relief.0);
         let bytes = out.iter().map(|(_, b, _)| b).sum();
         RETIRING.fetch_add(bytes, Relaxed);
-        crate::cardmem::relieving(bytes);
+        relief.credit(bytes);
         mirror(heaps);
         out
     };
@@ -271,7 +272,7 @@ pub(crate) fn sweep(now_ms: u64) {
         if tracing() {
             trace_queued(key, why);
         }
-        crate::host::retire(Retirement::new(heap, move || {
+        crate::host::retire_eviction(crate::host::started(), bytes, why, Retirement::new(heap, move || {
             RETIRING.fetch_sub(bytes, Relaxed);
             if tracing() {
                 trace_heap(key, "retirement released the heap reference", "");
@@ -285,6 +286,8 @@ struct Retirement<T, F: FnOnce()> {
     object: Option<T>,
     released: Option<F>,
 }
+
+impl<F: FnOnce() + Send + 'static> crate::host::EvictedOwner for Retirement<Heap, F> {}
 
 impl<T, F: FnOnce()> Retirement<T, F> {
     fn new(object: T, released: F) -> Self {
@@ -317,7 +320,7 @@ pub(crate) fn tracing() -> bool {
 }
 
 /// The monotonic clock vkd3d-proton's address log reads, in seconds.
-fn now_s() -> f64 {
+pub(crate) fn now_s() -> f64 {
     // SAFETY: a plain clock read.
     unsafe { larp_d3d12ma_monotonic_ns() as f64 / 1e9 }
 }
@@ -642,7 +645,7 @@ mod tests {
     #[test]
     #[ignore = "needs the card: run under the GPU lock, --no-default-features (gputest.rs)"]
     fn device_heaphold_keeps_a_heap_the_allocator_let_go() {
-        use windows::Win32::Graphics::Direct3D12::*;
+        use crate::d3d12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
         let gpu = crate::gputest::gpu();
@@ -681,7 +684,7 @@ mod tests {
     #[test]
     #[ignore = "needs the card: run under the GPU lock, --no-default-features (gputest.rs)"]
     fn device_heaphold_traces_a_texture_to_its_heaps_end() {
-        use windows::Win32::Graphics::Direct3D12::*;
+        use crate::d3d12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_SAMPLE_DESC};
 
         let gpu = crate::gputest::gpu();

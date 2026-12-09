@@ -48,7 +48,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 #[cfg(larp_linux_d3d12)]
 #[path = "blobs/runtime.rs"]

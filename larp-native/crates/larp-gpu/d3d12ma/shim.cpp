@@ -44,7 +44,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps, IUnknown** failed) {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -62,9 +62,8 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         hr = made.allocator->CreatePool(&pool, &made.pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
-            if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        for (int i = 0; i < 3; ++i) failed[i] = made.pools[i];
+        failed[3] = made.allocator;
         return hr;
     }
     *heaps = new Heaps(made);
@@ -101,9 +100,11 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
+// Caller cleans up each failed attempt after unlock, including the small-alignment retry.
+struct FailedPlace { ID3D12Resource* resource; IUnknown* allocation; };
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how, ID3D12Heap** heap, UINT64* offset) {
+                     ID3D12Resource** texture, UINT32* how, ID3D12Heap** heap, UINT64* offset, FailedPlace& failed, BOOL refuse_attach) {
     *texture = nullptr;
     *how = 0;
     *heap = nullptr;
@@ -133,16 +134,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     ID3D12Heap* const block = piece->GetHeap();
     const UINT64 at = piece->GetOffset();
     hr = device->CreatePlacedResource(block, at, desc, state, nullptr, IID_PPV_ARGS(texture));
-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    if (SUCCEEDED(hr)) hr = refuse_attach ? E_FAIL : (*texture)->SetPrivateDataInterface(PIECE, piece);
     // Alive while the texture is (its piece holds the heap).
     if (SUCCEEDED(hr)) {
         *heap = block;
         *offset = at;
-    }
-    // The texture holds the piece now; where it does not, this gives the piece back.
-    piece->Release();
-    if (FAILED(hr) && *texture) {
-        (*texture)->Release();
+        piece->Release(); // non-final: the unpublished texture holds the allocation
+    } else {
+        failed = {*texture, piece};
         *texture = nullptr;
     }
     return hr;
@@ -159,7 +158,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                                            UINT64* bytes, UINT32* how, UINT64* saved, ID3D12Heap** heap,
-                                           UINT64* offset) {
+                                           UINT64* offset, FailedPlace* failed, BOOL refuse_attach) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -169,7 +168,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, heap, offset))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, heap, offset, failed[0], refuse_attach))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -177,7 +176,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, heap, offset);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, heap, offset, failed[1], refuse_attach);
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

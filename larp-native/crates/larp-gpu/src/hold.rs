@@ -40,7 +40,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 
 /// The hold's time and cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,20 @@ impl Drop for Charge<'_> {
     fn drop(&mut self) { self.0.fetch_sub(self.1, Relaxed); }
 }
 
+/// Reservations are made under QUEUE, but final destruction can run on
+/// any thread. Keep one charge per entry, against its own class only.
+#[derive(Default)]
+struct Retiring([AtomicU64; 2]);
+
+impl Retiring {
+    fn reserve(&self, bytes: u64, placed: bool) -> Charge<'_> {
+        Charge::new(&self.0[if placed { PLACED } else { OBJECT }], bytes)
+    }
+
+    fn classes(&self) -> [u64; 2] { self.0.each_ref().map(|n| n.load(Relaxed)) }
+    fn bytes(&self) -> u64 { self.classes().iter().sum() }
+}
+
 /// What the hold holds, oldest first.
 pub(crate) struct Queue<T> {
     entries: VecDeque<Entry<T>>,
@@ -171,7 +185,13 @@ impl<T> Queue<T> {
     /// The entries that leave at `now_ms`, oldest first, with why and their
     /// bytes: enough to relieve `relief` bytes; then those held `hold_ms` or longer,
     /// then the oldest until the bytes held are at or under `cap`.
-    pub(crate) fn drain(&mut self, now_ms: u64, hold_ms: u64, cap: u64, mut relief: u64) -> Vec<(Why, u64, T)> {
+    pub(crate) fn drain(&mut self, now_ms: u64, hold_ms: u64, cap: u64, relief: u64) -> Vec<(Why, u64, T)> {
+        self.drain_with(now_ms, hold_ms, cap, relief, |_, _| ())
+            .into_iter().map(|(why, bytes, object, ())| (why, bytes, object)).collect()
+    }
+
+    fn drain_with<C>(&mut self, now_ms: u64, hold_ms: u64, cap: u64, mut relief: u64,
+        mut reserve: impl FnMut(u64, bool) -> C) -> Vec<(Why, u64, T, C)> {
         let mut out = Vec::new();
         while let Some(front) = self.entries.front() {
             let why = if relief != 0 {
@@ -183,40 +203,33 @@ impl<T> Queue<T> {
             } else {
                 break;
             };
-            let Some(e) = self.entries.pop_front() else { break };
+            let charge = reserve(front.bytes, front.placed);
+            let e = self.entries.pop_front().unwrap();
             relief = relief.saturating_sub(e.bytes);
             self.bytes -= e.bytes;
             if e.placed {
                 self.placed -= e.bytes;
             }
-            out.push((why, e.bytes, e.object));
+            out.push((why, e.bytes, e.object, charge));
         }
         out
     }
 
-    /// Holds the object `make` gives, of `bytes` (`placed`: in a streamed
-    /// textures' heap), at `at_ms`, unless `pressed` (the card past its
-    /// target) or `bytes` alone is past `cap`, both read under the lock
-    /// [`drain`] runs under (a sweep may have lowered the cap since the
-    /// caller's first look): the oldest entries that leave for the cap with
-    /// it (the cap holds at every hold, so a burst of releases between two
-    /// sweeps does not pass it). `None`: not held.
-    ///
-    /// [`drain`]: Queue::drain
-    pub(crate) fn admit(
-        &mut self,
-        pressed: bool,
-        at_ms: u64,
-        bytes: u64,
-        placed: bool,
-        cap: u64,
-        make: impl FnOnce() -> T,
-    ) -> Option<Vec<(Why, u64, T)>> {
-        if pressed || bytes > cap {
-            return None;
+    /// Never spend a retiring charge twice. If a replacement would fit
+    /// once the pending releases finish, leave the rest of the FIFO alone.
+    fn admit<'a>(&mut self, retiring: &'a Retiring, pressed: bool, at_ms: u64,
+        bytes: u64, placed: bool, cap: u64, make: impl FnOnce() -> T,
+    ) -> (bool, Vec<(Why, u64, T, Charge<'a>)>) {
+        if pressed || bytes > cap { return (false, Vec::new()); }
+        let room = cap - bytes;
+        if self.bytes.saturating_add(retiring.bytes()) <= room {
+            self.push(at_ms, bytes, placed, make());
+            (true, Vec::new())
+        } else {
+            // Refuse this optional hold; retire only the excess that will
+            // *still* be held after destruction. No driver calls under lock.
+            (false, self.drain_with(0, u64::MAX, room, 0, |n, placed| retiring.reserve(n, placed)))
         }
-        self.push(at_ms, bytes, placed, make());
-        Some(if self.bytes > cap { self.drain(0, u64::MAX, cap, 0) } else { Vec::new() })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -253,10 +266,9 @@ static QUEUE: Mutex<Queue<Held>> = Mutex::new(Queue::new());
 /// [`QUEUE`]'s count, bytes and bytes in the streamed textures' heaps, read
 /// without its lock.
 static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// The card's use plus the reserve is past the target ([`set_pressure`]).
-static RETIRING: AtomicU64 = AtomicU64::new(0);
+static RETIRING: Retiring = Retiring([const { AtomicU64::new(0) }; 2]);
 
-pub(crate) fn retiring_bytes() -> u64 { RETIRING.load(Relaxed) }
+pub(crate) fn retiring_bytes() -> u64 { RETIRING.bytes() }
 
 static PRESSURE: AtomicBool = AtomicBool::new(false);
 /// The cap in force ([`cap_for`]), as the last sweep found the card's
@@ -279,7 +291,11 @@ const HELD_IN: usize = 1;
 const PASSED: usize = 2;
 const LET_GO: usize = 3;
 const LET_GO_BYTES: usize = 6;
-const COUNTS: usize = 9;
+const EXITS: usize = 9; // placed, then title copy: age/cap/pressure
+const REFUSED: usize = 15; // by class
+const RECLAIMED: usize = 17; // destroyed resource allocation-info bytes, not freed heap blocks
+const UNOBSERVED: usize = 19;
+const COUNTS: usize = 20;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// The title released a texture whose host texture is `texture`, of
@@ -294,43 +310,41 @@ pub(crate) fn release(texture: &ID3D12Resource, bytes: u64, placed: bool) {
         if placed && crate::heaphold::tracing() {
             crate::heaphold::trace_texture(texture, false, "not held");
         }
-        COUNT[PASSED].fetch_add(1, Relaxed);
-        // Its owner retires it now: its bytes are on their way out.
-        let mut by = [0; 2];
-        by[if placed { PLACED } else { OBJECT }] = bytes;
-        pending(by);
+        crate::lifetime::event(texture, crate::lifetime::Event::Refuse);
+        refused(bytes, placed);
         return;
     }
-    let admitted = {
+    let (admitted, over) = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        // The card's state and the cap again, under the lock the sweep
-        // sets the cap and lets go under: a sweep that let go of everything
-        // for the card's target, or lowered the cap, since the look above
-        // would otherwise leave this held past it until the next.
-        let admitted =
-            queue.admit(PRESSURE.load(Relaxed), crate::host::now_ms(), bytes, placed, cap_now(&s).saturating_sub(retiring_bytes()), || {
-                Held(texture.clone(), placed)
-            });
-        if admitted.is_some() {
-            mirror(&queue);
-        }
-        admitted
+        let mut relief = crate::cardmem::relief();
+        let result = queue.admit(&RETIRING, PRESSURE.load(Relaxed), crate::host::now_ms(), bytes, placed, cap_now(&s), || {
+            Held(texture.clone(), placed)
+        });
+        relief.credit(result.1.iter().map(|e| e.1).sum());
+        drop(relief);
+        if result.0 { crate::lifetime::event(texture, crate::lifetime::Event::Admit); }
+        mirror(&queue);
+        result
     };
     if placed && crate::heaphold::tracing() {
-        crate::heaphold::trace_texture(texture, false, if admitted.is_some() { "held" } else { "not held" });
+        crate::heaphold::trace_texture(texture, false, if admitted { "held" } else { "not held" });
     }
-    match admitted {
-        Some(over) => {
-            COUNT[HELD_IN].fetch_add(1, Relaxed);
-            let_go(over);
-        }
-        None => {
-            COUNT[PASSED].fetch_add(1, Relaxed);
-            let mut by = [0; 2];
-            by[if placed { PLACED } else { OBJECT }] = bytes;
-            pending(by);
-        }
+    if admitted {
+        COUNT[HELD_IN].fetch_add(1, Relaxed);
+    } else {
+        crate::lifetime::event(texture, crate::lifetime::Event::Refuse);
+        refused(bytes, placed);
     }
+    let_go(over);
+}
+
+fn refused(bytes: u64, placed: bool) {
+    COUNT[PASSED].fetch_add(1, Relaxed);
+    let kind = if placed { PLACED } else { OBJECT };
+    COUNT[REFUSED + kind].fetch_add(1, Relaxed);
+    let mut by = [0; 2];
+    by[kind] = bytes;
+    pending(by);
 }
 
 /// The submitting thread's sweep (`crate::host`, before a submission
@@ -353,7 +367,9 @@ pub(crate) fn sweep(now_ms: u64) {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         // Set under the lock a hold reads it under ([`release`]).
         CAP.store(cap, Relaxed);
-        let out = queue.drain(now_ms, s.hold_ms, cap, crate::cardmem::relief());
+        let mut relief = crate::cardmem::relief();
+        let out = queue.drain_with(now_ms, s.hold_ms, cap, relief.0, |n, placed| RETIRING.reserve(n, placed));
+        relief.credit(out.iter().map(|e| e.1).sum());
         mirror(&queue);
         out
     };
@@ -496,12 +512,15 @@ fn going_now() -> std::sync::MutexGuard<'static, Going> {
 }
 
 /// Hands what left the hold to `crate::host::retire`, counted.
-fn let_go(out: Vec<(Why, u64, Held)>) {
+fn let_go(out: Vec<(Why, u64, Held, Charge<'static>)>) {
     if out.is_empty() {
         return;
     }
     let mut by = [0u64; 2];
-    for (why, n, held) in out {
+    for (why, n, held, charge) in out {
+        let kind = if held.1 { PLACED } else { OBJECT };
+        crate::lifetime::event(&held.0, crate::lifetime::Event::Exit(why));
+        COUNT[EXITS + kind * 3 + why as usize].fetch_add(1, Relaxed);
         COUNT[LET_GO + why as usize].fetch_add(1, Relaxed);
         COUNT[LET_GO_BYTES + why as usize].fetch_add(n, Relaxed);
         by[if held.1 { PLACED } else { OBJECT }] += n;
@@ -513,10 +532,18 @@ fn let_go(out: Vec<(Why, u64, Held)>) {
             };
             crate::heaphold::trace_texture(&held.0, true, how);
         }
-        let charge = Charge::new(&RETIRING, n);
-        crate::cardmem::relieving(n);
+        // The hold may not own the last COM reference. Keep the reservation
+        // until both our Release returns and the actual destruction fires.
+        let charge = std::sync::Arc::new(charge);
+        let observed = charge.clone();
+        if !crate::lifetime::backing::observe(&held.0, move || {
+            COUNT[RECLAIMED + kind].fetch_add(n, Relaxed);
+            drop(observed);
+        }) {
+            COUNT[UNOBSERVED].fetch_add(1, Relaxed);
+        }
         // Tuple fields drop in order: Release first, then its byte charge.
-        crate::host::retire((held.0, charge));
+        crate::host::retire_held(held.0, charge, n, why);
     }
     pending(by);
 }
@@ -554,9 +581,10 @@ pub(crate) fn held() -> [u64; 3] {
 pub(crate) fn line() {
     static LAST: Mutex<([u64; COUNTS], u64)> = Mutex::new(([0; COUNTS], 0));
     let now = crate::host::now_ms();
-    let counts: [u64; COUNTS] = COUNT.each_ref().map(|c| c.load(Relaxed));
+
     let (since, seconds) = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let counts = COUNT.each_ref().map(|c| c.load(Relaxed));
         let since: [u64; COUNTS] = std::array::from_fn(|i| counts[i] - last.0[i]);
         let seconds = (now.saturating_sub(last.1) as f64 / 1000.0).max(0.001);
         *last = (counts, now);
@@ -565,6 +593,13 @@ pub(crate) fn line() {
     let s = settings();
     let mb = |b: u64| b >> 20;
     let [count, bytes, placed] = held();
+    let [retiring_placed, retiring_object] = RETIRING.classes();
+    tracing::info!("  hold: held_mb={} retiring_mb={} placed_retiring_mb={} title_copy_retiring_mb={} refused={} placed_refused={} title_copy_refused={} \
+        placed_exits_age_cap_pressure={}/{}/{} title_copy_exits_age_cap_pressure={}/{}/{} \
+        placed_reclaimed_mb={} title_copy_reclaimed_mb={} destruction_unobserved={}",
+        mb(bytes), mb(retiring_placed + retiring_object), mb(retiring_placed), mb(retiring_object), since[PASSED], since[REFUSED], since[REFUSED+1],
+        since[EXITS], since[EXITS+1], since[EXITS+2], since[EXITS+3], since[EXITS+4], since[EXITS+5],
+        mb(since[RECLAIMED]), mb(since[RECLAIMED+1]), since[UNOBSERVED]);
     if !s.on() {
         let (going, records) = {
             let going = going_now();
@@ -720,25 +755,46 @@ mod tests {
         let mut q = Queue::new();
         q.push(1_000, 2 * MB, true, 1);
         assert_eq!(ids(&q.drain(1_000, 60_000, u64::MAX, u64::MAX)), [(Why::Pressure, 1)]);
-        assert!(q.admit(true, 1_001, MB, true, 4 * MB, || 2).is_none(), "pressed: not held");
-        assert_eq!(q.len(), 0);
-        assert!(q.admit(false, 1_002, 3 * MB, true, 4 * MB, || 3).is_some_and(|o| o.is_empty()));
-        let over = q.admit(false, 1_003, 3 * MB, false, 4 * MB, || 4).unwrap();
-        assert_eq!(ids(&over), [(Why::Cap, 3)]);
-        assert_eq!((q.len(), q.bytes()), (1, 3 * MB));
+        let retiring = Retiring::default();
+        assert!(!q.admit(&retiring, true, 1_001, MB, true, 4 * MB, || 2).0);
+        assert!(q.admit(&retiring, false, 1_002, 3 * MB, true, 4 * MB, || 3).0);
+        assert!(!q.admit(&retiring, false, 1_002, 5 * MB, true, 4 * MB, || 4).0);
+        assert_eq!(q.len(), 1);
     }
 
-    /// A hold whose first look found a larger cap than a sweep has set
-    /// since (the card's target lower) is refused when it reads the cap
-    /// again under the lock, not held and let go at once for the cap with
-    /// the entries before it (larp #1181 review of 38f778de).
     #[test]
-    fn a_hold_reads_the_cap_again_under_the_lock() {
+    fn retiring_stock_is_charged_to_the_exiting_class_not_the_admitter() {
+        let retiring = Retiring::default();
         let mut q = Queue::new();
-        q.push(1_000, 2 * MB, true, 1);
-        assert!(q.admit(false, 1_001, 5 * MB, true, 4 * MB, || 2).is_none(), "larger than the cap now");
-        assert_eq!((q.len(), q.bytes()), (1, 2 * MB), "the entry before it stays");
-        assert!(q.admit(false, 1_002, 2 * MB, true, 4 * MB, || 3).is_some_and(|o| o.is_empty()));
+        q.push(0, MB, true, ());
+        q.push(1, 2 * MB, false, ());
+        let (_, mut out) = q.admit(&retiring, false, 2, 2 * MB, false, 3 * MB, || ());
+        assert_eq!(retiring.classes(), [MB, 2 * MB]);
+        drop(out.pop());
+        assert_eq!(retiring.classes(), [MB, 0]);
+        drop(out);
+        assert_eq!(retiring.bytes(), 0);
+    }
+
+    #[test]
+    fn concurrent_burst_retires_only_the_excess_until_destruction() {
+        let retiring = Retiring::default();
+        let queue = Mutex::new(Queue::new());
+        for id in 0..8 { queue.lock().unwrap().push(0, MB, true, id); }
+        let exits = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..16).map(|_| s.spawn(|| {
+                let (admitted, out) = queue.lock().unwrap().admit(&retiring, false, 1, 2 * MB, false, 8 * MB, || 9);
+                assert!(!admitted);
+                out
+            })).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(exits.len(), 2);
+        assert_eq!(retiring.bytes(), 2 * MB);
+        assert_eq!(queue.lock().unwrap().bytes(), 6 * MB);
+        drop(exits);
+        assert_eq!(retiring.bytes(), 0);
+        assert!(queue.lock().unwrap().admit(&retiring, false, 2, 2 * MB, false, 8 * MB, || 10).0);
     }
 
     #[test]

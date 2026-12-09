@@ -4,17 +4,64 @@ use super::*;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum PresentChain {
-    Dxgi(IDXGISwapChain3),
+    Dxgi(crate::d3d12::Owned<IDXGISwapChain3>),
     #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
-    Offscreen(std::sync::Arc<Offscreen>),
+    Offscreen(std::sync::Arc<Offscreen>, ID3D12Fence),
+}
+
+/// Even the failed-create path can own the last XCB pin after the title detaches.
+#[cfg(not(windows))]
+pub(super) type OutputPin = crate::release_scope::Owner<std::sync::Arc<dyn win32_linux::hooks::AttachedWindow>>;
+
+#[cfg(not(windows))]
+pub(super) fn embedded_output(lookup: Option<fn() -> win32_linux::hooks::TitleOutput>)
+    -> windows::core::Result<Option<OutputPin>> {
+    use win32_linux::hooks::TitleOutput;
+    match lookup.map_or(TitleOutput::Legacy, |lookup| lookup()) {
+        TitleOutput::Legacy => Ok(None),
+        TitleOutput::Unavailable => Err(DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.into()),
+        TitleOutput::Attached(w) => Ok(Some(w.into())),
+    }
+}
+
+// Install on the *first* returned interface, before even QI can fail. The
+// embedded DXGI drops its private store after the provider chain and surface.
+// This also covers raw COM refs held outside PresentChain (e.g. by FG).
+#[cfg(not(windows))]
+pub(super) fn pin_output(chain: usize, window: &std::sync::Arc<dyn win32_linux::hooks::AttachedWindow>,
+    install: impl FnOnce(&windows::core::IUnknown) -> windows::core::Result<()>) {
+    let pin = window.clone();
+    if let Err(e) = Gone::install(chain, "embedded output", String::new(),
+        Some(Box::new(move || crate::release_scope::release(pin))), install) {
+        tracing::error!(error = %e, "cannot prove final chain release; retaining embedded output");
+        std::mem::forget(window.clone());
+    }
 }
 
 impl PresentChain {
+    /// Arm the chain's own private store, not a notification on the Rust
+    /// presenter. DXGI or a generator can hold additional interface refs.
+    pub(super) fn teardown(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        let complete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = complete.clone();
+        let end = move || signal.store(true, Ordering::Release);
+        match self {
+            Self::Dxgi(chain) => {
+                const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8069501b_b9d9_4b34_97dd_83180bb4234c);
+                Gone::install(chain.as_raw() as usize, "retired flip chain", String::new(), Some(Box::new(end)),
+                    |marker| unsafe { chain.SetPrivateDataInterface(&KEY, marker) }).ok()?;
+            }
+            #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+            Self::Offscreen(_, identity) => if !on_destroy(identity, end) { return None; },
+        }
+        Some(complete)
+    }
+
     pub(crate) fn raw(&self) -> *mut std::ffi::c_void {
         match self {
             Self::Dxgi(s) => s.as_raw(),
             #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
-            Self::Offscreen(_) => std::ptr::null_mut(),
+            Self::Offscreen(..) => std::ptr::null_mut(),
         }
     }
 
@@ -22,7 +69,7 @@ impl PresentChain {
         match self {
             Self::Dxgi(s) => unsafe { s.GetBuffer(s.GetCurrentBackBufferIndex()) },
             #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
-            Self::Offscreen(s) => Ok(s.back.lock().unwrap().clone()),
+            Self::Offscreen(s, _) => Ok(s.back.lock().unwrap().clone()),
         }
     }
 
@@ -30,7 +77,7 @@ impl PresentChain {
         match self {
             Self::Dxgi(s) => crate::slow_frame::time(crate::slow_frame::Field::Present, || unsafe { s.Present(0, present_flags()) }),
             #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
-            Self::Offscreen(s) => {
+            Self::Offscreen(s, _) => {
                 if !s.usable.load(Ordering::Relaxed) { return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; }
                 s.shown.fetch_add(1, Ordering::Relaxed);
                 windows::core::HRESULT(0)
@@ -45,7 +92,7 @@ impl PresentChain {
                 crate::hdr::apply_swap_chain(s, format, Some(previous))
             }
             #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
-            Self::Offscreen(s) => {
+            Self::Offscreen(s, _) => {
                 *s.back.lock().unwrap() = Offscreen::buffer(width, height, format);
                 Ok(crate::hdr::Encoding::initial(format))
             }
@@ -185,6 +232,9 @@ pub(super) struct PlaneRead<'a> {
 }
 
 #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+thread_local! { pub(crate) static ON_SAMPLE: std::cell::Cell<Option<Box<dyn FnOnce(&ID3D12Resource)>>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
 thread_local! { pub(crate) static PREPARATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
 impl<'a> PlaneRead<'a> {
@@ -194,6 +244,8 @@ impl<'a> PlaneRead<'a> {
         let sample = if needs_sample_copy(desc, view, source.casts()) {
             Some(sample_copy(&host.device, desc, view)?)
         } else { None };
+        #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+        if let Some(sample) = &sample && let Some(probe) = ON_SAMPLE.take() { probe(sample); }
         Ok(Self { source, view, sample })
     }
 
@@ -211,8 +263,8 @@ impl<'a> PlaneRead<'a> {
         sample
     }
 
-    pub(super) fn submitted(self) {
-        if let Some(sample) = self.sample { retire(sample); }
+    pub(super) fn submitted(self, done: &mut Completed) {
+        if let Some(sample) = self.sample { done.retire_owner(sample); }
     }
 }
 
@@ -262,7 +314,8 @@ mod offscreen {
     use std::sync::{Arc, atomic::{AtomicBool, AtomicU64}};
 
     thread_local! {
-        static OUTPUT: std::cell::RefCell<std::sync::Weak<Offscreen>> = Default::default();
+        pub(super) static AT_CREATION: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        pub(super) static OUTPUT: std::cell::RefCell<std::sync::Weak<Offscreen>> = Default::default();
     }
 
     pub(crate) struct Offscreen {
@@ -276,6 +329,13 @@ mod offscreen {
     }
 
     impl Offscreen {
+        // The fixture is the window: it can span many generations of the
+        // simulated swap chain. A distinct COM identity follows each chain
+        // and all its FG clones, independently of the fixture's lifetime.
+        pub(crate) fn installed_chain(host: &Host) -> PresentChain {
+            host.presenter.lock().unwrap().as_ref().unwrap().swap_chain.clone()
+        }
+
         pub(super) fn buffer(width: u32, height: u32, format: DXGI_FORMAT) -> ID3D12Resource {
             crate::dlssfg::texture(&D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width.into(), Height: height,
@@ -299,6 +359,7 @@ mod offscreen {
 
         pub(in crate::host) fn replacement(host: &Host, width: u32, height: u32, format: DXGI_FORMAT) -> Option<Presenter> {
             let output = OUTPUT.with_borrow(|out| out.upgrade())?;
+            if let Some(check) = AT_CREATION.take() { check(); }
             *output.back.lock().unwrap() = Self::buffer(width, height, format);
             output.usable.store(true, Ordering::Relaxed);
             Some(output.presenter(host, width, height, format, crate::hdr::Encoding::initial(format)))
@@ -307,12 +368,14 @@ mod offscreen {
         fn presenter(self: &Arc<Self>, host: &Host, width: u32, height: u32, format: DXGI_FORMAT, encoding: crate::hdr::Encoding) -> Presenter {
             let copy = host.new_list().unwrap();
             copy.close();
-            Presenter { encoding, replace_output: false, swap_chain: PresentChain::Offscreen(self.clone()), width, height, format,
+            Presenter { encoding, output: None, replace_output: false, swap_chain: PresentChain::Offscreen(self.clone(), unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() }), width, height, format,
                 copy, ahead: Vec::new(), hwnd: HWND::default(), meter: Meter::new() }
         }
 
         /// Read the scanout buffer, not the title texture passed to PresentX.
-        pub(crate) fn pixel(&self, host: &Host) -> u32 {
+        pub(crate) fn pixel(&self, host: &Host) -> u32 { self.first_row(host, 1)[0] }
+
+        pub(crate) fn first_row(&self, host: &Host, width: usize) -> Vec<u32> {
             settle_for_fence();
             let back = self.back.lock().unwrap();
             let list = host.new_list().unwrap();
@@ -321,7 +384,7 @@ mod offscreen {
             unsafe { list.list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]) };
             list.close();
             host.execute(&[&list]);
-            crate::gputest::words(&read, 1)[0]
+            crate::gputest::words(&read, width)
         }
 
         pub(crate) fn uninstall(&self, host: &Host) {
@@ -329,5 +392,225 @@ mod offscreen {
             settle_for_fence();
             host.presenter.lock().unwrap().take();
         }
+    }
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires offscreen presentation"]
+fn device_outer_unlock_replaced_presenter_lists() {
+    replacement_probe(Obstruction::None);
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires offscreen presentation"]
+fn device_outer_unlock_replacement_retained_lookup() { replacement_probe(Obstruction::Lookup); }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires offscreen presentation"]
+fn device_outer_unlock_replacement_retained_same_gate() { replacement_probe(Obstruction::Gate); }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires offscreen presentation"]
+fn device_outer_unlock_replacement_other_chain_reference() { replacement_probe(Obstruction::ExtraRef); }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+enum Obstruction { None, Lookup, Gate, ExtraRef }
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+fn replacement_probe(obstruction: Obstruction) {
+    use crate::queue::split_tests::{PresentQueue, Target};
+    let gpu = crate::gputest::gpu();
+    let q = PresentQueue::new();
+    let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let screen = Offscreen::install(gpu.host, 1, 1, fmt);
+    let lists_gone = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut retain_last = match obstruction {
+        Obstruction::Gate => Some(q.retain_guard(true)),
+        Obstruction::Lookup => Some(q.retain_guard(false)),
+        _ => None,
+    };
+    let other = matches!(obstruction, Obstruction::ExtraRef).then(|| Offscreen::installed_chain(gpu.host));
+    let probes = {
+        let mut slot = gpu.host.presenter.lock().unwrap();
+        let p = slot.as_mut().unwrap();
+        p.ahead.push((gpu.host.new_closed_list().unwrap(), 0));
+        p.replace_output = true;
+        [&p.copy, &p.ahead[0].0].map(|list| {
+            let (probe, rx) = q.probe();
+            let count = lists_gone.clone();
+            let retain = (list.id() == p.ahead[0].0.id()).then(|| retain_last.take()).flatten();
+            assert!(on_destroy(&list.list, move || {
+                probe();
+                count.fetch_add(1, Ordering::Release);
+                if let Some(retain) = retain { retain(); }
+            }));
+            rx
+        })
+    };
+    // Make the presenter the last owner of scanout as well as both lists.
+    // The replacement factory must see the old physical buffer destroyed,
+    // not merely "unpublished" from host.presenter.
+    let (chain_probe, chain_rx) = q.probe();
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = released.clone();
+    let (at_drop, teardown) = std::sync::mpsc::channel();
+    assert!(on_destroy(&screen.back.lock().unwrap(), move || {
+        chain_probe();
+        let reserved = crate::queue::OUTPUT_ORDER.try_lock().map_or(true, |r| r.is_some());
+        let _ = at_drop.send((lists_gone.load(Ordering::Acquire), reserved));
+        observed.store(true, Ordering::Release);
+    }));
+    let next = std::sync::Arc::new(Offscreen { back: Mutex::new(Offscreen::buffer(1, 1, fmt)), shown: 0.into(), usable: true.into() });
+    offscreen::OUTPUT.with_borrow_mut(|out| *out = std::sync::Arc::downgrade(&next));
+    let (at_create, creation) = std::sync::mpsc::channel();
+    offscreen::AT_CREATION.set(Some(Box::new(move || {
+        let _ = at_create.send((released.load(Ordering::Acquire), crate::queue::OUTPUT_ORDER.try_lock().is_err()));
+    })));
+    drop(screen);
+    let target = Target::of(fmt);
+    let frame = crate::queue::presented();
+    q.present(&target);
+    if !matches!(obstruction, Obstruction::None) {
+        assert_eq!(next.shown.load(Ordering::Acquire), 0);
+        assert!(creation.try_recv().is_err() && teardown.try_recv().is_err());
+        // Even a separate guest queue with no local lock must respect the
+        // outstanding reservation; no title plane or pointer is retained.
+        std::thread::spawn(|| PresentQueue::new().planes(&[])).join().unwrap();
+        assert_eq!(crate::queue::presented(), frame);
+        if let Some(other) = other {
+            assert!(!crate::release_scope::locked(), "only the native reference prevents replacement");
+            drop(other);
+        } else {
+            q.release_retained_guard();
+        }
+        assert!(creation.try_recv().is_err());
+        q.present(&target);
+    }
+    assert_eq!(next.shown.load(Ordering::Acquire), 1);
+    next.uninstall(gpu.host);
+    assert_eq!(teardown.try_recv().unwrap(), (2, true), "lists must go before scanout, with output reserved");
+    assert_eq!(creation.try_recv().unwrap(), (true, true), "old scanout must go before creation, with output reserved");
+    assert_eq!(chain_rx.try_recv().unwrap(), (true, true));
+    assert_eq!(probes.map(|rx| rx.try_recv().unwrap()), [(true, true); 2]);
+}
+
+#[cfg(all(test, not(windows)))]
+mod embedded_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicBool};
+    use win32_linux::hooks::{AttachedWindow, TitleOutput};
+
+    struct Output(AtomicBool);
+    // SAFETY: offscreen only; never returns a descriptor for native WSI.
+    unsafe impl AttachedWindow for Output {
+        fn descriptor(&self) -> usize { unreachable!("offscreen fixture") }
+        fn attached(&self) -> bool { self.0.load(Ordering::Acquire) }
+        fn presenting(&self, _: u32, _: u32) {}
+    }
+
+    #[test]
+    fn missing_embedded_window_vetoes_fallback_and_failed_create_drops_lookup_pin() {
+        use std::{cell::RefCell, time::{Duration, Instant}};
+        thread_local! { static WINDOW: RefCell<Option<Arc<Output>>> = const { RefCell::new(None) }; }
+        let output = Arc::new(Output(true.into()));
+        let weak = Arc::downgrade(&output);
+        let lookup = || WINDOW.with_borrow_mut(|w| w.take().map_or(TitleOutput::Unavailable, |w| TitleOutput::Attached(w)));
+        let mut creation = Creation::<()>::default();
+        let start = Instant::now();
+        let mut create = |_: &mut Creation<()>| -> windows::core::Result<()> {
+            let pin = embedded_output(Some(lookup))?.expect("must not create a Wayland fallback");
+            assert!(pin.attached() && weak.upgrade().is_some());
+            Err(DXGI_ERROR_INVALID_CALL.into()) // factory failed; no private store yet
+        };
+        assert_eq!(creation.attempt(start, &mut create).unwrap_err().code(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        WINDOW.with_borrow_mut(|w| *w = Some(output));
+        assert_eq!(creation.attempt(start + Duration::from_millis(99), &mut create).unwrap_err().code(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+        let lookup_guard = crate::release_scope::Mutex::<()>::new(());
+        let guard = lookup_guard.lock().unwrap();
+        assert_eq!(creation.attempt(start + Duration::from_millis(100), create).unwrap_err().code(), DXGI_ERROR_INVALID_CALL);
+        assert!(weak.upgrade().is_some(), "failed create released under the lookup lock");
+        drop(guard);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn unprovable_native_release_keeps_its_pin() {
+        let owner: Arc<dyn AttachedWindow> = Arc::new(Output(false.into()));
+        let weak = Arc::downgrade(&owner);
+        pin_output(0, &owner, |_| Err(DXGI_ERROR_INVALID_CALL.into()));
+        drop(owner);
+        assert!(weak.upgrade().is_some(), "cannot revoke a descriptor a native ref may still use");
+    }
+
+    #[test]
+    fn external_chain_pin_survives_presenter_and_defers_release_past_lookup_lock() {
+        let owner: Arc<dyn AttachedWindow> = Arc::new(Output(true.into()));
+        let weak = Arc::downgrade(&owner);
+        let mut private = None;
+        pin_output(0, &owner, |marker| { private = Some(marker.clone()); Ok(()) });
+        drop(owner);
+        assert!(weak.upgrade().is_some());
+        let lookup = crate::release_scope::Mutex::<()>::new(());
+        let guard = lookup.lock().unwrap();
+        drop(private);
+        assert!(weak.upgrade().is_some());
+        drop(guard);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(all(larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+    #[test]
+    #[ignore = "offscreen host queue and parked FG display list"]
+    fn device_detached_output_waits_for_parked_fg_before_replacement() {
+        use crate::queue::split_tests::{PresentQueue, Target};
+        let gpu = crate::gputest::gpu();
+        let host = gpu.host;
+        let fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let screen = Offscreen::install(host, 1, 1, fmt);
+        let output = Arc::new(Output(true.into()));
+        {
+            let mut slot = host.presenter.lock().unwrap();
+            let p = slot.as_mut().unwrap();
+            p.hwnd = HWND(1 as _);
+            let pin: Arc<dyn AttachedWindow> = output.clone();
+            p.output = Some(pin.into());
+            p.meter.since -= std::time::Duration::from_secs(2);
+            assert!(p.frame_caption().is_none());
+        }
+        let target = Target::of(fmt);
+        let q = PresentQueue::new();
+        let gate = wait_test_support::QueueGate::new(host, crate::queues::GRAPHICS, std::time::Duration::from_secs(10));
+        q.present(&target); // the ordinary present copy is queued behind the closed fence
+        assert_eq!(screen.shown.load(Ordering::Acquire), 1);
+        let parked = Offscreen::installed_chain(host);
+        let PresentChain::Offscreen(_, identity) = &parked else { unreachable!() };
+        let private_key = windows::core::GUID::from_u128(0xa6e12b47_88c2_4c12_9ac7_c80154f39042);
+        let pin: Arc<dyn AttachedWindow> = output.clone();
+        pin_output(identity.as_raw() as usize, &pin, |marker| unsafe { identity.SetPrivateDataInterface(&private_key, marker) });
+        drop(pin);
+        let late_ref = identity.clone();
+        crate::dlssfg::park_gated_output(host, parked, fmt);
+        output.0.store(false, Ordering::Release);
+        let weak = Arc::downgrade(&output);
+        drop(output);
+        let mut done = AfterUnlock::default();
+        assert!(host.detach_replaced_output(&mut done).is_none());
+        assert!(host.presenter.lock().unwrap().as_ref().unwrap().replace_output);
+        assert!(weak.upgrade().is_some() && gate.is_closed());
+        drop(gate);
+        let finished = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        assert!(host.finish_own(&finished, 1, std::time::Instant::now() + std::time::Duration::from_secs(3)));
+        q.present(&target);
+        assert!(host.presenter.lock().unwrap().is_none());
+        assert!(weak.upgrade().is_some(), "a native chain reference still owns the hidden window");
+        drop(late_ref);
+        assert!(weak.upgrade().is_none());
+        q.present(&target);
+        assert_eq!(screen.shown.load(Ordering::Acquire), 2);
+        screen.uninstall(host);
     }
 }

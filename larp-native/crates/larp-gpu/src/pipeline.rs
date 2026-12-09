@@ -904,7 +904,7 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 /// subobject, but the final subobject need not include that padding.
 fn subobject_data_size(kind: u32, padded_size: usize) -> usize {
     let data_size = match kind {
-        8 => std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>(),
+        8 => std::mem::size_of::<crate::d3d12::D3D12_BLEND_DESC>(),
         17 => std::mem::size_of::<windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC>(),
         _ => return padded_size,
     };
@@ -1006,6 +1006,8 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) use make::with_test_pipeline;
 mod manifest;
 mod wait_diag;
 pub(crate) mod samplers;
@@ -1053,6 +1055,12 @@ pub fn feed_watchdog_at(at: usize) {
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
+}
+
+/// Notify the host when the initial pipeline hold starts, before starting its workers.
+/// Mouse queues must be invalidated even if no input is polled during the hold.
+pub fn on_input_hold_started(notify: fn()) -> bool {
+    make::HOLD_STARTED.set(notify).is_ok()
 }
 
 /// Holds the calling title thread until every queued pipeline is made

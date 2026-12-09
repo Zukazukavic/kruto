@@ -21,10 +21,12 @@ fn device_dlss_jittered_pan_then_d3d12_draw_readback() {
     }
     prepared.expect("Vulkan SR preparation (including extension check and create probe)");
     let provider = sr().unwrap();
+    let mut retained = None;
     crate::vk_interop::device_test::pan(
         &gpu,
         &provider.bridge,
         crate::vk_interop::trace(),
+        crate::vk_interop::device_test::Output::Float,
         |l| {
             let hp = {
                 let _guard = lock();
@@ -32,7 +34,7 @@ fn device_dlss_jittered_pan_then_d3d12_draw_readback() {
                     .create(l, [320, 180], [640, 360], 0, super::super::DLSS_MV_LOW_RES)
                     .unwrap()
             };
-            std::sync::Arc::new(Feature {
+            let feature = std::sync::Arc::new(Feature::from(super::super::NativeFeature {
                 handle: hp.0,
                 params: hp.1,
                 render: [320, 180],
@@ -40,7 +42,9 @@ fn device_dlss_jittered_pan_then_d3d12_draw_readback() {
                 auto_exposure: false,
                 display_resolution_mv: false,
                 history: Default::default(),
-            })
+            }));
+            retained = Some(feature.clone());
+            feature
         },
         |l, feature, resources, jitter, reset, observe| {
             let _guard = lock();
@@ -61,4 +65,12 @@ fn device_dlss_jittered_pan_then_d3d12_draw_readback() {
             assert!(succeeded(result), "NGX eval");
         },
     );
+    let feature = retained.unwrap();
+    assert_eq!(std::sync::Arc::strong_count(&feature), 1);
+    let before = super::super::RELEASED.load(Relaxed);
+    crate::queue::split_tests::PresentQueue::new().during_turn(|| {
+        drop(feature);
+        assert_eq!(super::super::RELEASED.load(Relaxed), before);
+    });
+    assert_eq!(super::super::RELEASED.load(Relaxed), before + 1);
 }

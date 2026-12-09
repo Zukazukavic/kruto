@@ -4,10 +4,9 @@
 //! old bytes. Match the complete post-edit BLAKE3 first: a subsequent edit
 //! uses its actual source, never a pinned translator version. No git at build
 //! or runtime; the compatibility records contain just inverse diff hunks.
-use std::borrow::Cow;
+use crate::source_spans::{Recipe, Source};
 use std::sync::OnceLock;
 
-type Recipe = (usize, &'static str, &'static [(usize, usize, &'static str)]);
 const NV_ROW_DEFAULT: &[Recipe] = include!("nv_row_default.rs");
 const RCP_DEFAULT: &[Recipe] = include!("rcp_default.rs");
 const RCP: &[Recipe] = include!("rcp.rs");
@@ -15,33 +14,19 @@ const FALLBACK: &[Recipe] = include!("fallback.rs");
 const WATER: &[Recipe] = include!("water.rs");
 const NV_ROW: &[Recipe] = include!("nv_row.rs");
 
-fn preceding<'a>(source: Cow<'a, str>, recipes: &[Recipe]) -> Cow<'a, str> {
-    for &(len, digest, edits) in recipes {
-        if source.len() == len && blake3::hash(source.as_bytes()).to_hex().as_str() == digest {
-            let mut s = source.into_owned();
-            for &(start, end, old) in edits.iter().rev() {
-                s.replace_range(start..end, old);
-            }
-            return Cow::Owned(s);
-        }
-    }
-    source
-}
-
-pub(super) fn feed(hash: &mut blake3::Hasher, row_switch: bool, precise_rcp: bool) {
-    static PREFIX: [OnceLock<blake3::Hasher>; 4] = [const { OnceLock::new() }; 4];
-    *hash = PREFIX[usize::from(row_switch) + 2 * usize::from(precise_rcp)].get_or_init(|| {
+pub(super) fn feed(hash: &mut blake3::Hasher, row_switch: bool, precise_rcp: bool, fence_global: bool) {
+    static PREFIX: [OnceLock<blake3::Hasher>; 8] = [const { OnceLock::new() }; 8];
+    *hash = PREFIX[usize::from(row_switch) + 2 * usize::from(precise_rcp) + 4 * usize::from(fence_global)].get_or_init(|| {
         let mut h = blake3::Hasher::new();
         for &s in larp_shader::sources().iter().chain([&include_str!("../shader_cache.rs")]) {
-            let source = preceding(Cow::Borrowed(s), NV_ROW_DEFAULT);
-            let source = preceding(source, RCP_DEFAULT);
-            let source = if precise_rcp { source } else { preceding(source, RCP) };
-            let mut source = preceding(preceding(source, FALLBACK), WATER);
-            if !row_switch {
-                source = preceding(source, NV_ROW);
-            }
-            h.update(&(source.len() as u64).to_le_bytes());
-            h.update(source.as_bytes());
+            let mut source = Source::for_fence(s, fence_global);
+            source.undo(NV_ROW_DEFAULT);
+            source.undo(RCP_DEFAULT);
+            if !precise_rcp { source.undo(RCP); }
+            source.undo(FALLBACK);
+            source.undo(WATER);
+            if !row_switch { source.undo(NV_ROW); }
+            source.feed_prefixed(&mut h);
         }
         h
     }).clone();
@@ -50,21 +35,21 @@ pub(super) fn feed(hash: &mut blake3::Hasher, row_switch: bool, precise_rcp: boo
 #[test]
 fn translator_revision_fingerprints_row_off_sources() {
     let mut h = blake3::Hasher::new();
-    feed(&mut h, false, false);
-    assert_eq!(h.finalize().to_hex().as_str(), "4230a18a46516442fb5ae422d13e7c4fd6b69749c83b75e7570fb392479b0fd0");
+    feed(&mut h, false, false, false);
+    assert_eq!(h.finalize().to_hex().as_str(), "4919c3c3f3349dd25ac8735e58b7181aa35f8bb39d6898d8208dc891bfaac75b");
 }
 
 #[test]
 fn translator_revision_fingerprints_row_on_sources() {
     let mut h = blake3::Hasher::new();
-    feed(&mut h, true, false);
-    assert_eq!(h.finalize().to_hex().as_str(), "261988011235a69f8dec7a03b5e5007d0c2c8928dbe5ba006b16346608dc2d6b");
+    feed(&mut h, true, false, false);
+    assert_eq!(h.finalize().to_hex().as_str(), "3480a2fb13f8422e981327f6b8b14de8076be201f654be24606a7b2d6992ccf8");
 }
 
 #[test]
 fn precise_rcp_separates_runtime_and_prepare_keys_in_every_row_mode() {
     for row in [None, Some(false), Some(true)] {
-        let key = |rcp| super::build_key_for_modes(false, row, rcp);
+        let key = |rcp| super::build_key_for_modes(false, row, rcp, false);
         assert_ne!(key(false), key(true));
     }
 }
@@ -76,8 +61,8 @@ mod rcp_fixture;
 #[test]
 fn reciprocal_cache_input() {
     rcp_fixture::check_modes(
-        "e382376ddeee2577a705b3f75855a6e7e50636020c48d934fe97b5270f893b5a",
-        "29f1f978b076c5711e2bd9b44e80b0204c64630517c93152378f3ac55a83aaa7",
+        "1dac7729d5e3c8831e67c678bf34ffaaba6c89d427db7ae926966801764835fc",
+        "bf3687ee0b7eab291de984c32709a2ca5d214eff8c6144abd7b08d2bd83115c1",
         || {
             let build = super::translation_build_key();
             blake3::hash(&super::entry_input(&build, &rcp_fixture::container()))
@@ -92,11 +77,21 @@ mod row_fixture;
 #[test]
 fn pixel_row_cache_input() {
     row_fixture::check_modes(
-        "f6e1ebedc7045fb3ff1dfe8d878111229026d66d0e1dd39c311adb9d8fef6c5f",
-        "de212ea853cd55adb7cf073b5d57156e9cf7706dfa72868bf727fd23de8ec575",
+        "6469088fb0e2613d20b5ad13a08cff007db76139653cb258dbe71f7de55ecee1",
+        "83ef50a807b8168ce1ff14b29c6304a374bf57b58618ac732eee8847cfed1832",
         || {
             let build = super::translation_build_key();
             blake3::hash(&super::entry_input(&build, &row_fixture::container()))
         },
     );
+}
+
+#[test]
+fn global_fence_has_separate_translation_keys_in_every_mode() {
+    for row in [None, Some(false), Some(true)] {
+        for rcp in [false, true] {
+            let key = |fence| super::build_key_for_modes(false, row, rcp, fence);
+            assert_ne!(key(false), key(true));
+        }
+    }
 }

@@ -25,7 +25,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `nativ64-launcher.desktop` into `~/.local/share/applications` (or
 `$XDG_DATA_HOME/applications`).
 
-The launcher and game windows both show `nativ64 launcher 1.0.0`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.3.0`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The Help tab after Files shows the launcher version, licences and project link.
@@ -41,6 +41,7 @@ The same actions work without the window:
 | `--stop` | Sends SIGTERM to a prepare if one is up, else to the title of the run the launcher started (`--stop --kill`: SIGKILL) |
 | `--history` | Lists past runs |
 | `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, and `victory-settings.txt` into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
+| `--list-pads` | Lists input devices and shows which controller matches the current settings |
 | `--check` | Runs `run-native.sh --check`, the import check, with the larp binary. It opens no window |
 | `--card nvidia\|amd` | Saves the card for runs and prepares |
 | `--presets` | Lists the presets, yours and the built-in profiles. Each built-in is marked, with whether it has been played |
@@ -80,6 +81,67 @@ and record its reader in [the settings index](setting-readers.tsv). The index al
 the launcher and runner CLI, runtime variables read by the host crates, and the settings
 passed to larp in the built-in profiles. External source locations use `larp-native` at `a2c29b2d` and vkd3d-proton at `71cae09`.
 
+## Mouse camera and prompts
+
+Turn on **Direct mouse camera** to add captured mouse movement to camera look.
+The controller's right stick still works. **Use larp setting** leaves `LARP_MNK` unchanged.
+**On** sets it to `1`. **Off** sets it to `0` and overrides the saved setting. Restart
+after changing it. F10 releases the mouse. Click to capture it again.
+
+The same switch gives menus and the pause map a pointer. Click a menu item to pick it and
+scroll to move through a list. On the map, drag to pan and scroll to zoom around the
+pointer. On wide output only the centered 16:9 area takes clicks; the side bands ignore them.
+
+With the default direct bindings, hold Shift and move to sprint. In a bindings file,
+`Sprint` names the key. `SprintMode` takes `TapA`, `HoldA`, `Click` or `HoldLs`.
+See [Direct mouse and keyboard prompts](library.md#direct-mouse-and-keyboard-prompts)
+for the button each mode sends. A PC bindings file still takes precedence.
+
+Choose **Button prompts > Keyboard** (`LARP_PROMPTS=keys`) to show the bound keys on
+static pad icons. Stock (`xbox`) keeps the Xbox icons. This choice is independent of
+the camera. The labels do not change with the action or the last device used.
+
+## Controllers
+
+In Settings, click **Detect controllers**. The list shows each pad's name, vendor and product IDs,
+and input backend. It marks the pad Automatic would try first. Choose a pad to save it for Play.
+If that pad is asleep or unplugged, Play tries other pads that match your filters. It keeps your
+saved choice. Choose Automatic to clear it.
+
+**Show all devices** lists alternate backends and devices that Automatic skips. You can select a
+flight stick marked `explicit-only`. A keyboard with no pad mapping is for diagnostics only.
+You cannot select it or a device that shares its saved key with another row. Keyboard and mouse
+controls still work without selecting a pad.
+
+From the launcher CLI, `--detect-controllers` prints the same choices and their keys. Add
+`--show-all-devices` for the full list. Use `--controller 'KEY'` to save a choice or
+`--controller auto` to clear it.
+
+For the raw diagnostic, click Controllers or run `nativ64-run --list-pads`. Each row shows the backend, the pad name,
+its vendor and product IDs, and why it was picked or skipped. SDL rows say `would choose`
+because the check does not open the SDL pad. The check does not start the game.
+
+`NATIV64_PAD=auto` is the default. It tries SDL3, or SDL2 if SDL3 is unavailable. SDL maps
+8BitDo, Steam, Switch, PlayStation and Xbox pads to Xbox controls. For another layout, put
+`gamecontrollerdb.txt` in `~/.config/nativ64-launcher/` (or `$XDG_CONFIG_HOME/nativ64-launcher/`).
+SDL also reads `SDL_GAMECONTROLLERCONFIG` and `SDL_GAMECONTROLLERCONFIG_FILE`.
+DualSense pads use the Linux driver by default. Set `NATIV64_PAD_PS5_HIDAPI=1` if your
+DualSense is accessible only through hidraw.
+
+If no SDL pad matches, auto scans Linux joystick nodes, then event nodes. It skips motion
+sensors and touchpads. `NATIV64_PAD=sdl` uses only SDL. `js` reads `/dev/input/js0` with the
+old map. `off` or `0` ignores the controller and leaves keyboard and mouse input on.
+
+Auto and SDL prefer Steam's virtual pad when choosing between mapped pads. Set `NATIV64_PAD_INDEX=1` for the second pad on a
+backend, or `NATIV64_PAD_NAME=8bitdo` to match part of its name. Case does not matter.
+Linux joysticks with flight-stick buttons need an explicit name or index.
+Once a pad is in use, plugging in another one does not switch pads. Unplug the current pad first.
+
+If a Steam Controller moves the pointer instead of the gamepad sticks, start the launcher
+from Steam as a non-Steam game with a gamepad layout. Or set Steam's Desktop Layout to a
+gamepad layout. To use SDL directly with a physical Steam Controller instead, set
+`NATIV64_PAD_STEAM_HIDAPI=1`. Otherwise SDL keeps its own Steam HIDAPI default.
+
 ## Graphics engine
 
 The launcher sets `NATIV64_D3D12=larp`. Saved settings and presets still load: the launcher
@@ -111,15 +173,24 @@ The launcher unsets `VICTORY_XG_CONSOLE_DEFAULTS` for larp so XG and the rendere
 
 In the Engine group, Upscaler defaults to Off. Off leaves
 `LARP_UPSCALER` alone. Without an override the game uses its own upscaler. DLSS sets
-`LARP_UPSCALER=dlss` for NVIDIA Super Resolution. FSR 3.1 sets `LARP_UPSCALER=fsr` for
-FidelityFX Super Resolution on either card. Both are experimental. Neither enables frame
-generation. When the run selects DLSS or FSR, the launcher adds `no_descriptor_heap` to
+`LARP_UPSCALER=dlss` and needs an NVIDIA card. FSR 4 (experimental) sets `LARP_UPSCALER=fsr4`.
+If its files are missing or it cannot run on your card, it falls back to FSR 3.1.
+FSR 3.1 (`LARP_UPSCALER=fsr`) skips FSR 4 (experimental).
+DLSS is experimental too. None of these choices enables frame generation.
+When the run selects DLSS or FSR, the launcher adds `no_descriptor_heap` to
 `VKD3D_CONFIG` and keeps the other flags. This also applies to an inherited upscaler choice.
 
-**Resolution**, just below Upscaler, sets the size the game draws at. Choose 1920x1080,
-2560x1440 or 3840x2160. A smaller size does not shrink every menu or HUD image. Game
-default leaves `LARP_RESOLUTION` alone. Without an override the game picks 3840x2160.
-Window size is separate: it sizes the Wayland window, not the scene.
+**Resolution** sets the game's output size (`LARP_RESOLUTION`). Choose 1920x1080,
+2560x1440 or 3840x2160 for 16:9. For native ultrawide, choose 2560x1080, 3440x1440
+or 5120x1440. The scene fills the wide screen and the HUD stays in a centered 16:9 area
+at 100%. The wide modes keep the 3840x2160 UI layout. Restart after changing resolution.
+**No launcher override** leaves `LARP_RESOLUTION` unchanged. If it is unset, larp reads
+`resolution` from `larp-settings.ini`. Window size is separate.
+
+**Radar placement** and **Radar scale** apply only to native wide output and default to
+**Centered 16:9 area** and **100%**. **Screen edges** is experimental. It moves the radar
+and other HUD pieces to the screen edges, and now and then a piece of the HUD comes out
+stretched for a frame. Neither layout has been checked in play on either console profile.
 
 **Frame-rate cap** limits the game's own frames to 30, 40, 60, 120 or 240 per second.
 Game default leaves `LARP_FRAME_RATE` alone. Without an override the game uses 30.
@@ -132,7 +203,8 @@ variable alone. Render scale sets the input size as a fraction
 of the output. At 3840x2160, Performance renders at half size on each side before rounding
 to the 16-pixel grid. Native keeps the output size on that grid. You can also type a scale
 from 0.33 to 1. Sharpening takes a strength from 0 to 1. Without a saved larp setting or
-an environment override, the scale is 0.5 and sharpening is off.
+an environment override, the scale is 0.5 and sharpening is off. Leave sharpening off
+for FSR 4 (experimental).
 
 DLSS accepts model presets A through O. Larp asks for M unless you choose another preset.
 NGX default lets the driver pick. DLSS jitter can reverse the game's sampling offsets.
@@ -226,10 +298,7 @@ launcher checks it too.
 
 `--card nvidia` or `--card amd` saves the choice from the command line.
 
-Under "vkd3d-proton fault report", "Fault, no descriptor heap" keeps vkd3d-proton on its
-older descriptor path. On radv, the newer path deforms the characters' mouths (run kHqDK7),
-and on NVIDIA it drew red lines where floor and wing textures meet (runs oD0HWn, IbIdJt). All
-twelve play profiles set it, even with Upscaler Off. On the older path the stock builds take at most 1,000,000 views in a
+All twelve play profiles use the older descriptor path, including profiles with Upscaler Off. On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
 `prefix-v32-bigheap` take 2^22 views.
 
@@ -237,7 +306,8 @@ heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-
 
 Choose your card and output size. A name without a DLSS or FSR suffix leaves Upscaler
 at Off: the title uses its own upscaler unless you override it in the environment.
-The plain profiles set neither render scale nor sharpening.
+The plain profiles set neither render scale nor sharpening. The three AMD FSR profiles
+select FSR 4 (experimental) and fall back to FSR 3.1 if the sidecar cannot run.
 
 | Output | Title's upscaler | DLSS or FSR | DLSS or FSR render size |
 | --- | --- | --- | --- |
@@ -251,8 +321,7 @@ Sharpening, the DLSS model and frame generation keep their defaults. None of the
 has been played. The DLSS and FSR scale choices come from a CPU-bound 1080p run on the
 RTX 5090. At about 50 fps, the GPU needed only 2 ms per frame.
 
-The "diagnostics" profile starts from the defaults and enables larp
-debug logs and vkd3d-proton fault breadcrumbs. Select the card after loading it. The
+The diagnostics profile enables larp debug logging and vkd3d-proton command-list breadcrumbs. Select the card after loading it. The
 profile changes settings, not binaries. To use diagnostics compiled into larp, build
 with `--features larp-diagnostics --target-dir target/larp-diag` and set `NATIV64_RUN`
 in the extra line to that runner's full path.
@@ -348,14 +417,77 @@ folders in the file manager.
 
 ## Saves page
 
-This page lists what is in the save folder, `~/.local/share/nativ64/`.
+The folder shown here is the one Play uses. If you set `XDG_DATA_HOME` in the extra
+environment line, the list, **Open save folder**, backup, restore and import all use
+that location. The usual folder is `~/.local/share/nativ64/`.
 
-- "Back up now" copies it to `~/.local/share/nativ64/backups/<date>_<time>/`.
-- "Restore chosen backup" puts a backup back. It works only when no run is up, and asks
-  first. Before it replaces anything, it backs up the current saves to
-  `backups/<date>_<time>-before-restore/`.
+**Back up now** copies the current saves to a dated folder under `backups/`.
+**Restore chosen backup** replaces the current saves with that copy. Close the game
+first. Restore asks for confirmation. It backs up the current saves, then moves the
+originals into `.restore-old-*` in the save folder. If restore puts all the originals back, it removes the empty folder.
+Otherwise, keep that folder until you have checked your saves.
+If restore stops halfway, don't start the game. If the save folder previously
+contained saves, choose the `before-restore` backup to get them back. If the backup
+is missing, the notice shows where to look.
+A full restore clears old partial restore notices for this folder. It does not
+remove retained originals. If restore succeeds but the notice cannot be cleared,
+the chosen saves are already in place. If the launcher cannot confirm completion
+when you reopen it, it shows the safety backup path only if that backup is still
+there and passes the same check as Restore. Otherwise it reports no usable backup
+at the recorded location.
 
-Nothing else in the launcher writes to the save folder.
+### Import from larp (Wine/Windows)
+
+Close the game in both larp and nativ64. Click **Import from larp (Wine/Windows)…**.
+The launcher checks known prefixes and lists the readable container count and last save
+time for each source. For versioned saves, that time comes from the committed manifest.
+If you see more than one source, choose one. **Scan more drives** checks other locations.
+With **Choose folder…**, you can pick a Wine prefix, a larp install, `data`, a title ID
+folder or `saves` itself. The converter opens the source files for reading. A link in
+a chosen source can lead outside that folder. Keep the source, native saves and
+backup storage separate. Do not move folders, change links or change mounts during import.
+
+Click **Preview import**. Check the destination path beside each slot. Existing slots
+stay as they are unless you select **Overwrite existing containers**. Import won't use
+a source file that is also a file in the native title folder, even under another mount name.
+
+If the preview asks for a native config ID, enter the ID the game uses, with its exact
+case. A folder that differs only in case needs an explicit choice too.
+The upstream name `default` does not identify a native folder. Choose `~none`
+for no ID, `default` for that literal ID, or `default=ID` for a different provider.
+For several configurations, enter one choice per line. Preview again before you import.
+If a manifest exceeds 16 MiB, the launcher refuses the import instead of using an older save.
+
+Import switches the entire `<exe stem>.gamesave` folder in one rename. It keeps the old
+folder in a dated backup alongside copies of the other saves. If another program has a
+bind mount of the old folder, the mount still points to the original files. Writing
+through it changes the backup only if import moved the original folder into the backup.
+A rename cannot cross filesystems or separate subvolumes. In that case, import copies
+the backup before the switch. Writes through the mount do not change that copy.
+Import keeps the original title folder under
+`.import-original-*` on the save drive. The report gives both paths. Import and restore
+refuse to move saves that contain another mount. If the backup folder is not writable,
+import stops before replacing the current saves.
+
+You can cancel while files are being copied. Once the switch begins, wait for the
+result. "Backup available to Restore" names a backup you can choose on the Saves page.
+If the report says "New saves installed" and gives a workspace path instead, keep that
+folder. The previous title may be under `next` or `prior/<exe stem>.gamesave` there.
+The launcher also lists `.import-work-*` folders after an interruption. A workspace
+is not a backup you can select in Restore.
+
+Play in this launcher shares the save lock. A game started another way does not.
+
+From the command line:
+
+```sh
+nativ64-launcher [--game-dir DIR] --import-saves [--scan-deep]
+nativ64-launcher [--game-dir DIR] --import-saves SRC [--dry-run] [--overwrite] [--config ID]...
+```
+
+The first command lists sources. The second imports from the folder you name. Use
+`--dry-run` to see the paths without writing. Repeat `--config` for additional IDs.
+If the launcher reports an outdated converter, rebuild the [larp runner](#graphics-engine).
 
 ## Files page
 

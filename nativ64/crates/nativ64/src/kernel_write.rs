@@ -191,10 +191,12 @@ pub(crate) mod tests {
     fn without_a_hook_the_write_just_runs() {
         let mut buf = [0u8; 16];
         let at = buf.as_mut_ptr() as usize;
+        // Other tests may already have recorded this recycled stack address.
+        let before = calls_in(at, 16);
         let w = writing_with(None, at, 16);
         buf[0] = 9;
         drop(w);
         assert_eq!(buf[0], 9);
-        assert!(calls_in(at, 16).is_empty());
+        assert_eq!(calls_in(at, 16), before);
     }
 }

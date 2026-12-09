@@ -114,10 +114,15 @@ class Composition(TempHome):
 
     def test_fsr_disables_descriptor_heap_without_replacing_other_flags(self):
         core = Core(self.paths)
-        self.assertIsNotNone(core.table.by_id("LARP_UPSCALER").choice_for("fsr"))
+        switch = core.table.by_id("LARP_UPSCALER")
+        self.assertEqual([(c.value, c.label) for c in switch.choices], [
+            ("off", "Off"), ("dlss", "DLSS (experimental, NVIDIA only)"),
+            ("fsr4", "FSR 4 (experimental)"), ("fsr", "FSR 3.1"),
+        ])
         core.store.apply_snapshot(core.presets.get("diagnostics"))
         self.assertNotIn("LARP_UPSCALER", core.compose(RUN).environ({}))
         for setting, extra, expected in (
+            ("fsr4", "-u VKD3D_CONFIG", "no_descriptor_heap"),
             ("fsr", "-u VKD3D_CONFIG", "no_descriptor_heap"),
             ("fsr", "VKD3D_CONFIG=fault", "fault,no_descriptor_heap"),
             ("off", "LARP_UPSCALER=fsr VKD3D_CONFIG=fault,breadcrumbs", "fault,breadcrumbs,no_descriptor_heap"),
@@ -150,11 +155,15 @@ class Composition(TempHome):
         core = Core(self.paths)
         key = "LARP_RESOLUTION"
         switch = core.table.by_id(key)
-        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160"])
+        self.assertEqual(switch.choices[0].label, "No launcher override")
+        wide = ["2560x1080", "3440x1440", "5120x1440"]
+        self.assertEqual([c.value for c in switch.choices], ["", "1920x1080", "2560x1440", "3840x2160", *wide])
         core.store.apply_snapshot(core.presets.get("diagnostics"))
         self.assertNotIn(key, core.compose(RUN).environ({}))
-        core.store.set(key, "2560x1440")
-        self.assertEqual(core.compose(RUN).set[key], "2560x1440")
+        default = core.compose(RUN).set
+        for size in ["2560x1440", *wide]:
+            core.store.set(key, size)
+            self.assertEqual(core.compose(RUN).set, {**default, key: size})
         core.store.set_many({key: ""}, extra="")
         self.assertEqual(core.compose(RUN).environ({key: "1920x1080"})[key], "1920x1080")
         core.store.set_many({}, extra="LARP_RESOLUTION=3840x2160")
@@ -189,7 +198,7 @@ class Composition(TempHome):
 
     def test_window_title_unless_the_extra_line_sets_it(self):
         core = Core(self.paths)
-        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.0.0")
+        self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "nativ64 launcher 1.3.0")
         core.store.set_many({}, extra='NATIV64_WINDOW_TITLE="My window"')
         self.assertEqual(core.compose(RUN).set["NATIV64_WINDOW_TITLE"], "My window")
 

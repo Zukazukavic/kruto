@@ -2365,22 +2365,8 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
-/// The title's output size beyond its own five 16:9 modes and below 4K
-/// (title.exe 1.0.2.1, image offsets; VIctory-xmem's
-/// `victory-loader` `resolution.rs` found them). Each patch compares the
-/// bytes it replaces and leaves another build's code alone, said so.
-///
-/// - The back buffers are made in a pool sized for 3840x2160 (64 MB as a
-///   Series X), and +0x247ad10 stops at an `int3` (+0x247af2d) unless less
-///   than 2 MB of it is left over: every other size stopped the start there
-///   (1920x1080: 49 MB left). The check becomes a jump over the `int3`; the
-///   pool stays as large.
-/// - The title matches its settings' size against its own mode list
-///   (+0x615c0c0, `{width, height, rate, 1}` each), so a 21:9 size comes out
-///   as the 16:9 mode of its height. For 3440x1440 and 2560x1080 the width
-///   of that mode is written over with the one asked for.
-///
-/// Call before the title runs, after the settings are loaded.
+/// Skip the stock pool's leftover-space assertion for ordinary custom sizes.
+/// The native SDR profile owns its pool and never calls this path.
 pub fn output_size(base: usize) {
     const POOL_CHECK: usize = 0x247af25;
     const POOL_OLD: [u8; 8] = [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01]; // cmp rax, 1FFFFFh ; jbe +1
@@ -2395,17 +2381,6 @@ pub fn output_size(base: usize) {
     match unsafe { larp_loader::patch(base + POOL_CHECK, &POOL_OLD, &POOL_NEW) } {
         Ok(()) => tracing::info!(width, height, "output size: the back buffers' pool check is passed over (sized for 4K)"),
         Err(e) => tracing::warn!("output size: the back buffers' pool check at title+{POOL_CHECK:#x} not patched: {e}"),
-    }
-    let mode = match (width, height) {
-        (3440, 1440) => Some((0x615c0f0, 2560u32)),
-        (2560, 1080) => Some((0x615c0e0, 1920u32)),
-        _ => None,
-    };
-    if let Some((at, was)) = mode {
-        match unsafe { larp_loader::patch(base + at, &was.to_le_bytes(), &width.to_le_bytes()) } {
-            Ok(()) => tracing::info!(width, height, "output size: the title's {was}x{height} display mode is {width}x{height}"),
-            Err(e) => tracing::warn!("output size: the title's mode list at title+{at:#x} not patched: {e}"),
-        }
     }
 }
 

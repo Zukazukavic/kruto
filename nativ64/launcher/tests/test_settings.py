@@ -52,7 +52,7 @@ choices = [{ value = "", label = "Off" }, { value = "1", label = "On" }]
         s = load_table().by_var("NATIV64_PAD")
         self.assertEqual((s.label, s.group, s.default, s.apply, s.experiment),
                          ("Gamepad", "console", "", "env", False))
-        self.assertEqual([c.value for c in s.choices], ["", "off"])
+        self.assertEqual([c.value for c in s.choices], ["", "sdl", "js", "off"])
 
     def test_keyboard_and_mouse_switches_are_off_by_default(self):
         # nativ64 gameinput.rs `Look::from`, gameinput/bindings.rs `asked`

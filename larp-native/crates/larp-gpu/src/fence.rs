@@ -129,7 +129,15 @@ impl Fence {
         waiters.push((value, Completion::Blocking(ready)));
         drop(waiters);
         settle();
-        done.recv().expect("live fence retains the sender until completion");
+        let waiting = std::time::Instant::now();
+        loop {
+            match done.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => crate::host::check_device("waiting for a title fence"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("live fence retains the sender until completion"),
+            }
+        }
+        crate::wait_diag::record(waiting.elapsed(), crate::wait_diag::Site::new("title_fence", "title", Some(value)));
         S_OK
     }
 }

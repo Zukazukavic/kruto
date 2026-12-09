@@ -1,28 +1,135 @@
 use nativ64_loader::{Image, LoadOptions};
 use std::process::ExitCode;
 
-/// Real windows over Wayland when a compositor is set and `NATIV64_WINDOW` is not "headless";
-/// otherwise (or when the connection fails) the headless default stays.
-fn install_window_backend() {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none()
-        || std::env::var("NATIV64_WINDOW").as_deref() == Ok("headless")
-    {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowChoice {
+    Headless,
+    Wayland,
+    X11,
+}
+
+// WAYLAND_SOCKET alone has never opted a direct run into Wayland. Explicit
+// Wayland still delegates to connect_to_env, including its inherited-fd support.
+fn window_candidates(
+    legacy_headless: bool,
+    backend: Option<&str>,
+    wayland_display: bool,
+    x_display: bool,
+    require_graphical: bool,
+) -> Result<Vec<WindowChoice>, String> {
+    use WindowChoice::*;
+    if legacy_headless {
+        return Ok(vec![Headless]);
     }
-    match nativ64_gpu::wsi::wayland::WaylandBackend::new() {
-        Ok(b) => nativ64::windowing::set_backend(Box::new(b)),
-        Err(e) => eprintln!("nativ64-run: {e}; windows stay headless"),
+    match backend.unwrap_or("auto") {
+        "headless" => Ok(vec![Headless]),
+        "wayland" => Ok(vec![Wayland]),
+        "x11" => Ok(vec![X11]),
+        "auto" => Ok(wayland_display
+            .then_some(Wayland)
+            .into_iter()
+            .chain(x_display.then_some(X11))
+            .chain((!require_graphical).then_some(Headless))
+            .collect()),
+        other => Err(format!(
+            "invalid NATIV64_WINDOW_BACKEND={other:?}; expected auto, wayland, x11 or headless"
+        )),
+    }
+}
+
+// Only the selected connection escapes this function. Installation, window
+// creation and surface export are downstream; none can trigger another probe.
+fn select_window<T>(
+    candidates: &[WindowChoice],
+    mut wayland: impl FnMut() -> Result<T, String>,
+    mut x11: impl FnMut() -> Result<T, String>,
+    mut failed: impl FnMut(WindowChoice, String),
+) -> Result<(WindowChoice, Option<T>), String> {
+    use WindowChoice::*;
+    for &candidate in candidates {
+        let result = match candidate {
+            Headless => return Ok((Headless, None)),
+            Wayland => wayland(),
+            X11 => x11(),
+        };
+        match result {
+            Ok(connection) => return Ok((candidate, Some(connection))),
+            Err(reason) => failed(candidate, reason),
+        }
+    }
+    Err("no usable graphical backend; check WAYLAND_DISPLAY or DISPLAY, or explicitly select headless".into())
+}
+
+fn install_window_backend() -> Result<(), String> {
+    use nativ64::windowing::{set_backend, WindowBackend};
+    let nonempty = |var| std::env::var_os(var).is_some_and(|s| !s.is_empty());
+    let backend = std::env::var_os("NATIV64_WINDOW_BACKEND");
+    let candidates = window_candidates(
+        std::env::var("NATIV64_WINDOW").as_deref() == Ok("headless"),
+        backend.as_deref().map(|s| s.to_string_lossy()).as_deref(),
+        nonempty("WAYLAND_DISPLAY"),
+        nonempty("DISPLAY"),
+        // Play scripts set this on the actual run; title import checks skip selection.
+        std::env::var("NATIV64_REQUIRE_GRAPHICAL").as_deref() == Ok("1"),
+    )?;
+    let (choice, backend) = select_window::<Box<dyn WindowBackend>>(
+        &candidates,
+        || {
+            Ok(Box::new(
+                nativ64_gpu::wsi::wayland::WaylandBackend::new().map_err(|e| e.to_string())?,
+            ))
+        },
+        || {
+            Ok(Box::new(
+                nativ64_gpu::wsi::x11::X11Backend::new().map_err(|e| e.to_string())?,
+            ))
+        },
+        |candidate, reason| eprintln!("nativ64-run: {candidate:?} backend failed: {reason}"),
+    )?;
+    if let Some(b) = backend {
+        set_backend(b);
+    }
+    eprintln!("nativ64-run: selected window backend: {choice:?}");
+    Ok(())
+}
+
+fn start_window_backend() -> ExitCode {
+    match install_window_backend() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("nativ64-run: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Standalone connection diagnostic: never load a title. Play scripts do
+    // not call this; they require graphics on the real execution instead.
+    if args == ["--check", "--window-backend"] {
+        return start_window_backend();
+    }
+    // The launcher includes --check so an older binary cannot start a title.
+    if args.starts_with(&["--check".into(), "--convert-larp-saves".into()]) {
+        return match nativ64::xgamesave::larp_import::convert_args(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("save conversion: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.iter().any(|a| a == "--list-pads") {
+        println!("{}", nativ64::gameinput::list_pads(args.iter().any(|a| a == "--picker")));
+        return ExitCode::SUCCESS;
+    }
     // Environment for the renderer before any worker thread starts.
     if !supported_renderer(std::env::var_os("NATIV64_D3D12").as_deref()) {
         eprintln!("nativ64-run: only NATIV64_D3D12=larp is supported; unset it or use larp");
         return ExitCode::from(64);
     }
     nativ64_larp::preinit();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     // `--prepare` on the larp base: the title's shaders translated into its shader cache, no
     // device. (The old base's prepare went with its Direct3D 12 engine.)
     if let Some(code) = nativ64_larp::prepare::from_args(&args) {
@@ -60,7 +167,7 @@ fn main() -> ExitCode {
     }
     let Some(path) = path else {
         eprintln!(
-            "usage: nativ64-run [--check [--all]] [--timeout SECONDS] [--trace-imports] [--data DIR]... <exe>"
+            "usage: nativ64-run --list-pads\n       nativ64-run --check --window-backend\n       nativ64-run [--check [--all]] [--timeout SECONDS] [--trace-imports] [--data DIR]... <exe>"
         );
         return ExitCode::from(64);
     };
@@ -98,6 +205,7 @@ fn main() -> ExitCode {
                 .collect()
         })
         .unwrap_or_default();
+    let _pad_session = (!check).then(nativ64::gameinput::init_host_pad);
     let img = match Image::load(
         &data,
         &LoadOptions {
@@ -118,7 +226,10 @@ fn main() -> ExitCode {
     };
     drop(data);
     if !check {
-        install_window_backend();
+        let code = start_window_backend();
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
         let full = std::fs::canonicalize(path)
             .map_or_else(|_| path.clone(), |p| p.to_string_lossy().into_owned());
         nativ64::process::set_main_module(img.base() as usize, &full);
@@ -192,6 +303,118 @@ fn supported_renderer(value: Option<&std::ffi::OsStr>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_candidates_depend_on_nonempty_display_names_not_socket_or_session_type() {
+        use WindowChoice::*;
+        for (w, x, order) in [
+            (true, true, vec![Wayland, X11]),
+            (true, false, vec![Wayland]),
+            (false, true, vec![X11]),
+            (false, false, vec![]),
+        ] {
+            for backend in [None, Some("auto")] {
+                assert_eq!(
+                    window_candidates(false, backend, w, x, true).unwrap(),
+                    order
+                );
+                let mut direct = order.clone();
+                direct.push(Headless);
+                assert_eq!(
+                    window_candidates(false, backend, w, x, false).unwrap(),
+                    direct
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overrides_ignore_display_names_and_interactive_requirement() {
+        use WindowChoice::*;
+        for w in [false, true] {
+            for x in [false, true] {
+                for required in [false, true] {
+                    for (name, choice) in
+                        [("headless", Headless), ("wayland", Wayland), ("x11", X11)]
+                    {
+                        assert_eq!(
+                            window_candidates(false, Some(name), w, x, required).unwrap(),
+                            [choice]
+                        );
+                    }
+                    for name in [
+                        None,
+                        Some("wayland"),
+                        Some("x11"),
+                        Some("auto"),
+                        Some("bad"),
+                    ] {
+                        assert_eq!(
+                            window_candidates(true, name, w, x, required).unwrap(),
+                            [Headless]
+                        );
+                    }
+                }
+            }
+        }
+        for name in ["", "X11", "invalid"] {
+            let err = window_candidates(false, Some(name), true, true, false).unwrap_err();
+            assert!(err.contains("auto, wayland, x11 or headless"));
+        }
+    }
+
+    #[test]
+    fn first_success_stops_and_only_failures_are_reported() {
+        use WindowChoice::*;
+        let mut errors = Vec::new();
+        let candidates = [Wayland, X11, Headless];
+        assert_eq!(
+            select_window(&candidates, || Ok(1), || panic!(), |_, _| panic!()),
+            Ok((Wayland, Some(1)))
+        );
+        assert_eq!(
+            select_window(
+                &candidates,
+                || Err("socket".into()),
+                || Ok(2),
+                |c, e| errors.push((c, e))
+            ),
+            Ok((X11, Some(2)))
+        );
+        assert_eq!(errors, [(Wayland, "socket".into())]);
+        errors.clear();
+        assert_eq!(
+            select_window::<()>(
+                &candidates,
+                || Err("wl".into()),
+                || Err("xcb".into()),
+                |c, e| errors.push((c, e))
+            ),
+            Ok((Headless, None))
+        );
+        assert_eq!(errors, [(Wayland, "wl".into()), (X11, "xcb".into())]);
+        assert_eq!(
+            select_window::<()>(&[Headless], || panic!(), || panic!(), |_, _| panic!()),
+            Ok((Headless, None))
+        );
+    }
+
+    #[test]
+    fn no_implicit_headless_when_graphics_are_required() {
+        use WindowChoice::*;
+        for candidates in [&[][..], &[Wayland], &[X11], &[Wayland, X11]] {
+            let mut failed = Vec::new();
+            assert!(select_window::<()>(
+                candidates,
+                || Err("wl".into()),
+                || Err("xcb".into()),
+                |c, _| failed.push(c)
+            )
+            .unwrap_err()
+            .contains("no usable graphical backend"));
+            assert_eq!(failed, candidates);
+        }
+    }
 
     #[test]
     fn unset_means_larp_and_other_renderers_are_rejected() {

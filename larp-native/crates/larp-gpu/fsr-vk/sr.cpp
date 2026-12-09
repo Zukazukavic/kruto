@@ -60,7 +60,9 @@ extern "C" uint32_t larp_fsr_create(VkPhysicalDevice p, VkDevice d, PFN_vkGetDev
     *out = nullptr;
     static std::mutex lock; // the AMD core fills a static Lanczos LUT during creation
     std::lock_guard guard(lock);
-    auto c = std::unique_ptr<Context>(new (std::nothrow) Context());
+    // Rust owns even a partially initialized context. No implicit unwind
+    // through ~Context on a failed intermediate SDK call.
+    Context* c = *out = new (std::nothrow) Context();
     if (!c)
         return FFX_ERROR_OUT_OF_MEMORY;
     c->device = {d, p, gdpa};
@@ -77,7 +79,7 @@ extern "C" uint32_t larp_fsr_create(VkPhysicalDevice p, VkDevice d, PFN_vkGetDev
     init.flags = desc.flags & 0x7f; // HDR, display/jittered MV, depth, exposure, dynamic resolution
     init.backendInterface = c->api;
     createBackend = c->api.fpCreateBackendContext;
-    creating = c.get();
+    creating = c;
     init.backendInterface.fpCreateBackendContext = trackBackend;
     result = ffxFsr3UpscalerContextCreate(&c->core, &init);
     creating = nullptr;
@@ -90,7 +92,6 @@ extern "C" uint32_t larp_fsr_create(VkPhysicalDevice p, VkDevice d, PFN_vkGetDev
          {&shared.dilatedDepth, &shared.dilatedMotionVectors, &shared.reconstructedPrevNearestDepth}) {
         FFX_VALIDATE(c->api.fpCreateResource(&c->api, desc, 0, &c->shared[i++]));
     }
-    *out = c.release();
     return FFX_OK;
 }
 extern "C" void larp_fsr_release(Context* c) { delete c; }

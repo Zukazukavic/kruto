@@ -293,7 +293,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(f, stand_in)| {
@@ -380,10 +380,10 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) through: Option<crate::d3d12::ID3D12Resource>,
     /// Cached copyable footprints for the stencil plane's mips and slices
     /// in [`Twin::through`], computed once at twin creation.
-    pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
+    pub(crate) through_rows: Box<[crate::d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -391,8 +391,7 @@ pub(crate) struct Twin {
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
+    /// access view or an unordered access barrier ([`Twin::uav_plane`]) since they were made: what shaders write a
     /// twin through. For the memory line ([`census`]): twins made with
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
@@ -417,41 +416,14 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
+impl Twin {
+    /// Both the selection and the borrow belong to this live twin.
+    pub(crate) fn uav_plane(&self, depth_plane: bool) -> Option<&HostTexture> {
+        let copy = if depth_plane { self.plane.as_deref()? } else { &self.colour };
+        #[cfg(feature = "diagnostics")]
+        self.asked[usize::from(depth_plane)].store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(copy)
     }
-    let (_, twin) = hosted(this, true)?;
-    #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
-}
-
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
-    }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
-    #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -464,10 +436,10 @@ pub(crate) fn twin_plane_resource<'a>(
 /// otherwise. Without a twin such views stay null.
 fn twin_texture(
     desc: &ResourceDesc,
-    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    depth: &crate::d3d12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
     const UNORDERED: u32 = 4;
     const UNORDERED_ACCESS: u32 = 0x8;
@@ -691,6 +663,8 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    pub(crate) fn extent(&self) -> [u32; 2] { [self.width, self.height] }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -882,7 +856,7 @@ pub(crate) struct ResourceDesc1 {
 }
 const _: () = {
     use core::mem::{align_of, offset_of, size_of};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
+    use crate::d3d12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1};
 
     assert!(size_of::<ResourceDesc1>() == 64);
     assert!(size_of::<ResourceDesc1>() == size_of::<D3D12_RESOURCE_DESC1>());
@@ -1244,6 +1218,7 @@ struct Resource {
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
     host: Hosted,
+    serial: u64,
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1253,7 +1228,14 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
-    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Immutable identity of the guest whose host copy this is (not a twin).
+    pub(crate) writer: Option<Ticket>,
+    pub(crate) image: std::sync::Arc<crate::lifetime::backing::Image>,
+    /// The fixed-layout draw path only adjusts this target shape and format.
+    pub(crate) hud_draw_target: bool,
+    /// Same-size intermediates carry picture identity regardless of their view format.
+    pub(crate) hud_carrier: bool,
+    pub(crate) hud_content: crate::hud_layout::PlaneContent,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1323,6 +1305,7 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only when the
     /// title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    producers: std::sync::OnceLock<Vec<crate::lifetime::backing::Pin>>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1477,8 +1460,8 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: crate::release_scope::Mutex<std::collections::BTreeMap<u64, usize>> =
+    crate::release_scope::Mutex::new(std::collections::BTreeMap::new());
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1501,7 +1484,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// With `crate::formatviews` such a view of a pair its table casts is a
 /// view of the written texture itself ([`cast_at`]), and has no texture of
 /// its own.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<ResourceRef> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
@@ -1510,10 +1493,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    let other = target_at(r.data() as u64)?;
+    same_shape(&resource(other.this()).desc, &r.desc).then_some(other)
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -1564,29 +1545,29 @@ pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+) -> Option<Result<(ResourceRef, std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let written = {
-        // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
-        let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
-            return None;
-        }
-        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
-            return Some(Err(Left::Shape));
-        }
-        written
-    };
-    // shortcut: as for `alias_of`'s answer, the texture is used after the
-    // table's lock is let go: the title releases a texture only after the
-    // lists that name it ran, and rewrites the views placed at it.
+    let owner = target_at(address)?;
+    let written = owner.this();
+    let w = &resource(written).desc;
+    if !crate::formatviews::pair(w.format, format) {
+        return None;
+    }
+    if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
+        return Some(Err(Left::Shape));
+    }
     match hosted(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
+        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((owner, copy))),
         _ => Some(Err(Left::NotCastable)),
     }
+}
+
+/// Acquire before unlocking the address table. Host allocation and the last
+/// guest Release can both reenter this table, so neither happens under it.
+fn target_at(address: u64) -> Option<ResourceRef> {
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    Ticket::at(*targets.get(&address)?)?.acquire()
 }
 
 /// Whether `this` is a texture [`texture_at`] made for views placed in
@@ -1718,6 +1699,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             )
         });
         let twin = twin_texture(&r.desc, &texture);
+        crate::lifetime::create(&texture, this as usize, false);
+        if let Some(t) = &twin {
+            crate::lifetime::create(&t.colour.texture, this as usize, false);
+            if let Some(p) = &t.plane { crate::lifetime::create(&p.texture, this as usize, false); }
+        }
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -1729,7 +1715,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth textures: one with unordered access made"
             );
         }
-        let mut host = HostTexture::new(texture, layout);
+        let mut host = HostTexture::new(crate::lifetime::backing::Image::new(texture), layout);
+        host.writer = Some(r.ticket());
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -1748,6 +1735,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
             crate::texevents::object_made(this, &host);
         }
+        let pins = std::iter::once(&host).chain(twin.iter().map(|t| &t.colour)).chain(twin.iter().filter_map(|t| t.plane.as_ref()))
+            .filter_map(|h| crate::lifetime::backing::pin(&h.texture, crate::lifetime::backing::Owner::Producer)).collect();
+        let _ = r.host.producers.set(pins);
         *made = Some((host, twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -1776,7 +1766,7 @@ pub(crate) fn host_copy_stated(resource: This) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn host_made<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a crate::d3d12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -2003,7 +1993,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
+fn host_bytes(desc: crate::d3d12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -2011,19 +2001,39 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
+impl std::ops::Deref for HostTexture {
+    type Target = crate::lifetime::backing::Image;
+    fn deref(&self) -> &Self::Target { &self.image }
+}
+
 impl HostTexture {
+    pub(crate) fn present_picture(&self) -> crate::hud_layout::Picture {
+        #[cfg(test)]
+        crate::host::SNAPSHOTS.set(crate::host::SNAPSHOTS.get() + 1);
+        if self.hud_carrier { self.hud_content.picture() } else { Default::default() }
+    }
+
+    pub(crate) fn tracks_hud_write(&self, destination: crate::hud_layout::HudWrite) -> bool {
+        self.hud_carrier && destination.includes_base()
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    fn new(image: std::sync::Arc<crate::lifetime::backing::Image>, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
-        let desc = unsafe { texture.GetDesc() };
+        let desc = unsafe { image.texture.GetDesc() };
         let bytes = host_bytes(desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        let hud_carrier = crate::hud_layout::active() && (desc.Width, desc.Height) == (3840, 2160);
         HostTexture {
+            writer: None,
+            hud_draw_target: hud_carrier && desc.Format.0 == 28,
+            hud_carrier,
+            hud_content: Default::default(),
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
-            shape: shape_of(&texture, &desc),
-            texture,
+            shape: shape_of(&image.texture, &desc),
+            image,
             bytes,
             flags: desc.Flags.0 as u32,
             filled: false,
@@ -2038,8 +2048,11 @@ impl HostTexture {
 
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
-    fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
+    fn own(texture: crate::d3d12::ID3D12Resource, rest: u32) -> HostTexture {
+        // SAFETY: the newly allocated twin is live.
+        let bytes = host_bytes(unsafe { texture.GetDesc() });
+        crate::lifetime::backing::allocate(&texture, 0, 0, bytes, bytes);
+        let mut own = HostTexture::new(crate::lifetime::backing::Image::new(texture), crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
     }
@@ -2048,9 +2061,10 @@ impl HostTexture {
     /// (`crate::mips`): the handle's own texture, which rests in `rest`
     /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
     /// handle's texture (`crate::texevents`), not here.
-    fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+    fn at_handle(image: std::sync::Arc<crate::lifetime::backing::Image>, rest: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
-        let mut own = HostTexture::own(texture, rest);
+        let mut own = HostTexture::new(image, crate::barriers::LAYOUT_COMMON);
+        own.rest = Some(rest);
         HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
         own.bytes = 0;
         own
@@ -2185,10 +2199,10 @@ impl Drop for HostTexture {
 /// The mips, array slices (one for a volume) and planes of host texture
 /// `texture`, of description `desc`.
 fn shape_of(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    texture: &crate::d3d12::ID3D12Resource,
+    desc: &crate::d3d12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
-    use windows::Win32::Graphics::Direct3D12::{
+    use crate::d3d12::{
         D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
     };
     let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
@@ -2221,7 +2235,7 @@ pub(crate) fn placed_textures() -> u64 {
 /// not count as one asks `host_made`.
 pub(crate) fn host_resource<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<&'a crate::d3d12::ID3D12Resource> {
     if this.is_null() {
         return None;
     }
@@ -2339,9 +2353,9 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(crate::d3d12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     if desc.dimension == BUFFER {
         return None;
     }
@@ -2493,6 +2507,13 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
+            let bytes = host_bytes(plain);
+            let placement = in_pool.as_ref().filter(|_| pooled.get());
+            let (block, offset, size) = placement.map_or((0,0,bytes), |(h, off)| {
+                // SAFETY: the live placed resource retains its heap.
+                (windows::core::Interface::as_raw(h) as usize, *off, unsafe { h.GetDesc().SizeInBytes })
+            });
+            crate::lifetime::backing::allocate(&t, block, offset, bytes, size);
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
@@ -2528,6 +2549,8 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    fn ticket(&self) -> Ticket { Ticket { address: std::ptr::from_ref(self) as usize, serial: self.serial } }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -2544,6 +2567,42 @@ impl Resource {
             Backing::Handle(handle) => handle as *mut u8,
         }
     }
+}
+
+/// Tickets are values, not owners. A delayed operation must acquire the same
+/// incarnation before it follows a guest pointer. Release unregisters *before*
+/// dropping the box, so acquisition never races a destructor or resurrects zero.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Ticket { pub address: usize, pub serial: u64 }
+static OBJECT_IDS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) struct ResourceRef(usize);
+impl ResourceRef {
+    pub(crate) fn this(&self) -> This { self.0 as This }
+}
+impl Drop for ResourceRef {
+    fn drop(&mut self) { resource_release(self.0 as This); }
+}
+impl Ticket {
+    pub(crate) fn at(address: usize) -> Option<Self> {
+        let serial = *OBJECT_IDS.lock().unwrap().get(&address)?;
+        Some(Self { address, serial })
+    }
+    pub(crate) fn acquire(self) -> Option<ResourceRef> {
+        let ids = OBJECT_IDS.lock().unwrap();
+        if ids.get(&self.address) != Some(&self.serial) { return None; }
+        // SAFETY: the matching box cannot be freed before unregister obtains this lock.
+        unsafe { object::try_add_ref(self.address as This) }.then(|| ResourceRef(self.address))
+    }
+}
+fn publish_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -> HRESULT {
+    let ticket = resource.ticket();
+    let hr = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    if hr == S_OK {
+        OBJECT_IDS.lock().unwrap().insert(ticket.address, ticket.serial);
+    }
+    hr
 }
 
 fn resource<'a>(this: This) -> &'a Resource {
@@ -2583,7 +2642,7 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
-            object_changed(resource.data() as u64);
+            drop(object_changed(resource.data() as u64));
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
@@ -2592,7 +2651,7 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    publish_resource(resource, iid, out)
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -2607,12 +2666,14 @@ fn new_resource(
 ) -> Box<Resource> {
     Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
+        serial: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         desc,
         heap,
         heap_flags,
         backing,
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            producers: Default::default(),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2639,7 +2700,9 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
-                    object_changed(at);
+                    let sets = object_changed(at);
+                    drop(targets);
+                    drop(sets);
                 }
             }
             // One the title created at an address ([`ADDRESSED`]; those
@@ -2654,7 +2717,9 @@ impl Drop for Resource {
                     objects.retain(|&o| o != this);
                     if objects.is_empty() {
                         addressed.remove(&(at as u64));
-                        object_changed(at as u64);
+                        let sets = object_changed(at as u64);
+                        drop(addressed);
+                        drop(sets);
                     }
                 }
             }
@@ -2690,13 +2755,14 @@ impl Drop for Resource {
         // longer by a reference of its own (`crate::hold`, larp #1181): a
         // late read of it finds its memory still there. (A title object's
         // host copy is committed, or in the alias pool's heap.)
+        drop(self.host.producers.take());
         if let Some((host, twin)) = made {
             if held_when_released(&self.desc, &self.backing) {
                 crate::hold::release(&host.texture, host.bytes, false);
             }
-            crate::host::retire(host);
+            crate::host::retire_texture_owner(crate::host::texture_stamp(&host.texture), host.bytes, host);
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                crate::host::retire_owner(twin);
             }
         }
         if let Backing::Address(at) = self.backing {
@@ -2902,7 +2968,7 @@ pub(crate) extern "win64" fn create_at_address(
             let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
-            let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
+            let plain = unsafe { std::ptr::from_ref(&d).cast::<crate::d3d12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = if crate::formatviews::casting().is_some() {
                 crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
@@ -2919,7 +2985,7 @@ pub(crate) extern "win64" fn create_at_address(
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
         ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
-        object_changed(address);
+        drop(object_changed(address));
         evented_from_creation(object as This, Creation::Address);
     }
     made
@@ -2964,18 +3030,22 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let _ = resource.host.producers.set(crate::lifetime::backing::pin(&texture.texture, crate::lifetime::backing::Owner::Producer).into_iter().collect());
+    crate::lifetime::alias(&texture.texture, std::ptr::from_ref(resource.as_ref()) as usize);
+    let mut host = HostTexture::at_handle(texture, rest);
+    host.writer = Some(resource.ticket());
+    let host = std::sync::Arc::new(host);
     *resource.host.made.get_mut().unwrap_or_else(|e| e.into_inner()) = Some((host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    publish_resource(resource, iid, out)
 }
 
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: crate::release_scope::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    crate::release_scope::Mutex::new(std::collections::BTreeMap::new());
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -3110,8 +3180,8 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// view there in another format may be a view of another texture, or of
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
-fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+fn object_changed(address: u64) -> Vec<std::sync::Arc<crate::descriptor::stage::FrameSet>> {
+    crate::descriptor::stage::changed_holding_sets(address, address + 1)
 }
 
 /// The kind of texture object [`object_at`] found.
@@ -3154,7 +3224,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
-pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<crate::d3d12::D3D12_RESOURCE_DESC> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -3163,12 +3233,12 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     let d = host_desc(&d);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
-    Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
+    Some(unsafe { std::ptr::from_ref(&d).cast::<crate::d3d12::D3D12_RESOURCE_DESC>().read() })
 }
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<crate::d3d12::ID3D12Resource> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3480,7 +3550,7 @@ extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) ->
     )
 }
 extern "win64" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, _>(this, || { OBJECT_IDS.lock().unwrap().remove(&(this as usize)); })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -3654,7 +3724,63 @@ fn failed_probes_leave_the_live_address_target_in_place() {
     assert_eq!(create(&[0xff; 16], &mut rejected), object::E_NOINTERFACE);
     assert!(rejected.is_null());
     assert_eq!(target(), Some(live as usize));
-    resource_release(live);
+    let guard = target_at(address).unwrap();
+    assert_eq!(resource_release(live), 1);
+    assert_eq!(guard.this(), live);
+    drop(guard);
+    assert!(target_at(address).is_none());
+}
+
+/// Single guest allocation, two successive lifetimes. Run the normal Resource
+/// destructor in place rather than relying on malloc to reuse the freed box.
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+pub(crate) fn with_reused_uav<T>(select: impl FnOnce(This) -> T, repeat: impl FnOnce(This, T)) {
+    let mut memory = [0u8; 256];
+    let data = memory.as_mut_ptr();
+    let make = || new_resource(ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4,
+        depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags: 4 },
+        HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 },
+        0, Backing::Address(data), 0, std::ptr::null(), &[]);
+    let publish = |slot| {
+        let mut this = std::ptr::null();
+        assert_eq!(publish_resource(slot, &RESOURCE_IIDS[0], &mut this), S_OK);
+        this
+    };
+    let a = publish(make());
+    let guard = Ticket::at(a as usize).unwrap().acquire().unwrap();
+    let selection = select(guard.this());
+    drop(guard);
+    OBJECT_IDS.lock().unwrap().remove(&(a as usize));
+    // SAFETY: this fixture owns the only guest reference. Like final Release,
+    // unpublish before dropping A; keep only its allocation for B.
+    let mut slot = unsafe { Box::from_raw(a.cast_mut().cast::<Resource>()) };
+    *slot = *make();
+    let b = publish(slot);
+    assert_eq!(a, b);
+    repeat(b, selection);
+    assert_eq!(resource_release(b), 0);
+}
+
+#[test]
+fn attachment_ticket_does_not_resurrect_a_released_or_reused_object() {
+    let memory = [0u8; 64];
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4,
+        depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1,
+        sample_quality: 0, layout: 0, flags: 1 };
+    let mut live = std::ptr::null();
+    assert_eq!(create_at_address(std::ptr::null(), memory.as_ptr() as u64, &ResourceDesc1::from(desc), 0,
+        std::ptr::null(), &RESOURCE_IIDS[0], &mut live), S_OK);
+    let ticket = Ticket::at(live as usize).unwrap();
+    let mut slot = [0u64;16];
+    let h = slot.as_mut_ptr() as u64;
+    crate::descriptor::create_rtv(std::ptr::null(), live, std::ptr::null(), h);
+    let record = crate::descriptor::rtv_record(h).unwrap();
+    let acquired = record.acquire().unwrap();
+    assert!(Ticket { serial: ticket.serial.wrapping_sub(1), ..ticket }.acquire().is_none());
+    assert_eq!(resource_release(live), 1);
+    drop(acquired);
+    assert!(record.acquire().is_none());
+    assert!(ticket.acquire().is_none());
 }
 
 #[cfg(test)]
@@ -3781,7 +3907,7 @@ mod texture_at_cache_tests {
 
 #[cfg(test)]
 mod resource_desc1_tests {
-    use windows::Win32::Graphics::Direct3D12::{
+    use crate::d3d12::{
         D3D12_MIP_REGION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DESC1,
         D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -3961,4 +4087,78 @@ mod resource_desc1_tests {
         }
         assert_eq!(total.size, end);
     }
+}
+
+#[test]
+fn ordinary_alias_selection_keeps_source_incarnation_live() {
+    let memory = [0u8; 64];
+    let address = memory.as_ptr() as u64;
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4,
+        depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1,
+        sample_quality: 0, layout: 0, flags: 1 };
+    let create = |flags| {
+        let mut r = std::ptr::null();
+        assert_eq!(create_at_address(std::ptr::null(), address, &ResourceDesc1::from(ResourceDesc { flags, ..desc }),
+            0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        r
+    };
+    let source = create(1);
+    let placed = create(0);
+    resource(placed).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
+    let selected = alias_of(placed).unwrap();
+    let ticket = Ticket::at(source as usize).unwrap();
+    assert_eq!(resource_release(source), 1);
+    drop(selected);
+    assert!(ticket.acquire().is_none());
+    resource(placed).host.placed.store(false, std::sync::atomic::Ordering::Relaxed);
+    resource_release(placed);
+}
+#[test]
+fn private_uav_recipe_pins_both_objects_through_use() {
+    let memory = [0u8; 64];
+    let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4,
+        depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1,
+        sample_quality: 0, layout: 0, flags: 4 };
+    let create = || {
+        let mut r = std::ptr::null();
+        assert_eq!(create_at_address(std::ptr::null(), memory.as_ptr() as u64, &ResourceDesc1::from(desc),
+            0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        r
+    };
+    let (a, counter) = (create(), create());
+    let mut slot = [0u64; 4];
+    let h = slot.as_mut_ptr() as u64;
+    crate::descriptor::create_uav(std::ptr::null(), a, counter, std::ptr::null(), h);
+    let guarded = crate::descriptor::guarded_view(h).unwrap();
+    assert_eq!(resource_release(counter), 1);
+    assert_eq!(resource_release(a), 1);
+    drop(guarded);
+    assert!(crate::descriptor::guarded_view(h).is_none());
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires the device and idle staging epochs"]
+fn device_release_scope_last_set_during_address_lookup() {
+    use crate::d3d12::*;
+    let gpu = crate::gputest::gpu();
+    crate::host::settle_for_fence();
+    let memory = [0u8; 64];
+    let address = memory.as_ptr() as u64;
+    let free = [1, 0].map(|flags| {
+        let desc = ResourceDesc { dimension: 3, alignment: 0, width: 4, height: 4, depth_or_array_size: 1,
+            mip_levels: 1, format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags };
+        let mut r = std::ptr::null();
+        assert_eq!(create_at_address(std::ptr::dangling(), address, &ResourceDesc1::from(desc), 0,
+            std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        let buffer = crate::gputest::buffer(gpu.device(), D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(crate::host::on_destroy(&buffer, move || {
+            let _ = tx.send((TARGETS_AT.try_lock().is_ok(), ADDRESSED.try_lock().is_ok()));
+        }));
+        crate::descriptor::stage::replay_pool::rotate_during_lookup(address, buffer);
+        assert_eq!(resource_release(r), 0);
+        rx.try_recv().unwrap()
+    });
+    assert_eq!(free, [(true, true); 2]);
 }

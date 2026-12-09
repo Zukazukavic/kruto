@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, RwLock};
 
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{BOOL, HRESULT, Interface};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
@@ -845,8 +845,8 @@ mod tests {
         assert!(GROUPS.lock().unwrap().as_ref().is_some_and(|g| g.contains_key(&(2, 3, 1))), "the dispatch was not counted");
         // SAFETY: closed lists of their queues' types.
         unsafe {
-            queues[0].ExecuteCommandLists(&[Some(direct.cast().unwrap())]);
-            queues[1].ExecuteCommandLists(&[Some(copy.cast().unwrap())]);
+            queues[0].ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(direct.cast().unwrap())]));
+            queues[1].ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(copy.cast().unwrap())]));
         }
         finish(device, &queues[0], "the direct list through the patched table");
         finish(device, &queues[1], "the copy list through the patched table");
@@ -862,7 +862,7 @@ mod tests {
             direct.CopyBufferRegion(&backs[2], 0, &up, 0, 256);
             direct.Close().unwrap();
             again.closed();
-            queues[0].ExecuteCommandLists(&[Some(direct.cast().unwrap())]);
+            queues[0].ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(direct.cast().unwrap())]));
         }
         assert_eq!(said(&direct), [0, 0, 1]);
         finish(device, &queues[0], "the direct list reset and run again");

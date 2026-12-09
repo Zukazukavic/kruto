@@ -64,10 +64,10 @@ pub fn translation_build_key() -> [u8; 32] {
 }
 
 fn build_key_with(coherent: bool, nv_row: Option<bool>) -> [u8; 32] {
-    build_key_for_modes(coherent, nv_row, larp_shader::emit::precise_rcp())
+    build_key_for_modes(coherent, nv_row, larp_shader::emit::precise_rcp(), larp_shader::emit::fence_global_writes())
 }
 
-fn build_key_for_modes(coherent: bool, nv_row: Option<bool>, precise_rcp: bool) -> [u8; 32] {
+fn build_key_for_modes(coherent: bool, nv_row: Option<bool>, precise_rcp: bool, fence_global: bool) -> [u8; 32] {
     let limit = larp_shader::emit::loop_limit();
     if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
@@ -76,7 +76,10 @@ fn build_key_for_modes(coherent: bool, nv_row: Option<bool>, precise_rcp: bool) 
         );
     }
     let mut hash = blake3::Hasher::new();
-    source_compat::feed(&mut hash, nv_row.is_some(), precise_rcp);
+    source_compat::feed(&mut hash, nv_row.is_some(), precise_rcp, fence_global);
+    if fence_global {
+        hash.update(b"LARP_FENCE_GLOBAL_WRITES=1");
+    }
     if precise_rcp {
         hash.update(b"LARP_PRECISE_RCP=1");
     }

@@ -39,45 +39,18 @@ its version of Direct3D 12 and its GPU.
 4. **Direct3D 12 on Vulkan.** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
    is built as an ordinary Linux library with a few patches of ours (`patches/vkd3d-proton/`)
    and turns Direct3D 12 into Vulkan.
-5. **Window and sound.** The window is a Wayland surface (`native-d3d12/dxgi-wayland`). Sound
-   goes to PipeWire or PulseAudio.
+5. **Window and sound.** The window is a Wayland surface, or an X11 window on an Xorg
+   session (`native-d3d12/dxgi-wayland`). Sound goes to PipeWire or PulseAudio.
 
 The Python and Qt launcher loads presets, prepares the shader cache and starts runs.
 
-## Current state
+## Launcher and in-game controls
 
-Frame rates from the most recent play runs:
-
-| Card | Output | Upscaler | Median fps in the world |
-| --- | --- | --- | --- |
-| RTX 5090 | 1920x1080 | the game's | 44 and 55 (two runs) |
-| RTX 5090 | 2560x1440 | the game's | 40 |
-| RTX 5090 | 2560x1440 | DLSS at 0.58 scale | 49 |
-| RTX 5090 | 3840x2160 | the game's | 43 |
-| RTX 5090 | 3840x2160 | DLSS Quality | 31 |
-| RX 9070 XT | 2560x1440 | the game's | 51 |
-| RX 9070 XT | 2560x1440 | FSR Quality | 50 |
-| RX 9070 XT | 3840x2160 | the game's | 40 |
-
-Each figure is the median of larp's 5-second frame-rate samples once the world was drawing,
-with a 60 fps cap. The runs used 1.0.0 or the build just before it. 1.1.0 has not been
-measured yet.
-
-- larp's performance panel shows the frame rate, frame times, 1% and 0.1% lows, GPU load and
-  memory in the top left corner. The built-in profiles leave it off. Press F9 to show it.
-- F10 opens larp's settings menu. With the launcher's "Cheats" setting on
-  (`NATIV64_CHEATS=1`) its last page has a few single-player cheats: health, the wanted
-  level, the weather, the clock, money and a handful of vehicles. It is off by default.
-- Larp is the only renderer. The launcher includes twelve [hardware presets](#choosing-settings-for-your-hardware)
-  and a `diagnostics` profile. The Help tab opens the guide.
-- DLSS and FSR are experimental and can run slower than the game's own upscaler. The plain
-  presets and the 1440p and 4K DLSS and FSR presets all render at two thirds of each output
-  dimension, and DLSS and FSR then spend extra GPU time on their own pass. On the RTX 5090,
-  4K with the game's upscaler ran faster than 4K with DLSS Quality. On the RX 9070 XT, 1440p
-  with and without FSR came out within 1 fps of each other. Some HUD elements keep their
-  original resolution.
-- With DLSS or FSR selected, choose MVFG and a multiplier to generate frames from motion
-  vectors. This does not change the simulation rate. MVFG is separate from Smooth Motion.
+The launcher and the game window show version 1.3.0 in their titles. Load a hardware
+preset in Settings, or choose each setting yourself. The Help tab opens the local guide.
+F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
+releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
+It offers health, wanted level, weather, clock, money and vehicle controls.
 
 ## Tested on
 
@@ -92,7 +65,9 @@ measured yet.
   no such limit.
 - Your own copy of the title, unpacked: the folder that holds its `MicrosoftGame.config` and
   the executable that file names.
-- x86-64 Linux with a Wayland session. systemd is used to cap a run's memory.
+- x86-64 Linux with a Wayland or Xorg session. systemd is used to cap a run's memory.
+  The X11 libraries are loaded only when the X11 window is used, so a Wayland-only system
+  doesn't need them.
 - A Vulkan GPU with current drivers, Shader Model 6.6 mesh shaders, barycentrics and DirectX
   ray tracing (DXR). For diagnostics only, `LARP_ALLOW_NO_RT=1` bypasses the DXR check.
   It does not bypass the mesh shader or barycentrics checks.
@@ -108,13 +83,13 @@ A tarball built on the tested system needs glibc 2.44 or newer, so it runs only 
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
 older, build from source instead.
 
-Download `nativ64-linux-1.1.0-x86_64.tar.zst` and its `.sha256` file from
+Download `nativ64-linux-1.3.0-x86_64.tar.zst` and its `.sha256` file from
 this repository's Releases page into one folder, then:
 
 ```
-sha256sum -c nativ64-linux-1.1.0-x86_64.tar.zst.sha256
-tar -xf nativ64-linux-1.1.0-x86_64.tar.zst
-cd nativ64-linux-1.1.0-x86_64
+sha256sum -c nativ64-linux-1.3.0-x86_64.tar.zst.sha256
+tar -xf nativ64-linux-1.3.0-x86_64.tar.zst
+cd nativ64-linux-1.3.0-x86_64
 ./run.sh --self-check
 ```
 
@@ -130,7 +105,7 @@ Run everything from the unpacked folder. To update, unpack the new tarball next 
 one. Settings, caches and saves live in your home folder, so the new version keeps them.
 
 `--self-check` reads no game files. It checks that the binaries start, that every library
-they need is found, and that the Vulkan loader, a Vulkan driver, Wayland and the launcher
+they need is found, and that the Vulkan loader, a Vulkan driver, display libraries and the launcher
 are there. [RELEASE-NOTES.md](RELEASE-NOTES.md) lists what changed and what is known to break.
 
 The tarball carries everything the port needs apart from glibc, the graphics driver and the
@@ -207,7 +182,8 @@ cd <its folder>
    at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
 8. builds `nativ64-run` with larp, and a second one with larp's diagnostics
    (`--no-diagnostics` skips it);
-9. stages everything with the launcher in `build/stage`, laid out as the release.
+9. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
+10. stages everything with the launcher in `build/stage`, laid out as the release.
 
 Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
 `CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
@@ -215,6 +191,12 @@ Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
 Set `LARP_DLSS_SDK` to a DLSS checkout
 and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
 DLSS uses driver-installed NGX models. The build does not bundle them. It never downloads or reads game files.
+
+The public source does not generate the FSR 4 (experimental) shader and model binaries.
+Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of its
+`lib/fsr4/assets` directory before running `./build.sh`. The build verifies those files and
+stages them beside the sidecar. Without them the source build still supports FSR 3.1.
+Packaging requires the complete runtime set, not the SDK DLL or the extraction workspace.
 
 `./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
 libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
@@ -234,30 +216,39 @@ reports a Series X console to the game and sets a 60 fps cap. For another card, 
 Resolution sets the output size, including the swap chain. Loading a preset starts from the
 switch defaults. The plain presets leave Upscaler off, so the game renders at two thirds of
 each output dimension and upscales the result.
+
+For an ultrawide screen, set Resolution to 2560x1080, 3440x1440 or 5120x1440. The scene
+fills the screen and the HUD stays in a centered 16:9 area at its normal size. Radar
+placement **Screen edge** moves the HUD out to the screen edges instead. It is experimental:
+now and then a piece of the HUD comes out stretched for a frame.
+
 The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. All NVIDIA
 presets enable the driver's Smooth Motion. The AMD presets leave it off.
 
-Start with the plain preset for your card and screen. DLSS and FSR are experimental and can
-cost frames instead of adding them. Switch to a DLSS or FSR preset if it looks better to you,
-and go back if the frame rate drops.
+### Upscalers
 
-DLSS needs an NVIDIA RTX card. FSR 3.1 works on any card. With either one, Upscaler render
+Start with the plain preset to use the game's own upscaler. DLSS is experimental and needs
+an NVIDIA RTX card with driver-installed NGX models. The AMD FSR profiles select **FSR 4 (experimental)**. The release includes the sidecar and its model and shader files. If the
+sidecar cannot use your GPU or the current frame, larp switches to native FSR 3.1. Look for
+`FSR backend:` in the run log. Select **FSR 3.1** to use it directly, including on the
+packed RGB9E5 output. Leave sharpening off for FSR 4 (experimental).
+
+An upscaler can cost more GPU time than the game's own pass at the same render scale.
+With DLSS or FSR selected, choose MVFG and a multiplier for motion-vector frame generation.
+It does not change the simulation rate and is separate from NVIDIA Smooth Motion.
+
+Upscaler render
 scale sets the fraction of each output dimension to draw. Larp rounds the result to a
 16-pixel grid. Native (1.0) uses DLAA or FSR for anti-aliasing only. The other scales are
 Ultra quality (0.77), Quality (0.667), Balanced (0.58), Performance (0.5) and Ultra
 performance (0.333).
 
-In one 1920x1080 run on an RTX 5090, the game ran at about 50 fps but used only about 2 ms
-of GPU time per frame. The CPU limited the frame rate there. If your GPU has time to spare,
-raise render scale or resolution. On a weaker GPU, lower render scale first, then resolution.
-
 Frame-rate cap defaults to 30 fps in the game. Play tests used a 60 fps cap. Try 30 or 40
 on a slower CPU. The 120 and 240 fps caps also shorten the game clock's smallest step.
 Neither has been tried.
 
-All play presets set `VKD3D_CONFIG=fault,no_descriptor_heap`. This keeps fault reports on
-but avoids the descriptor heap path that drew red lines on NVIDIA and deformed mouths on AMD.
-They also enable XMA audio, decode Opus on its own thread and honor the game's thread
+The play presets use `no_descriptor_heap` to avoid a path that drew red lines on NVIDIA
+and deformed mouths on AMD. They also enable XMA audio, decode Opus on its own thread and honor the game's thread
 priorities. Frame captures and the refresh check stay off.
 
 | Extra variable in each play preset | What it does |
@@ -267,6 +258,46 @@ priorities. Frame captures and the refresh check stay off.
 | `LARP_HOLD_RELEASED_S=60` | Keeps released game textures for up to 60 seconds so late reads can still see their contents. |
 | `LARP_HOLD_HEAPS_S=600` | Keeps empty streamed texture heaps mapped for up to 600 seconds so late reads don't hit unmapped memory. |
 | `LARP_QUAD_VARIANT_STRICT=1` | Skips a draw if its quad mask variant isn't ready rather than drawing it unmasked. |
+
+### Window system
+
+The runner opens a Wayland window when `WAYLAND_DISPLAY` is set and falls back to X11 when
+only `DISPLAY` is set, or when the Wayland connection fails. To pick one yourself, set
+`NATIV64_WINDOW_BACKEND=wayland` or `x11`. An explicit choice never falls back to the other.
+The game has not been tested on a real Xorg session.
+
+### Mouse and keyboard
+
+Turn on **Direct mouse camera** in the launcher (`LARP_MNK=1`). Click the window to capture
+the mouse, and press F10 to let it go. Mouse movement turns the camera and picks a slot on
+the weapon wheel. Hold Shift while moving to sprint. In a vehicle, the movement keys are gas,
+brake and steering. Menus get a pointer: click an item to pick it, scroll to move through a
+list. On the pause map, drag to pan and scroll to zoom around the pointer. **Button prompts
+> Keyboard** (`LARP_PROMPTS=keys`) shows the bound keys on the static button icons.
+Animated prompts keep the controller icons.
+
+### Controllers
+
+Click **Detect controllers** in Settings. Pick a pad to save it for Play, or choose
+Automatic to clear your choice. If the saved pad is absent, Play tries another matching
+pad without erasing your preference. Run `./run.sh --list-pads` to see which backend
+found each pad. `--detect-controllers` lists selection keys; `--controller KEY` saves one.
+Automatic tries SDL3 or SDL2, then Linux joystick and event devices. If a Steam Controller
+moves the desktop pointer, choose a gamepad layout in Steam.
+
+### Import saves from a Wine prefix
+
+Open Saves and scan for upstream larp saves. Start with the known locations; use **Scan
+more drives** if the prefix lives on another mount. The importer converts the last
+complete version or an older loose save into a native container. Check the destination
+and preview the import before allowing replacement. The launcher backs up the native saves;
+use Restore on the Saves page if you need the earlier copy.
+
+```
+./run.sh --import-saves                  # list candidates
+./run.sh --import-saves --scan-deep      # include mounted drives
+./run.sh --import-saves /path/to/source --dry-run
+```
 
 ### Graphics memory and RAM
 
@@ -307,8 +338,7 @@ None of these has been tried in play yet.
 Extra variables override the dropdowns. If a saved preset has `LARP_FRAME_RATE=60` on its
 extra line, remove it before changing the cap.
 
-`diagnostics` is for investigating faults, not for play. It starts from the defaults,
-enables larp debug logs and records command list progress with `VKD3D_CONFIG=fault,breadcrumbs`.
+`diagnostics` records renderer logs and command list progress. Use it for troubleshooting, not for play.
 Select your card after loading it.
 
 A cold start can take about 12 minutes. On the tested machine, Prepare translated the shaders
@@ -316,6 +346,13 @@ in about 63 seconds on 32 threads. The driver still builds pipelines on the firs
 game accepts input once they're ready. Later runs reuse the cached shaders and pipelines.
 
 ## Known issues
+
+- FSR 4 (experimental) builds its fixed model pipelines during loading instead of on the
+  first upscaled frame. Occasional hitches remain. Select FSR 3.1 to skip the sidecar.
+- The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
+  explicit `NATIV64_WINDOW_BACKEND=x11` to let the runner try Wayland first.
+- Screen-edge HUD placement can stretch some elements. Switch back to the centered layout.
+- The shader cache key changed. Run Prepare or let the first start rebuild the cache.
 
 - Driving can hitch for up to about a second. In the logged runs the longest hitches were the
   game waiting for a pipeline that another thread was still building. Some hitches remain
@@ -333,8 +370,9 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 | --- | --- |
 | `nativ64/` | The loader, the system services (`crates/nativ64`, `nativ64-gpu`, `nativ64-loader`), the glue to larp (`crates/nativ64-larp`) and the launcher |
 | `larp-native/` | The larp crates nativ64 builds, ported to Linux. larp's replacement shaders are fetched by `build.sh` |
-| `native-d3d12/` | `dxgi-wayland` (DXGI on a Wayland surface) and the patches to the `windows` crates |
-| `patches/vkd3d-proton/` | Our vkd3d-proton patches: `diag2` (fault reports, pipeline statistics), `scratch-counts`, `bigheap` |
+| `native-d3d12/` | `dxgi-wayland` (DXGI on Wayland or X11) and the patches to the `windows` crates |
+| `patches/vkd3d-proton/` | Our vkd3d-proton patches: `diag2` (diagnostics and pipeline statistics), `scratch-counts`, `bigheap` |
+| `fsr4-sidecar/` | Vulkan provider source for FSR 4 (experimental) |
 | `scripts/run-title.sh` | Starts `nativ64-run` on the title; the launcher calls it |
 | `build.sh`, `package.sh`, `run.sh`, `packaging/` | Build, release and run scripts |
 

@@ -48,7 +48,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 /// What memory is for.
@@ -182,6 +182,11 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        if crate::buffer_trace::enabled() {
+            // vkd3d may suballocate even a committed D3D resource. Its actual reservation is
+            // unknown here; the D3D child exposes only Width bytes, not our accounting charge.
+            crate::buffer_trace::resource(resource, "committed", &format!("{pool:?}"), None, desc.Width, desc.Width);
+        }
         desc.Width.next_multiple_of(64 << 10)
     } else {
         let Some(host) = crate::host::host() else { return };
@@ -196,6 +201,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
+    if crate::buffer_trace::enabled() && crate::buffer_trace::id(heap) == 0 {
+        crate::buffer_trace::heap(heap, "dedicated");
+    }
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
@@ -225,6 +233,8 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+    #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+    assert!(crate::host::on_destroy(object, || {})); // arm the device suite’s destruction witness
     // Count first: a refused tag gives the bytes back before keep returns.
     add(pool, place, bytes);
     if let Err(e) = keep(object, &KEY, Charge { pool, place, bytes }) {

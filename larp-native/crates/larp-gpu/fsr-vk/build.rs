@@ -43,6 +43,31 @@ pub fn build() {
         println!("cargo:rerun-if-changed={}", dxc.display());
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let pack = Path::new("src/vk_interop/rgb9e5");
+    println!("cargo:rerun-if-changed={}", pack.display());
+    assert!(
+        Command::new(&dxc)
+            .args([
+                "-spirv",
+                "-fspv-target-env=vulkan1.1",
+                "-T",
+                "cs_6_0",
+                "-E",
+                "main",
+                "-Fo"
+            ])
+            .arg(out.join("rgb9e5.spv"))
+            .arg(pack.join("pack.hlsl"))
+            .status()
+            .unwrap()
+            .success(),
+        "compiling RGB9E5 pack"
+    );
+    cc::Build::new()
+        .cpp(true)
+        .std("c++20")
+        .file(pack.join("reference.cpp"))
+        .compile("rgb9e5_reference");
     let headers = out.join("sr-permutations");
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "1".into());
     let status = Command::new("python3")

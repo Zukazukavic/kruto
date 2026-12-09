@@ -80,7 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use windows::Win32::Graphics::Direct3D12::{
+use crate::d3d12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
@@ -769,7 +769,15 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        self.texture_barriers(r, copy.texture.as_raw(), depth_unordered, twin.is_some());
+        // In range mode D3D12 treats omitted slice and plane counts as
+        // one. Record the same range we use for twins and submitted layouts.
+        let mut sub = r.sub;
+        if sub[1] != 0 {
+            sub[3] = sub[3].max(1);
+            sub[5] = sub[5].max(1);
+        }
+        let r = TextureRecord { sub, ..*r };
+        self.texture_barriers(&r, copy.texture.as_raw(), depth_unordered, twin.is_some());
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
@@ -1059,9 +1067,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1071,6 +1076,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
+        }
+        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+            let copy = &read.copies[at];
+            list.stated(copy, texture.sub, texture.layout[1], says);
+            if copy.hud_carrier && texture.flags & 1 != 0 {
+                // DISCARD invalidates the entire selected subresource, even
+                // for a picture that has not been presented yet.
+                let includes_base = match texture.sub {
+                    [index, 0, ..] => index == ALL_SUBRESOURCES || index == 0,
+                    [0, _, 0, _, 0, _] => true,
+                    _ => false,
+                };
+                list.replace_hud_plane(copy, crate::hud_layout::HudWrite::IncludesBase(includes_base), None);
+            }
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
@@ -1715,4 +1734,45 @@ mod tests {
             assert_eq!(read.orders_indirect, expected);
         }
     }
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "needs the card: run under the GPU lock, --no-default-features"]
+fn device_hud_array_discard() {
+    use crate::list::{host_list, hud_tests::{check_slice_write, isolated}};
+    isolated(|| check_slice_write(4, |list, dst, slice| {
+        let record = TextureRecord {
+            sync: [SYNC_NONE, SYNC_ALL], access: [ACCESS_NO_ACCESS, 0x8],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], resource: dst as usize,
+            sub: [0, 1, slice, 1, 0, 1], flags: 1, _pad: 0,
+        };
+        let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+        title_groups(host_list(list).unwrap(), 1, std::ptr::from_ref(&group).cast());
+    }));
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "needs the card: run under the GPU lock, --no-default-features"]
+fn device_hud_discard_implicit_counts() {
+    use crate::list::{TestList, host_list, hud_tests::{isolated, submit, surface}};
+    isolated(|| {
+        let a = surface(2, 1, 4);
+        let copy = crate::resource::host_copy(a.0).unwrap();
+        copy.hud_content.corrected_draw();
+        for mip in [1, 0] {
+            let list = TestList::new();
+            let record = TextureRecord {
+                sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST],
+                layout: [LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], resource: a.0 as usize,
+                sub: [mip, 1, 0, 0, 0, 0], flags: 1, _pad: 0,
+            };
+            let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+            title_groups(host_list(list.0).unwrap(), 1, std::ptr::from_ref(&group).cast());
+            submit(list);
+            assert_eq!(copy.hud_content.presented(), mip != 0, "discarded mip {mip}");
+        }
+        assert_eq!(copy.layouts(), [(WHOLE, LAYOUT_COPY_DEST)]);
+    });
 }

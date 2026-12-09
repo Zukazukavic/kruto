@@ -32,6 +32,9 @@ for f in run.sh nativ64/target/larp/release/nativ64-run lib/vkd3d/prefix-diag2/l
          nativ64/target/shader-replace nativ64/launcher/nativ64-launcher scripts/run-title.sh; do
     [[ -e $STAGE/$f ]] || die "build/stage/$f is missing: run ./build.sh first"
 done
+# Do not release a source-only build or a partial model catalog.
+[[ -f $STAGE/lib/fsr4/liblarp_fsr4.so ]] || die "missing upscaler sidecar"
+(cd "$STAGE/lib/fsr4/assets" && python3 -I "$ROOT/scripts/fsr4-assets.py" | sha256sum --quiet -c -) || die "rebuild with LARP_FSR4_ASSETS pointing to the release assets"
 for t in zstd objdump ldd file; do command -v $t >/dev/null || die "$t is missing"; done
 
 work="$ROOT/build/package"
@@ -108,6 +111,7 @@ mkdir -p "$DIST"
 out="$DIST/$NAME.tar.zst"
 mtime=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || date +%s)
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$mtime" -C "$work" -cf - "$NAME" \
-    | zstd -q -19 -T0 -f -o "$out"
+    | zstd -q -19 -T"${JOBS:-8}" -f -o "$out"
+(cd "$DIST" && sha256sum "$NAME.tar.zst" >"$NAME.tar.zst.sha256")
 echo "$out"
 echo "size: $(du -h "$out" | cut -f1) ($(du -sh "$dir" | cut -f1) unpacked); glibc $glibc or later"

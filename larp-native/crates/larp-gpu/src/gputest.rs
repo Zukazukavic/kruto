@@ -27,7 +27,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::s;
 
@@ -45,11 +45,46 @@ impl Gpu {
     }
 }
 
+// A COM callback must not unwind across the vtable. Report from Rust at
+// the test boundary, including destruction by a renderer helper thread.
+static LOCKED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn witness_destruction() { witness("GPU destruction"); }
+pub(crate) fn witness(event: &str) {
+    use crate::release_scope::{GATE, LOOKUP, SUBMIT, holds};
+    let [gate, submit, lookup] = [GATE, SUBMIT, LOOKUP].map(holds);
+    if gate || submit || lookup {
+        LOCKED_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("{event} inside protected lock (gate={gate}, submitted={submit}, lookup={lookup}): {}", std::backtrace::Backtrace::force_capture());
+    }
+}
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        let violations = LOCKED_DROPS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if !std::thread::panicking() { assert_eq!(violations, 0, "GPU release under a protected lock"); }
+    }
+}
+
 static ALONE: Mutex<()> = Mutex::new(());
 
 /// vkd3d-proton's log file, and how far [`check`] has read it.
 static LOG: OnceLock<std::path::PathBuf> = OnceLock::new();
 static READ: Mutex<u64> = Mutex::new(0);
+
+/// Exercise synchronous presentation separately from late-mode coverage.
+/// Timing mode is cached per process.
+pub(crate) fn synchronous() -> bool {
+    if std::env::var_os("LARP_GPU_TIMING").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let dir = std::env::temp_dir().join(format!("larp-sync-present-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", std::thread::current().name().unwrap()])
+            .env("LARP_GPU_TIMING", "1").env("VKD3D_LOG_FILE", dir.join("device.log")).output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        return false;
+    }
+    true
+}
 
 /// The host device, made on first use; the test fails without one.
 pub(crate) fn gpu() -> Gpu {
@@ -207,10 +242,18 @@ pub(crate) fn compute_model(device: &ID3D12Device, source: &str, model: windows:
 /// A fullscreen triangle with no render target. The test pixel shader writes
 /// its observations through a UAV; its container supplies the root signature.
 pub(crate) fn pixel(device: &ID3D12Device, source: &str) -> (ID3D12RootSignature, ID3D12PipelineState) {
-    let vs = crate::host::compile(r#"
+    pixel_with_target(device, source, None)
+}
+
+pub(crate) fn pixel_with_target(device: &ID3D12Device, source: &str, format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    graphics_shaders(device, r#"
         float4 main(uint v : SV_VertexID) : SV_Position {
             return float4(v == 2 ? 3 : -1, v == 1 ? 3 : -1, 0, 1);
-        }"#, s!("main"), s!("vs_6_0")).unwrap();
+        }"#, source, format)
+}
+
+pub(crate) fn graphics_shaders(device: &ID3D12Device, vertex: &str, source: &str, format: Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT>) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let vs = crate::host::compile(vertex, s!("main"), s!("vs_6_0")).unwrap();
     let ps = crate::host::compile(source, s!("main"), s!("ps_6_5")).unwrap();
     let code = |b: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len() };
     unsafe {
@@ -224,6 +267,12 @@ pub(crate) fn pixel(device: &ID3D12Device, source: &str) -> (ID3D12RootSignature
             SampleMask: u32::MAX, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default()
         };
+        let mut desc = desc;
+        if let Some(format) = format {
+            desc.NumRenderTargets = 1;
+            desc.RTVFormats[0] = format;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+        }
         (root, device.CreateGraphicsPipelineState(&desc).unwrap())
     }
 }
@@ -286,4 +335,52 @@ fn device_is_made_on_the_card_a_play_run_uses() {
         assert_eq!((lanes.WaveLaneCountMin, lanes.WaveLaneCountMax), (32, 32), "the D3D12 device is not on the NVIDIA card");
     }
     check("the adapter's queries");
+}
+
+#[test]
+#[ignore = "requires the device and guest queue"]
+fn device_outer_unlock_command_objects() {
+    use crate::queue::split_tests::PresentQueue;
+    let gpu = gpu();
+    let guest = PresentQueue::new();
+    let device = gpu.device();
+    let queue = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    // SAFETY: fresh, never submitted device children, with live descriptors.
+    let (fence, queries, signature) = unsafe {
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Count: 1, NodeMask: 0 }, &mut queries).unwrap();
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1,
+            pArgumentDescs: &arg, NodeMask: 0 }, None, &mut signature).unwrap();
+        (fence, queries.unwrap(), signature.unwrap())
+    };
+    let (root, pipeline) = compute(device, r#"[RootSignature("")] [numthreads(1,1,1)] void main() {}"#);
+    let observe = |object: &ID3D12Object| {
+        let (probe, rx) = guest.probe();
+        assert!(crate::host::on_destroy(object, probe));
+        rx
+    };
+    let destroyed = [observe(&fence), observe(&queries), observe(&signature), observe(&pipeline), observe(&root), observe(&queue)];
+    guest.during_turn(|| drop((fence, queries, signature, pipeline, root, queue)));
+    for rx in destroyed { assert_eq!(rx.try_recv().unwrap(), (true, true)); }
+}
+
+// Negative control for the device suite itself. Bypass the renderer binding
+// deliberately: the native private-store callback must catch the final raw
+// Release, without unwinding through COM. The Rust test guard reports it.
+#[test]
+#[ignore = "requires the device"]
+#[should_panic(expected = "GPU release under a protected lock")]
+fn device_witness_rejects_raw_destruction_under_lookup() {
+    use windows::core::{IUnknown, Interface};
+    let gpu = gpu();
+    let resource = buffer(gpu.device(), D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    assert!(crate::host::on_destroy(&resource, || {}));
+    let lookup = crate::release_scope::Mutex::<()>::new(());
+    let _guard = lookup.lock().unwrap();
+    // SAFETY: transfer this fresh resource's only reference to its IUnknown prefix.
+    drop(unsafe { IUnknown::from_raw(resource.into_raw()) });
 }

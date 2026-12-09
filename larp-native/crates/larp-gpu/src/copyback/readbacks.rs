@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};

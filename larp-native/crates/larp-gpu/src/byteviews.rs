@@ -30,7 +30,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -156,6 +156,22 @@ fn byte_offset_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Opt
     })
 }
 
+/// Preserve the byte-offset policy when the actual write goes through the native
+/// receipt interface. vkd3d also accepts the original 64-bit element offset.
+pub(crate) fn mapped_desc(
+    device: &ID3D12Device,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    element: u64,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let bytes = byte_offset_desc(desc, element)?;
+    Some(if by_offset(device).is_some() {
+        // SAFETY: Desc is the repr(C) BYTE_OFFSET member of this SDK descriptor.
+        unsafe { std::mem::transmute::<Desc, D3D12_SHADER_RESOURCE_VIEW_DESC>(bytes) }
+    } else {
+        *desc
+    })
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -174,7 +190,7 @@ pub(crate) fn srv(
     let null = || {
         let safe = null_buffer_srv_desc(desc);
         // SAFETY: a sanitized null of the original kind into our slot.
-        unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&safe), at) };
+        unsafe { device.CreateShaderResourceView(None, Some(&safe), at) };
         crate::shows::wrote(at, None, "as a null buffer view");
         false
     };
@@ -223,7 +239,7 @@ pub(crate) fn srv(
 /// what it read checked.
 #[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
 mod tests {
-    use windows::Win32::Graphics::Direct3D12::*;
+    use crate::d3d12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
     use windows::core::Interface;
 
@@ -310,7 +326,7 @@ mod tests {
                 },
             };
             let second = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + step };
-            device.CreateUnorderedAccessView(&to, None::<&ID3D12Resource>, Some(&uav), second);
+            device.CreateUnorderedAccessView(&to, None, Some(&uav), second);
             heap
         };
         check("the view by byte offset made");
@@ -320,14 +336,14 @@ mod tests {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pipeline).unwrap();
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(crate::d3d12::borrow_slice(&[Some(heap.clone())]));
             list.SetComputeRootSignature(&root);
             list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(&to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.CopyBufferRegion(&back, 0, &to, 0, 4 * count as u64);
             list.Close().unwrap();
-            direct.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            direct.ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(list.cast().unwrap())]));
             finish(device, &direct, "a compute read through the view by byte offset");
         }
         let read = words(&back, count);

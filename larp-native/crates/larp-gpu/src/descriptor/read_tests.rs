@@ -98,3 +98,42 @@ fn contended_reader_retries_until_the_record_is_published() {
         assert_eq!(reader.join().unwrap(), last);
     });
 }
+
+#[test]
+fn descriptor_copy_retries_a_changed_source_including_its_carried_words() {
+    #[repr(align(32))]
+    struct Slot([u32; 8]);
+    let mut src = Slot([1; 8]);
+    let mut dst = Slot([0; 8]);
+    let (a, b) = (&raw mut src.0 as u64, &raw mut dst.0 as u64);
+    std::thread::scope(|scope| {
+        let (steps, events) = channel();
+        let copier = scope.spawn(move || {
+            STEPS.set(Some(steps));
+            super::copy_simple(std::ptr::null(), 1, b, a, super::VIEWS_KIND);
+        });
+        // The global stripe can be busy with an unrelated parallel test.
+        let resume = loop {
+            let (step, resume) = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            if step == Step::Copied { break resume; }
+        };
+        { let _w = super::writing(a); src.0 = [2,3,4,5,6,7,8,9]; }
+        drop(events);
+        drop(resume);
+        copier.join().unwrap();
+    });
+    assert_eq!(dst.0, src.0);
+}
+
+#[test]
+fn overlapping_views_and_disjoint_ranges_preserve_whole_slots() {
+    let mut slots = [[1u32;8], [2;8], [3;8], [4;8]];
+    let a = slots.as_mut_ptr() as u64;
+    super::copy_simple(std::ptr::null(), 3, a+32, a, super::VIEWS_KIND);
+    assert_eq!(slots, [[1;8],[1;8],[2;8],[3;8]]);
+    let mut gathered = [[0u32;8];3];
+    let b = gathered.as_mut_ptr() as u64;
+    super::copy(std::ptr::null(), 2, [b, b+64].as_ptr(), [2,1].as_ptr(),
+        2, [a+96,a+32].as_ptr(), [1,2].as_ptr(), super::VIEWS_KIND);
+    assert_eq!(gathered, [[3;8],[1;8],[2;8]]);
+}

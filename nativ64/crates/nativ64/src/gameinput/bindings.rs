@@ -36,6 +36,20 @@ pub const BTN_EXTRA: u32 = 0x114;
 /// Keys the host keeps for itself (F1 menu, F3 panel, F9 capture, F10 mouse release).
 pub const HOST_KEYS: [u32; 4] = [59, 61, 67, 68];
 
+pub(super) fn host_key(code: u32) -> bool { HOST_KEYS.contains(&code) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SprintMode { Click, HoldLs, TapA, HoldA }
+
+impl SprintMode {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "click" => Some(Self::Click), "holdls" | "hold" => Some(Self::HoldLs),
+            "tapa" | "tap" => Some(Self::TapA), "holda" => Some(Self::HoldA), _ => None,
+        }
+    }
+}
+
 /// Key names: (names, Windows virtual key, evdev codes). A generic modifier is both sides.
 const KEYS: &[(&[&str], u8, &[u32])] = &[
     (&["SPACE", "SPACEBAR"], 0x20, &[57]),
@@ -142,6 +156,13 @@ pub fn from_virtual_key(vk: u8) -> Option<Vec<u32>> {
     }
 }
 
+/// Virtual key used by the title prompt renderer for an evdev binding.
+pub fn virtual_key(code: u32) -> Option<u8> {
+    LETTER_CODES.iter().position(|&k| k == code).map(|i| b'A' + i as u8)
+        .or_else(|| DIGIT_CODES.iter().position(|&k| k == code).map(|i| b'0' + i as u8))
+        .or_else(|| KEYS.iter().find(|(_, _, codes)| codes.contains(&code)).map(|(_, vk, _)| *vk))
+}
+
 /// larp's `controls.ini` reader: `key = value` lines, keys in lower case, a byte order mark,
 /// `;` and `#` comments and `[sections]` left out; a later line wins.
 pub fn parse_ini(text: &str) -> HashMap<String, String> {
@@ -171,6 +192,9 @@ fn truthy(v: &str) -> bool {
 pub struct PcControls {
     /// (evdev code, gamepad bit).
     pub buttons: Vec<(u32, u32)>,
+    pub sprint_mode: Option<SprintMode>,
+    pub sprint: Vec<u32>,
+    pub interact: Vec<u32>,
     pub left_trigger: Vec<u32>,
     pub right_trigger: Vec<u32>,
     pub move_up: Vec<u32>,
@@ -192,13 +216,14 @@ impl PcControls {
     /// left out.
     pub fn from_ini(custom: &HashMap<String, String>) -> (PcControls, Vec<String>) {
         let mut notes = Vec::new();
+        let sprint_mode = custom.get("sprintmode").and_then(|v| SprintMode::parse(v));
         let mut key_for = |names: &[&str], default: &str| -> Vec<u32> {
             for &name in names {
                 let Some(raw) = custom.get(name) else { continue };
                 let mut codes = Vec::new();
                 for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
                     match parse_key(part) {
-                        Some(c) if c.iter().any(|c| HOST_KEYS.contains(c)) => notes.push(format!(
+                        Some(c) if c.iter().copied().any(host_key) => notes.push(format!(
                             "{name} = {part}: the host keeps F1, F3, F9 and F10, left out"
                         )),
                         Some(c) => codes.extend(c),
@@ -219,6 +244,8 @@ impl PcControls {
         bind(&["pause"], "P", MENU, &mut buttons);
         bind(&["view", "back", "select"], "V", VIEW, &mut buttons);
         bind(&["map"], "M", MENU, &mut buttons);
+        // The ordinary PC map remains usable without the camera. The contextual overlay
+        // separates the sprint keys below when a mode was selected.
         bind(&["a", "sprint"], "SHIFT", A, &mut buttons);
         bind(&["confirm"], "ENTER", A, &mut buttons);
         bind(&["x", "jump"], "SPACE", X, &mut buttons);
@@ -243,6 +270,9 @@ impl PcControls {
             .filter(|v| v.is_finite() && *v >= 0.01);
         let controls = PcControls {
             buttons,
+            sprint_mode,
+            sprint: key_for(&["sprint"], "SHIFT"),
+            interact: key_for(&["interact"], "E"),
             left_trigger: key_for(&["lt", "aim_key"], "Z"),
             right_trigger: key_for(&["rt", "shoot_key"], "X"),
             move_up: key_for(&["moveup", "move_up"], "W"),

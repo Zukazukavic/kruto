@@ -1,4 +1,4 @@
-//! Linux joystick API. Read only js0, never a keyboard or mouse event node.
+//! Linux joystick API. The explicit `js` mode keeps the original js0 map.
 use super::{
     PadState, A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_THUMB, MENU, RIGHT, RIGHT_SHOULDER,
     RIGHT_THUMB, UP, VIEW, X, Y,
@@ -6,29 +6,38 @@ use super::{
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-struct Device {
+pub(super) struct Device {
+    layout: Layout,
+    path: String,
     file: File,
     axes: [u8; 64],
     buttons: [u16; 512],
     state: PadState,
     /// Whether the state the device connected with has been looked at ([`far_from_rest`]).
     greeted: bool,
+    drained_through: u64,
 }
 
 impl Device {
-    fn open() -> io::Result<Self> {
+    pub fn fd(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+    pub(super) fn open(path: &Path, layout: Layout) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open("/dev/input/js0")?;
+            .open(path)?;
         let mut dev = Self {
+            path: path.display().to_string(),
+            layout,
             file,
             axes: [0; 64],
             buttons: [0; 512],
             state: Default::default(),
             greeted: false,
+            drained_through: 0,
         };
         // JSIOCGAXMAP and JSIOCGBTNMAP from linux/joystick.h (x86-64).
         // SAFETY: kernel writes exactly the array size encoded in each request.
@@ -40,6 +49,57 @@ impl Device {
             }
         }
         Ok(dev)
+    }
+}
+
+/// Layout quirks apply only to classified pads, never in legacy js0 mode.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Layout {
+    pub explicit_only: bool,
+    pub generic_buttons: bool,
+    pub z_stick: bool,
+    pub scanned: bool,
+    pub analog_triggers: [bool; 2],
+}
+impl Layout {
+    pub fn for_selection(self, explicit: bool) -> Result<Self, &'static str> {
+        if self.explicit_only && !explicit {
+            Err("ambiguous joystick; select by name or index")
+        } else {
+            Ok(self)
+        }
+    }
+    pub fn apply(self, st: &mut PadState, kind: u8, mut code: u16, v: i16) {
+        if self.scanned && kind & 0x7f == 1 {
+            if self.generic_buttons && (288..=299).contains(&code) {
+                // Generic HID buttons 1..12: face, shoulders, triggers, view/menu, sticks.
+                code = [304, 305, 307, 308, 310, 311, 312, 313, 314, 315, 317, 318]
+                    [usize::from(code - 288)];
+            }
+            match code {
+                312 => {
+                    if !self.analog_triggers[0] {
+                        st.left_trigger = f32::from(v != 0);
+                    }
+                    return;
+                }
+                313 => {
+                    if !self.analog_triggers[1] {
+                        st.right_trigger = f32::from(v != 0);
+                    }
+                    return;
+                }
+                704..=707 => code = [546, 547, 544, 545][usize::from(code - 704)],
+                _ => (),
+            }
+        } else if self.z_stick && kind & 0x7f == 2 {
+            code = match code {
+                2 => 3,
+                5 => 4,
+                _ => code,
+            };
+        }
+        apply(st, kind, code, v);
     }
 }
 
@@ -115,30 +175,23 @@ fn far_from_rest(st: &PadState) -> Option<String> {
         said.push(format!("left stick at {:.2},{:.2}", st.left_x, st.left_y));
     }
     if far(st.right_x, st.right_y) {
-        said.push(format!("right stick at {:.2},{:.2}", st.right_x, st.right_y));
+        said.push(format!(
+            "right stick at {:.2},{:.2}",
+            st.right_x, st.right_y
+        ));
     }
     (!said.is_empty()).then(|| said.join(", "))
 }
 
-#[derive(Default)]
-pub(super) struct HostPad {
-    device: Option<Device>,
-    retry: Option<Instant>,
-}
-impl HostPad {
-    pub(super) fn sample(&mut self, mut changed: impl FnMut(PadState)) -> PadState {
-        if self.device.is_none() && self.retry.is_none_or(|t| Instant::now() >= t) {
-            self.device = Device::open().ok();
-            self.retry = Some(Instant::now() + Duration::from_secs(2));
-            if self.device.is_some() {
-                eprintln!("nativ64: connected gamepad /dev/input/js0");
-            }
-        }
-        let Some(dev) = &mut self.device else {
-            return PadState::default();
-        };
+impl Device {
+    pub(super) fn sample(
+        &mut self,
+        mut changed: impl FnMut(u64, PadState),
+    ) -> Option<super::host::Drain> {
+        let dev = self;
         let mut buf = [0; 512];
-        match dev.file.read(&mut buf) {
+        let started = super::now_micros();
+        let more = match dev.file.read(&mut buf) {
             Ok(n) if n >= 8 => {
                 for e in buf[..n].chunks_exact(8) {
                     let idx = usize::from(e[7]);
@@ -149,9 +202,17 @@ impl HostPad {
                     };
                     if let Some(code) = code {
                         let old = dev.state;
-                        apply(&mut dev.state, e[6], code, i16::from_ne_bytes([e[4], e[5]]));
+                        dev.layout.apply(
+                            &mut dev.state,
+                            e[6],
+                            code,
+                            i16::from_ne_bytes([e[4], e[5]]),
+                        );
                         if dev.state != old {
-                            changed(dev.state);
+                            // js_event does not use evdev's selectable clock.
+                            // The last empty read is a safe lower bound; drain
+                            // time would make old masked presses look new.
+                            changed(dev.drained_through, dev.state);
                         }
                     }
                 }
@@ -160,12 +221,13 @@ impl HostPad {
                     dev.greeted = true;
                     if let Some(far) = far_from_rest(&dev.state) {
                         eprintln!(
-                            "nativ64: gamepad /dev/input/js0 connects with its {far} (x right, y up; 1 is the full throw): \
+                            "nativ64: gamepad {} connects with its {far} (x right, y up; 1 is the full throw): \
                              the title will move by itself unless something is holding the stick. \
-                             Centre or calibrate the pad, or start with NATIV64_PAD=off to play without it"
+                             Centre or calibrate the pad, or start with NATIV64_PAD=off to play without it", dev.path
                         );
                     }
                 }
+                n == buf.len()
             }
             Err(e)
                 if matches!(
@@ -173,20 +235,84 @@ impl HostPad {
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) =>
             {
-                ()
+                e.kind() == io::ErrorKind::Interrupted
             }
             _ => {
-                self.device = None;
-                return PadState::default();
+                return None;
             }
+        };
+        if !more {
+            dev.drained_through = started;
         }
-        dev.state
+        Some(super::host::Drain {
+            pad: dev.state,
+            more,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_joydev_read_cannot_date_pending_buttons_after_an_unmask() {
+        use std::{
+            io::Write,
+            os::{fd::OwnedFd, unix::net::UnixStream},
+        };
+        let (rx, mut tx) = UnixStream::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let mut dev = Device {
+            layout: Layout::default(),
+            path: String::new(),
+            file: File::from(OwnedFd::from(rx)),
+            axes: [0; 64],
+            buttons: [304; 512],
+            state: PadState::default(),
+            greeted: true,
+            drained_through: 5,
+        };
+        let mut events = [0; 65 * 8];
+        events[63 * 8 + 4] = 1;
+        events[63 * 8 + 6] = 1;
+        events[64 * 8 + 6] = 1;
+        tx.write_all(&events).unwrap();
+        let mut seen = Vec::new();
+        assert!(dev.sample(|t, p| seen.push((t, p.buttons))).unwrap().more);
+        assert!(!dev.sample(|t, p| seen.push((t, p.buttons))).unwrap().more);
+        assert_eq!(seen, [(5, A), (5, 0)]);
+        assert!(dev.drained_through > 5);
+    }
+    #[test]
+    fn generic_hid_buttons_digital_triggers_and_z_stick() {
+        let layout = Layout {
+            generic_buttons: true,
+            z_stick: true,
+            scanned: true,
+            ..Default::default()
+        };
+        let mut s = PadState::default();
+        for (c, b) in [
+            (288, A),
+            (291, Y),
+            (297, MENU),
+            (299, RIGHT_THUMB),
+            (704, LEFT),
+        ] {
+            layout.apply(&mut s, 0x81, c, 1);
+            assert_eq!(s.buttons, b);
+            layout.apply(&mut s, 1, c, 0);
+            assert_eq!(s.buttons, 0);
+        }
+        layout.apply(&mut s, 2, 2, 32767);
+        layout.apply(&mut s, 2, 5, -32768);
+        assert_eq!(
+            (s.right_x, s.right_y, s.left_trigger, s.right_trigger),
+            (1., 1., 0., 0.)
+        );
+        layout.apply(&mut s, 1, 294, 1);
+        assert_eq!(s.left_trigger, 1.);
+    }
     #[test]
     fn xbox_events_include_axes_hats_and_release() {
         let mut s = PadState::default();
@@ -209,8 +335,13 @@ mod tests {
         assert_eq!(far_from_rest(&s), None);
         // What a Steam virtual pad sent with nobody touching it (2026-11-28).
         apply(&mut s, 0x82, 1, -28599);
-        assert_eq!(far_from_rest(&s).as_deref(), Some("left stick at 0.03,0.87"));
+        assert_eq!(
+            far_from_rest(&s).as_deref(),
+            Some("left stick at 0.03,0.87")
+        );
         apply(&mut s, 0x82, 3, 30000);
-        assert!(far_from_rest(&s).unwrap().ends_with("right stick at 0.92,0.01"));
+        assert!(far_from_rest(&s)
+            .unwrap()
+            .ends_with("right stick at 0.92,0.01"));
     }
 }

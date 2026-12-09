@@ -270,10 +270,6 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
-            // Ultrawide (21:9): not in the title's mode list; the start's patches
-            // (`apps/larp` `hooks::output_size`) put the width in place of the 16:9
-            // mode of the same height.
-            c("3440x1440", size(3440, 1440)),
             c("2560x1080", size(2560, 1080)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -345,20 +341,20 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "Experimental radar placement on native ultrawide output. An indirect write or a mixed overlay update can occasionally stretch the HUD incorrectly.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
-        when: When::Now,
+        when: When::Start("HUD correction is fixed at startup"),
         env: Some("LARP_HUD_PLACEMENT"),
     },
     Setting {
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        about: "Experimental radar size at screen edges. An indirect write or a mixed overlay update can occasionally stretch the HUD incorrectly.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
-        when: When::Now,
+        when: When::Start("HUD correction is fixed at startup"),
         env: Some("LARP_HUD_SCALE"),
     },
     Setting {
@@ -654,3 +650,12 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+#[test]
+fn each_native_wide_mode_has_one_resolution_choice() {
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    for (w, h) in [(3440, 1440), (5120, 1440), (2560, 1080)] {
+        assert_eq!(setting.choices.iter().filter(|c| c.value == size(w, h)).count(), 1);
+    }
+}

@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter3,
@@ -84,7 +84,7 @@ fn compute_pipeline(
         |cached| {
             attempts.borrow_mut().push(cached.is_some());
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: ManuallyDrop::new(Some(root.clone())),
+                pRootSignature: ManuallyDrop::new(Some((**root).clone())),
                 CS: D3D12_SHADER_BYTECODE {
                     pShaderBytecode: code.as_ptr().cast(),
                     BytecodeLength: code.len(),
@@ -145,7 +145,7 @@ fn dispatch(
         )]);
         list.CopyBufferRegion(&readback, 0, output, 0, BYTES);
         list.Close().unwrap();
-        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.ExecuteCommandLists(crate::d3d12::borrow_slice(&[Some(list.cast().unwrap())]));
         queue.Signal(&fence, 1).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
         let registered = fence.SetEventOnCompletion(1, event);

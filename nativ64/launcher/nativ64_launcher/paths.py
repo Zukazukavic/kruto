@@ -41,6 +41,12 @@ def _xdg(env: dict, name: str, home: Path, fallback: str) -> Path:
     return Path(value) if value and os.path.isabs(value) else home / fallback
 
 
+def play_saves(env: dict, cwd: Path) -> Path:
+    """Match the runtime's write_dir, including relative paths in the child's cwd."""
+    data = env.get("XDG_DATA_HOME") or (Path(env["HOME"]) / ".local/share" if "HOME" in env else Path("."))
+    return cwd / data / "nativ64"
+
+
 @dataclass
 class Paths:
     home: Path

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -79,6 +80,7 @@ class TempHome(unittest.TestCase):
         """Separate XDG_* folders instead of the HOME defaults."""
         self.env.update({"XDG_STATE_HOME": str(self.root / "state"), "XDG_DATA_HOME": str(self.root / "data"),
                          "XDG_CONFIG_HOME": str(self.root / "config")})
+        self.enterContext(patch.dict(os.environ, self.env))
         self.paths = paths_mod.load(self.env)
 
     def fake_game(self) -> Path:

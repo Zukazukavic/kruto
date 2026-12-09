@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use windows::Win32::Graphics::Direct3D12::{
+use crate::d3d12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
     ID3D12Resource,
 };
@@ -265,7 +265,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
 
 /// A host list that recorded copy `id` of the colour without the interface
 /// is submitted (in submission order, before the present that follows it).
-pub(crate) fn submitted(id: u64) {
+pub(crate) fn submitted(id: u64, done: &mut crate::host::AfterUnlock) {
     if id == 0 {
         return;
     }
@@ -277,7 +277,7 @@ pub(crate) fn submitted(id: u64) {
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
         if submitted.len() >= 8 {
-            submitted.remove(0);
+            done.keep(submitted.remove(0));
         }
         submitted.push(copied);
     }
@@ -288,14 +288,14 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+pub(crate) fn presented(shown: &ID3D12Resource, done: &mut crate::host::AfterUnlock) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    for extra in submitted.extract_if(.., |c| c.target == shown_addr) { done.keep(extra.texture); }
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -321,4 +321,66 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires the D3D12 device and guest queue"]
+fn device_release_scope_submitted_copy_overflow() {
+    use crate::queue::split_tests::{PresentQueue, Target};
+    let _gpu = crate::gputest::gpu();
+    let q = PresentQueue::new();
+    let (probe, rx) = q.probe();
+    let mut probe = Some(probe);
+    for size in 1..=9 {
+        let t = Target::sized(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, size, 1);
+        let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        let texture = hudless_texture(crate::resource::host_resource(t.0).unwrap(), id).unwrap();
+        if let Some(probe) = probe.take() { assert!(crate::host::on_destroy(&texture, probe)); }
+        lock(&HUD_PENDING).push(Copied { id, target: 0, texture });
+        let list = crate::list::TestList::new();
+        crate::list::host_list(list.0).unwrap().mark_hudless(id);
+        list.close();
+        q.submit(&list);
+    }
+    let evicted = rx.try_recv();
+    lock(&HUD_SUBMITTED).clear();
+    assert_eq!(evicted.unwrap(), (true, true));
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires the D3D12 device and guest queue"]
+fn device_plain_present_discards_unused_hudless_copies_after_unlock() {
+    if crate::gputest::synchronous() { unused_release_probe(); }
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires late guest presentation"]
+fn device_plain_present_discards_unused_hudless_copies_after_unlock_late() {
+    assert!(crate::host::late());
+    unused_release_probe();
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+fn unused_release_probe() {
+    use crate::queue::split_tests::{PresentQueue, Target};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM as FORMAT;
+    let gpu = crate::gputest::gpu();
+    let screen = crate::host::chain::Offscreen::install(gpu.host, 1, 1, FORMAT);
+    let q = PresentQueue::new();
+    let t = Target::of(FORMAT);
+    let target = crate::resource::host_resource(t.0).unwrap();
+    let desc = unsafe { target.GetDesc() };
+    let probes = [0, 1].map(|id| {
+        let copy = crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+        let (probe, rx) = q.probe();
+        assert!(crate::host::on_destroy(&copy, probe));
+        lock(&HUD_SUBMITTED).push(Copied { id, target: target.as_raw() as usize, texture: copy });
+        rx
+    });
+    assert_eq!(q.present(&t), 0);
+    screen.uninstall(gpu.host);
+    assert_eq!(probes.map(|rx| rx.try_recv().unwrap()), [(true, true); 2]);
 }

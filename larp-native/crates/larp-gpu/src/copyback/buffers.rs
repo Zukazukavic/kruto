@@ -69,7 +69,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
@@ -202,6 +202,7 @@ fn release(block: Block) {
 
 /// A texture's buffer.
 pub(crate) struct Kept {
+    owner: crate::resource::Ticket,
     case: Case,
     buffer: ID3D12Resource,
     data: usize,
@@ -326,7 +327,9 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
 }
 
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
-    let this = resource as crate::object::This;
+    let owner = crate::resource::Ticket::at(resource).ok_or("not a live texture object")?;
+    let guard = owner.acquire().ok_or("texture object was released")?;
+    let this = guard.this();
     if !crate::resource::is_resource(this) {
         return Err("the texture's resource object is not one of the layer's");
     }
@@ -402,7 +405,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let block = Block::make(total).ok_or("no read-back buffer")?;
     let k = Arc::new(Kept {
-        case,
+        owner, case,
         buffer: block.buffer,
         data: block.data,
         size: block.size,
@@ -460,6 +463,57 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
+/// Add the recorded writer only to its own current readback. A later
+/// first-copy request for that destination is redundant only on a match.
+fn writer_copy<K, S>(work: &mut Vec<(Arc<K>, S)>, writer: crate::resource::Ticket, source: S,
+    live: Option<(crate::resource::Ticket, &Arc<K>)>) {
+    if let Some((current, k)) = live && writer == current
+        && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+    {
+        work.push((k.clone(), source));
+    }
+}
+
+fn append_first<K, S>(work: &mut Vec<(Arc<K>, S)>, mut first: Vec<(Arc<K>, S)>) {
+    first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+    add(FIRST_COPIES, first.len() as u64);
+    work.extend(first);
+}
+
+#[test]
+fn replay_at_reused_object_does_not_replace_first_copy() {
+    use crate::resource::Ticket;
+    let a = Ticket { address: 0x40, serial: 1 };
+    let b = Ticket { serial: 2, ..a };
+    let destination = Arc::new(std::cell::Cell::new(0));
+    let mut work = vec![];
+    writer_copy(&mut work, a, 17, Some((b, &destination)));
+    append_first(&mut work, vec![(destination.clone(), 42)]);
+    assert_eq!(work.len(), 1);
+    for (dst, src) in work { dst.set(src); }
+    assert_eq!(destination.get(), 42, "A wrote B's readback instead of B's first copy");
+}
+
+#[cfg(all(test, larp_linux_d3d12, not(feature = "linux-dxgi-forward")))]
+#[test]
+#[ignore = "requires the device"]
+fn device_repeat_uav_bind_preserves_replacement_first_copy() {
+    use crate::descriptor::{View, host::TextureSide};
+    let list = crate::gputest::gpu().host.new_list().unwrap();
+    crate::resource::with_reused_uav(
+        |a| TextureSide::of(&View::Unordered(a as usize, 0, None), false),
+        |b, selected| {
+            let replacement = crate::resource::host_copy(b).unwrap();
+            texture_buffer(b as usize, Case::ReadMap).unwrap(); // B's first copy pending
+            crate::draw::selected_uav(&list, b as usize, &selected);
+            let work = written(&[&list]);
+            assert_eq!(work.len(), 1);
+            assert!(Arc::ptr_eq(&work[0].1, &replacement), "A's selected write replaced B's first copy");
+        },
+    );
+    list.close();
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
@@ -472,20 +526,14 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         }
         for run in runs {
             for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
+                writer_copy(&mut work, resource, copy, kepts.by_resource.get(&resource.address).map(|k| (k.owner, k)));
             }
         }
         !kepts.first.is_empty()
     };
     if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        let first = std::mem::take(&mut kept_mut().first);
+        append_first(&mut work, first);
     }
     work
 }

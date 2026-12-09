@@ -112,7 +112,7 @@ fn gpu_finished(host: &Host, queue: &ID3D12CommandQueue, lists: &[Option<ID3D12C
     unsafe {
         let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
-        queue.ExecuteCommandLists(lists);
+        queue.ExecuteCommandLists(crate::d3d12::borrow_slice(lists));
         queue.Signal(&fence, 1).unwrap();
         fence.SetEventOnCompletion(1, event).unwrap();
         let result = WaitForSingleObject(event, 10_000);

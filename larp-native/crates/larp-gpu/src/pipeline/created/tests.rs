@@ -1,7 +1,3 @@
-use super::super::{
-    Bytecode, ComputeHead, GraphicsHead, PIPELINE_IIDS, create_compute, create_graphics, pipeline,
-    release,
-};
 use super::*;
 
 const CONTAINER_COUNT: usize = 128;
@@ -71,66 +67,55 @@ fn test_dirs_made_at_once_on_many_threads_are_all_different() {
     }
 }
 
-fn bytecode(container: &[u8]) -> Bytecode {
-    Bytecode {
-        code: container.as_ptr(),
-        size: container.len(),
+// Use the catalog side of pipeline creation. These are hashable containers,
+// not programs; neither registration nor saving needs a host pipeline.
+fn register<const N: usize>(
+    noted: &Mutex<Option<Noted>>,
+    stages: [(&'static str, &[u8]); N],
+) -> [Arc<Shader>; N] {
+    let shaders = stages.map(|(stage, bytes)| super::super::shader(stage, bytes));
+    let mut record = Record::new(false);
+    for shader in &shaders {
+        record.shader(shader);
     }
-}
-
-fn register_compute(container: &[u8]) -> Arc<Shader> {
-    let desc = ComputeHead {
-        root: std::ptr::null(),
-        stage: bytecode(container),
-    };
-    let mut out = std::ptr::null();
-    assert_eq!(
-        create_compute(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
-        crate::object::S_OK
-    );
-    assert!(!out.is_null());
-    let shader = Arc::clone(&pipeline(out).shaders[0]);
-    assert_eq!(release(out), 0);
-    assert!(
-        &*shader.container == container,
-        "registered bytes differ from input"
-    );
-    shader
-}
-
-fn register_graphics(vertex: &[u8], pixel: &[u8]) -> Vec<Arc<Shader>> {
-    let desc = GraphicsHead {
-        root: std::ptr::null(),
-        stages: [vertex, pixel, &[], &[], &[]].map(bytecode),
-    };
-    let mut out = std::ptr::null();
-    assert_eq!(
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
-        crate::object::S_OK
-    );
-    assert!(!out.is_null());
-    let shaders = pipeline(out).shaders.clone();
-    assert_eq!(release(out), 0);
+    let key = recipe_key(&shaders);
+    noted.lock().unwrap().get_or_insert_with(Noted::default).note(&key, &record, &shaders);
     shaders
 }
 
-fn register_batch() -> Vec<Arc<Shader>> {
+fn recipe_key(shaders: &[Arc<Shader>]) -> String {
+    super::super::make::key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), None)
+}
+
+fn register_batch(noted: &Mutex<Option<Noted>>) -> Vec<Arc<Shader>> {
     let mut container = vec![0; CONTAINER_SIZE];
     (0..CONTAINER_COUNT)
         .map(|index| {
             container[..4].copy_from_slice(&(index as u32).to_le_bytes());
-            register_compute(&container)
+            let [shader] = register(noted, [("compute", &container)]);
+            assert!(&*shader.container == container, "registered bytes differ from input");
+            shader
         })
         .collect()
+}
+
+fn catalog_only(shaders: &[Arc<Shader>]) {
+    assert!(
+        !super::super::make::has_host_pipeline(&recipe_key(shaders)),
+        "synthetic recipe reached host pipeline compilation"
+    );
 }
 
 #[test]
 fn catalog_shares_registered_shader_payloads() {
     let dir = TestDir::new();
-    super::super::blobs::use_pipeline_cache(dir.0.clone());
-    let live = register_batch();
+    let noted = Mutex::new(None);
+    let live = register_batch(&noted);
+    for shader in &live {
+        catalog_only(std::slice::from_ref(shader));
+    }
     let copied_bytes = {
-        let queue = NOTED.lock().unwrap();
+        let queue = noted.lock().unwrap();
         let pending = &queue.as_ref().unwrap().fresh_shaders;
         assert_eq!(pending.len(), CONTAINER_COUNT);
         pending
@@ -148,7 +133,10 @@ fn catalog_shares_registered_shader_payloads() {
 
     let capacity = buffered_writer(std::io::sink()).capacity();
     assert!(capacity <= 1024 * 1024);
-    assert_eq!(save().unwrap().unwrap(), (CONTAINER_COUNT, CONTAINER_COUNT));
+    assert_eq!(
+        save_to(&dir.0, &mut None, &noted, append_shaders).unwrap().unwrap(),
+        (CONTAINER_COUNT, CONTAINER_COUNT)
+    );
     let shaders_path = dir.0.join(SHADERS_FILE);
     let recipes_path = dir.0.join(FILE);
     let mut disk = None;
@@ -185,9 +173,9 @@ fn catalog_shares_registered_shader_payloads() {
         );
 
         // Simulate the next process, whose noted keys and disk index are empty.
-        *NOTED.lock().unwrap() = None;
-        let _ = register_batch();
-        let (added, total) = save_to(&dir.0, &mut disk, &NOTED, |_, _, _| {
+        *noted.lock().unwrap() = None;
+        let _ = register_batch(&noted);
+        let (added, total) = save_to(&dir.0, &mut disk, &noted, |_, _, _| {
             panic!("warm save opened the shader store for appending")
         })
         .unwrap()
@@ -208,16 +196,18 @@ fn catalog_shares_registered_shader_payloads() {
     let [first, second] = std::thread::scope(|scope| {
         let create = |pixel: &[u8]| {
             barrier.wait();
-            register_graphics(b"shader catalog shared vertex", pixel)
+            register(&noted, [("vertex", b"shader catalog shared vertex"), ("pixel", pixel)])
         };
         let first = scope.spawn(move || create(b"shader catalog first pixel"));
         let second = scope.spawn(move || create(b"shader catalog second pixel"));
         [first.join().unwrap(), second.join().unwrap()]
     });
+    catalog_only(&first);
+    catalog_only(&second);
     assert!(Arc::ptr_eq(&first[0], &second[0]));
     assert_ne!(first[1].hash, second[1].hash);
     assert_eq!(
-        save_to(&dir.0, &mut disk, &NOTED, append_shaders)
+        save_to(&dir.0, &mut disk, &noted, append_shaders)
             .unwrap()
             .unwrap(),
         (2, CONTAINER_COUNT + 2)

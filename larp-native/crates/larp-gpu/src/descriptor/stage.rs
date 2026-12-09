@@ -125,7 +125,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::A
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
@@ -246,6 +246,8 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 /// slot is made null, given back and its resource let go when its kept view
 /// loses its last lookup, retirement or recording reference.
 pub(crate) struct Staged {
+    extent: Option<Arc<crate::pieces::Extent>>,
+    pin: Option<crate::lifetime::backing::ImageOwner>,
     heap: &'static Heap,
     slot: u32,
     /// The slot's index in its heap.
@@ -267,17 +269,21 @@ unsafe impl Sync for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        if crate::buffer_trace::enabled() && let Some(r) = &self.resource {
+            crate::buffer_trace::slot(r, "slot-return", cpu(self.heap, self.slot), self.index, 0);
+        }
         give_back(self.heap, std::iter::once((self.slot, self.null)), super::host::NULLED_STAGED);
         // A running submission may still read it.
+        drop(self.pin.take());
         if let Some(resource) = self.resource.take() {
-            crate::host::retire_release(0, resource);
+            crate::host::retire_release(release_bytes(Some(&resource)), (resource, self.extent.take()));
         }
     }
 }
 
 /// Gives `slots` (staging slots, each with the null of the view made there)
 /// back to the region's free slots, each made null first unless
-/// `LARP_NULL_RETURNED_SLOTS=0` or it holds that null already (counted, once
+/// it holds that null already (counted, once
 /// for them all, under `counter` of `super::host::NULLED_RETURNED`).
 ///
 /// A slot given back still showed its view, and its host resource is let
@@ -287,8 +293,9 @@ impl Drop for Staged {
 /// list that could name it has ended, and no other taker has it until it
 /// is in the free list.
 fn give_back(heap: &Heap, slots: impl Iterator<Item = (u32, super::host::NullShape)> + Clone, counter: usize) {
-    let nulled = returned(&heap.free, slots, super::host::null_returned_slots(), |slot, null| {
+    let nulled = returned(&heap.free, slots, |slot, null| {
         null.write(cpu(heap, slot));
+        if crate::lifetime::enabled() { crate::lifetime::slot(heap.cpu - heap.base as usize * heap.step, heap.base + slot, None); }
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
     });
     if nulled > 0 {
@@ -303,15 +310,12 @@ fn give_back(heap: &Heap, slots: impl Iterator<Item = (u32, super::host::NullSha
 fn returned(
     free: &Mutex<Vec<u32>>,
     slots: impl Iterator<Item = (u32, super::host::NullShape)> + Clone,
-    null: bool,
     mut write: impl FnMut(u32, super::host::NullShape),
 ) -> u64 {
     let mut written = 0;
-    if null {
-        for (slot, shape) in slots.clone().filter(|(_, shape)| shape.to_write()) {
-            write(slot, shape);
-            written += 1;
-        }
+    for (slot, shape) in slots.clone().filter(|(_, shape)| shape.to_write()) {
+        write(slot, shape);
+        written += 1;
     }
     let mut slots = slots.map(|(slot, _)| slot).peekable();
     if slots.peek().is_some() {
@@ -425,6 +429,8 @@ impl Drop for FrameSet {
 
 /// A view of per-frame memory in a slot of a set ([`FrameSet`]).
 pub(crate) struct Framed {
+    _extent: Option<Arc<crate::pieces::Extent>>,
+    pin: Option<crate::lifetime::backing::ImageOwner>,
     heap: &'static Heap,
     resource: Option<Arc<ID3D12Resource>>,
     view: View,
@@ -446,6 +452,9 @@ pub(crate) struct Framed {
 
 impl Drop for Framed {
     fn drop(&mut self) {
+        if crate::buffer_trace::enabled() && let Some(r) = &self.resource {
+            crate::buffer_trace::slot(r, "slot-return", cpu(self.heap, self.slot), self.index, 0);
+        }
         self.heap.framed[self.slot as usize].store(std::ptr::null_mut(), Relaxed);
         give_back(self.heap, std::iter::once((self.slot, self.null)), super::host::NULLED_FRAMED);
         SETS[3].fetch_add(1, Relaxed);
@@ -508,14 +517,35 @@ enum Ended {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
-        let SetInner { resources, framed } = std::mem::take(inner);
-        SETS[2].fetch_add(1, Relaxed);
-        drop(framed); // individual slots may still belong to closed recordings
-        if !resources.is_empty() {
-            crate::host::retire_release(0, resources);
+// A release message accounts a single possible final drop, not a container.
+// This charge is conservative for shared resources (each queued edge can be last).
+fn release_bytes(resource: Option<&ID3D12Resource>) -> usize {
+    let Some(r) = resource else { return 0 };
+    if let Some(b) = crate::lifetime::backing::get(r) { return b.bytes as usize; }
+    // SAFETY: a live resource, kept by the leaf whose release is being queued.
+    let desc = unsafe { r.GetDesc() };
+    if desc.Dimension == crate::d3d12::D3D12_RESOURCE_DIMENSION_BUFFER {
+        return desc.Width.next_multiple_of(64 << 10) as usize;
+    }
+    let host = crate::host::host().expect("reachable staged descriptor without its device");
+    // SAFETY: the resource's own description on its creating device.
+    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes as usize }
+}
+
+enum Leaf { Kept(Arc<Kept>), Frame(Arc<Framed>), Resource(Arc<ID3D12Resource>) }
+
+impl Ended {
+    fn units(&self) -> usize {
+        match self { Self::Kept(_) => 1, Self::Set(s) => s.resources.len() + s.framed.len() }
+    }
+    fn split(self, mut visit: impl FnMut(Leaf)) {
+        match self {
+            Self::Kept(k) => visit(Leaf::Kept(k)),
+            Self::Set(SetInner { resources, framed }) => {
+                SETS[2].fetch_add(1, Relaxed);
+                for f in framed { visit(Leaf::Frame(f)); }
+                for r in resources { visit(Leaf::Resource(r)); }
+            }
         }
     }
 }
@@ -566,10 +596,14 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
-        crate::host::reap_now(0, ready);
-    } else {
-        drop(ready);
+    let reap = ready.iter().map(Ended::units).sum::<usize>() >= REAPED_FROM;
+    for e in ready {
+        e.split(|leaf| match leaf {
+            Leaf::Kept(k) if reap => crate::host::reap_now(release_bytes(k.staged.resource.as_ref()), k),
+            Leaf::Frame(f) if reap => crate::host::reap_now(release_bytes(f.resource.as_deref()), f),
+            Leaf::Resource(r) => crate::host::retire_release(release_bytes(Some(&r)), r),
+            _ => (), // Small sets return slots immediately if no recording holds them.
+        });
     }
 }
 
@@ -606,16 +640,18 @@ impl Live {
 
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
-        if self.0 == 0 {
-            return;
-        }
+        let_go(self.take_ready());
+    }
+
+    fn take_ready(&mut self) -> Vec<Ended> {
+        if self.0 == 0 { return Vec::new(); }
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             order.live.remove(&self.0);
             order.ready()
         };
         self.0 = 0;
-        let_go(ready);
+        ready
     }
 }
 
@@ -637,8 +673,15 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    drop(changed_holding_sets(start, end));
+}
+
+/// The invalidation itself is ordered by the caller's address-table lock.
+/// A concurrent rotation can make an upgraded set its last strong owner.
+#[must_use]
+pub(crate) fn changed_holding_sets(start: u64, end: u64) -> Vec<Arc<FrameSet>> {
     if end <= start {
-        return;
+        return Vec::new();
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -703,12 +746,14 @@ pub(crate) fn changed(start: u64, end: u64) {
     // in the log, [`FrameSet::add`].)
     if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
         count(N::PastFrames);
-        return;
+        return Vec::new();
     }
-    let Some(heap) = heap() else { return };
+    let Some(heap) = heap() else { return Vec::new() };
     let sets: Vec<Arc<FrameSet>> =
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
+    #[cfg(test)]
+    if let Some(rotate) = replay_pool::AFTER_UPGRADE.take() { rotate(); }
+    for set in &sets {
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.framed.len() as u64);
         for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
@@ -718,6 +763,7 @@ pub(crate) fn changed(start: u64, end: u64) {
             }
         }
     }
+    sets
 }
 
 /// How often a record's staged slot as [`quick`] gives it, or as [`take`]
@@ -1328,25 +1374,35 @@ fn live_ref<'a, T>(p: *const T) -> &'a T {
 /// invalidates lookups but no longer returns a leased Framed slot.
 #[allow(dead_code)] // the references are held for their destructors
 pub(crate) enum Lease {
-    Kept(Arc<Kept>),
-    Framed(Arc<Framed>),
+    Kept(Option<crate::lifetime::backing::Pin>, Arc<Kept>),
+    Framed(Option<crate::lifetime::backing::Pin>, Arc<Framed>),
 }
 
 impl Taken {
     /// Promote the borrowed answer before the recording's read epoch ends.
-    pub(crate) fn lease(&self, live: &Live) -> Lease {
+    pub(crate) fn lease(&self, live: &Live, recording: u64) -> Lease {
         assert_ne!(live.serial(), 0);
+        if crate::lifetime::enabled() || crate::buffer_trace::enabled() {
+            let (heap, resource) = match self.shows {
+                Shows::Kept(p) => { let s = &live_ref(p).staged; (s.heap, s.resource.as_ref()) },
+                Shows::Framed(p) => { let f = live_ref(p); (f.heap, f.resource.as_deref()) },
+            };
+            if let Some(t) = resource {
+                crate::buffer_trace::slot(t, "lease", cpu(heap, self.index() - heap.base), self.index(), recording);
+                crate::lifetime::slot_lease(t, recording, heap.cpu - heap.base as usize * heap.step, self.index());
+            }
+        }
         // SAFETY: both pointers come from Arc::as_ptr. The active bind's
         // epoch prevents retire() from dropping the lookup's strong owner.
         unsafe {
             match self.shows {
                 Shows::Kept(p) => {
                     Arc::increment_strong_count(p);
-                    Lease::Kept(Arc::from_raw(p))
+                    Lease::Kept((*p).staged.pin.as_ref().map(|pin| pin.also(crate::lifetime::backing::Owner::Recording)), Arc::from_raw(p))
                 }
                 Shows::Framed(p) => {
                     Arc::increment_strong_count(p);
-                    Lease::Framed(Arc::from_raw(p))
+                    Lease::Framed((*p).pin.as_ref().map(|pin| pin.also(crate::lifetime::backing::Owner::Recording)), Arc::from_raw(p))
                 }
             }
         }
@@ -1373,6 +1429,13 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).staged.index,
             Shows::Framed(f) => live_ref(*f).index,
+        }
+    }
+
+    pub(crate) fn bound_resource(&self) -> Option<&ID3D12Resource> {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).staged.resource.as_ref(),
+            Shows::Framed(f) => live_ref(*f).resource.as_deref(),
         }
     }
 
@@ -1850,14 +1913,14 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
     // With the null of what was written there, made null as it goes back.
-    let (resource, returned) = match super::host::make_view(&view, at) {
-        Some((resource, shift, returned)) => {
+    let (resource, returned, extent) = match super::host::make_view(&view, at) {
+        Some((resource, shift, returned, extent)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            (resource, returned)
+            (resource, returned, extent)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
@@ -1865,7 +1928,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             let returned = super::host::NullShape::of(&view);
             returned.write(at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            (None, returned.already())
+            (None, returned.already(), None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1918,7 +1981,10 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    if crate::lifetime::enabled() { crate::lifetime::slot(heap.cpu - heap.base as usize * heap.step, heap.base + slot, resource.as_ref()); }
     let staged = Staged {
+        extent: extent,
+        pin: resource.as_ref().and_then(|r| crate::lifetime::backing::ImageOwner::known(r, crate::lifetime::backing::Owner::Stage)),
         heap,
         slot,
         index: heap.base + slot,
@@ -2098,7 +2164,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift, null)) = super::host::make_view(&view, cpu(heap, slot)) else {
+        let Some((resource, shift, null, extent)) = super::host::make_view(&view, cpu(heap, slot)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(StageMiss::Refused(view));
@@ -2117,7 +2183,10 @@ impl Mine {
         let resolved = super::host::buffer_copy_by(&view)
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
+        if crate::lifetime::enabled() { crate::lifetime::slot(heap.cpu - heap.base as usize * heap.step, heap.base + slot, resource.as_ref()); }
         let framed = Framed {
+            _extent: extent,
+            pin: resource.as_ref().and_then(|r| crate::lifetime::backing::ImageOwner::known(r, crate::lifetime::backing::Owner::Frame)),
             heap,
             resource: None,
             null,
@@ -2240,23 +2309,37 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
-/// the sets of threads that make views no more. Called before a submission
-/// starts, by the thread that submits.
-pub(crate) fn sweep() {
-    sweep_with(0);
+/// Release-only work unlinked by a submit-time sweep. No slot remains
+/// discoverable just because its last owner is waiting for queue unlock.
+#[derive(Default)]
+pub(crate) struct Swept(Vec<Ended>);
+impl Drop for Swept {
+    fn drop(&mut self) { let_go(std::mem::take(&mut self.0)); }
 }
 
-/// [`sweep`], with `extra` more idle frames asked of a view before it is
-/// let go: the margin for a sweep made while flights are in the air.
-pub(crate) fn sweep_with(extra: u64) {
+/// Every SWEEP_FRAMES, with an extra idle margin if flights are in the air.
+pub(crate) fn sweep_with(extra: u64, swept: &mut Swept) {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
+    #[cfg(test)]
+    if let Some(seed) = replay_pool::AT_SWEEP.take() {
+        seed();
+        sweep_idle(frame, extra, swept);
+        assert!(swept.0.iter().map(Ended::units).sum::<usize>() < REAPED_FROM);
+        return;
+    }
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    sweep_idle(frame, extra, swept);
+}
+
+fn sweep_idle(frame: u64, extra: u64, swept: &mut Swept) {
+    // Invalidation (including FrameSet::drop) proceeds normally. A short
+    // read epoch collects ready owners without running let_go inside sweep.
+    let mut epoch = Live::default();
+    epoch.begin();
     let now = frame + 1;
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
@@ -2323,6 +2406,7 @@ pub(crate) fn sweep_with(extra: u64) {
             mine.next_set(frame);
         }
     }
+    swept.0.extend(epoch.take_ready());
 }
 
 /// What [`carry`] made of a placed buffer view named whole in its record,
@@ -2732,7 +2816,7 @@ mod tests {
         let free = Mutex::new(vec![1]);
         let mut written = Vec::new();
         let shapes = [(7, NullShape::RAW_BUFFER), (9, NullShape::UNKNOWN), (8, NullShape::RAW_UNORDERED_BUFFER)];
-        let n = returned(&free, shapes.into_iter(), true, |slot, shape| {
+        let n = returned(&free, shapes.into_iter(), |slot, shape| {
             assert!(!free.lock().unwrap().contains(&slot), "slot {slot} made null after it was free");
             written.push((slot, shape));
         });
@@ -2748,20 +2832,10 @@ mod tests {
         let free = Mutex::new(Vec::new());
         let shapes = [(3, NullShape::RAW_BUFFER.already()), (4, NullShape::RAW_BUFFER), (5, NullShape::CLEAN)];
         let mut written = Vec::new();
-        let n = returned(&free, shapes.into_iter(), true, |slot, _| written.push(slot));
+        let n = returned(&free, shapes.into_iter(), |slot, _| written.push(slot));
         assert_eq!((written, n), (vec![4], 1));
         assert_eq!(*free.lock().unwrap(), [3, 4, 5]);
     }
 
-    /// `LARP_NULL_RETURNED_SLOTS=0`: the slots go back as before, with
-    /// their views in them.
-    #[test]
-    fn with_the_switch_off_slots_go_back_unwritten() {
-        let free = Mutex::new(Vec::new());
-        let n = returned(&free, [(3, NullShape::UNKNOWN), (4, NullShape::RAW_BUFFER)].into_iter(), false, |slot, _| {
-            panic!("slot {slot} written with the switch off")
-        });
-        assert_eq!(n, 0);
-        assert_eq!(*free.lock().unwrap(), [3, 4]);
-    }
+
 }

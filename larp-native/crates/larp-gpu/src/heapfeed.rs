@@ -54,7 +54,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use crate::d3d12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
@@ -1658,6 +1658,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
+            _extent: None,
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
@@ -1671,7 +1672,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            crate::host::retire_at(number, q.buffer);
         }
     }
 }

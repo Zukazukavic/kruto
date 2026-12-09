@@ -52,7 +52,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -194,6 +194,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
+    crate::buffer_trace::heap(&heap, "pool");
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::host::name(&heap, || "a heap of placed buffers".into());
@@ -271,6 +272,7 @@ struct Piece {
     pool: crate::hostmem::Pool,
     kind: Kind,
     heap: usize,
+    trace_id: u64,
     at: u64,
     len: u64,
 }
@@ -316,6 +318,9 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
+            if piece.trace_id != 0 {
+                crate::buffer_trace::emit(format_args!("op=return id={} reason=pool-destructor", piece.trace_id));
+            }
             give(piece.kind as usize, piece.heap, piece.at, piece.len);
         }
         left
@@ -367,12 +372,16 @@ pub(crate) fn buffer(
         });
         return None;
     };
+    if crate::buffer_trace::enabled() {
+        crate::buffer_trace::resource(&buffer, "pool-placement", &format!("{pool:?}"), Some((&heap, at)), size, len);
+    }
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
         refs: AtomicU32::new(1),
         pool,
         kind,
         heap: number,
+        trace_id: if crate::buffer_trace::enabled() { crate::buffer_trace::id(&buffer) } else { 0 },
         at,
         len,
     }));

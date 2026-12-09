@@ -10,6 +10,13 @@
 #[allow(clippy::module_inception)]
 mod hooks;
 mod upscaler;
+pub(crate) mod ultrawide;
+mod mousehook;
+mod menuhook;
+mod mapmouse;
+mod checked_ui;
+mod prompts;
+mod promptfont;
 pub mod copyback;
 pub mod heap_events;
 pub mod mips;
@@ -36,27 +43,40 @@ fn table_key() -> &'static str {
 }
 
 /// Places larp's hook sets in the image at `base`, in larp's order, with one line per set.
-/// Call inside [`loader::with_patcher`] for that image, before any title code runs. `check`
-/// is the build check of the image (`glue::check_build`): on an error nothing is placed. Left
-/// out: subrender (seam spec 2.2) and the sets
-/// the earlier integration has its own of (prompts, dualsense, mousehook, ultrawide). A fatal set
-/// that is not placed ends the process with its message, as larp's start does.
-pub(crate) fn install(base: usize, check: Result<(), String>, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool) {
+/// Native output must be committed before any upscaler can prepare a device.
+pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool) {
+    let resolution = hle::settings::load_for_image(settings_file(), check.is_ok());
+    let wide = resolution.filter(|&s| ultrawide::supports(s));
     if let Err(why) = check {
+        if wide.is_some() { fatal("native_output", Err(why.clone())); }
         eprintln!("nativ64-larp: {why}: no hook set is placed");
+        skipped("mousehook", &why);
+        skipped("menu_focus", &why);
+        skipped("map_input", &why);
+        skipped("prompts", &why);
         return;
     }
-    let hash = table_key();
-    hle::settings::load(settings_file());
-    loader::take_tally();
+    let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
+    if let Some(size) = wide {
+        match ultrawide::install(p, size, series_s, range_source_matches) {
+            Ok(n) => {
+                hle::settings::apply_native_radar();
+                eprintln!("nativ64-larp: hook set native_output: placed (0 detours, 0 replaced, {n} patches), native SDR {}x{}, legacy UI 3840x2160", size.0, size.1);
+            }
+            Err(why) => fatal("native_output", Err(why)),
+        }
+    }
+    let base = p.base() as usize;
+    loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
+}
 
-    match hle::settings::requested_resolution() {
+fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool, resolution: Option<(u32, u32)>, series_s: bool) {
+    let hash = table_key();
+    loader::take_tally();
+    match resolution {
+        Some(res) if ultrawide::supports(res) => {},
         None => skipped("ui_pool_for_resolution", "the settings ask for no output size"),
         Some(res) => {
-            // The run's model (`NATIV64_CONSOLE_MODE`), not larp-gpu's: larp-gpu is told it only
-            // before the first device (`d3d12::setup`), after the image is loaded, and answers
-            // Series X until then.
-            let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
             ui_pool_for_resolution(hash, base, series_s, res);
             done("ui_pool_for_resolution", Ok(""), "the output size is the console's own");
         }
@@ -97,8 +117,10 @@ pub(crate) fn install(base: usize, check: Result<(), String>, range_source_match
     upscaler::install(hash, base, check_only);
     view_pool_free(hash, base);
     done("view_pool_free", Ok(""), QUIET);
-    output_size(base);
-    done("output_size", Ok(""), "the output size is the console's 3840x2160, or none is asked");
+    if !resolution.is_some_and(ultrawide::supports) {
+        output_size(base);
+        done("output_size", Ok(""), "the output size is the console's 3840x2160, or none is asked");
+    }
     stream_band_choice(hash, base);
     done("stream_band_choice", Ok(""), QUIET);
     settings(hash, base);
@@ -134,7 +156,39 @@ pub(crate) fn install(base: usize, check: Result<(), String>, range_source_match
     done("video_planes", Ok(""), QUIET);
     heap_events::heap_events(hash, base);
     done("heap_events", Ok(""), QUIET);
+    match input_gate(hle::settings::mouse_requested(), range_source_matches, std::env::var("NATIV64_KBM").as_deref() != Ok("0")) {
+        Err(why) => {
+            skipped("mousehook", why);
+            skipped("menu_focus", why);
+            skipped("map_input", why);
+        }
+        Ok(()) => {
+            let camera = mousehook::install(base);
+            let ready = camera.is_ok();
+            done("mousehook", camera, QUIET);
+            if ready {
+                done("menu_focus", menuhook::install(base), QUIET);
+                done("map_input", mapmouse::install(base), QUIET);
+            } else {
+                skipped("menu_focus", "camera hook refused");
+                skipped("map_input", "camera hook refused");
+            }
+        }
+    }
+    match input_gate(std::env::var("LARP_PROMPTS").as_deref() == Ok("keys"), range_source_matches, true) {
+        Err(why) => skipped("prompts", why),
+        Ok(()) => done("prompts", prompts::install(base, hash), QUIET),
+    }
     RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+// Called only after check_build accepts the mapped image. A request by itself never
+// redirects input: the installer must first verify and change its own site.
+fn input_gate(requested: bool, reviewed: bool, allowed: bool) -> Result<(), &'static str> {
+    if !requested { return Err("not requested"); }
+    if !allowed { return Err("NATIV64_KBM=0"); }
+    if !reviewed { return Err("source PE SHA-256 does not match 1.0.2.1"); }
+    Ok(())
 }
 
 fn world_lod_rva(hash: &str, exact_source: bool) -> Option<usize> {

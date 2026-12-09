@@ -1,9 +1,9 @@
-//! Rumble on the host pad through the kernel's force feedback (`NATIV64_RUMBLE=1`; off unless
-//! set, and never with `NATIV64_PAD=off`).
+//! Rumble on the selected host pad (`NATIV64_RUMBLE=1`; off unless set,
+//! and never with `NATIV64_PAD=off`). SDL drives the motors of pads it opens.
 //!
 //! The title's `SetRumbleState` levels (low frequency, the heavy left motor; high frequency, the
-//! light right one) become one `FF_RUMBLE` effect on the event node of the pad js0 is
-//! (`/sys/class/input/js0/device/event*`): uploaded with `EVIOCSFF`, played and stopped with
+//! light right one) become one `FF_RUMBLE` effect on the selected kernel pad's event node
+//! when using joydev or evdev: uploaded with `EVIOCSFF`, played and stopped with
 //! `EV_FF` events, its length the longest there is (65 s) and played again every
 //! [`REPLAY`] while the levels stay up. Any pad whose driver offers `FF_RUMBLE` takes it: Xbox
 //! pads (`xpad`), Sony's (`hid-playstation`, `hid-sony`), and Steam's virtual pad, which hands
@@ -19,7 +19,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::{Condvar, LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// `EVIOCSFF`: `_IOW('E', 0x80, struct ff_effect)`.
@@ -88,16 +88,71 @@ pub(super) fn magnitude(level: f32) -> u16 {
     }
 }
 
-/// The event node of the pad `/dev/input/js0` is, from sysfs.
-fn event_node_of_js0() -> io::Result<std::path::PathBuf> {
-    let dir = std::fs::read_dir("/sys/class/input/js0/device")?;
-    let mut events: Vec<String> = dir
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.starts_with("event") && n[5..].parse::<u32>().is_ok())
-        .collect();
-    events.sort();
-    let first = events.into_iter().next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "js0 has no event node"))?;
-    Ok(std::path::Path::new("/dev/input").join(first))
+/// inputN is shared by joydev and evdev siblings. Record the identity at
+/// selection, not when the first motor request opens the reusable eventN.
+#[derive(Debug, PartialEq)]
+pub(super) struct Identity {
+    parent: std::path::PathBuf,
+    id: [u16; 4],
+    phys: Vec<u8>,
+}
+impl Identity {
+    pub fn selected(parent: &std::path::Path) -> Option<Self> {
+        let id = |field| {
+            u16::from_str_radix(
+                std::fs::read_to_string(parent.join("id").join(field))
+                    .ok()?
+                    .trim(),
+                16,
+            )
+            .ok()
+        };
+        let mut phys = std::fs::read(parent.join("phys")).ok()?;
+        if phys.last() == Some(&b'\n') {
+            phys.pop();
+        }
+        Some(Self {
+            parent: parent.canonicalize().ok()?,
+            id: [
+                id("bustype")?,
+                id("vendor")?,
+                id("product")?,
+                id("version")?,
+            ],
+            phys,
+        })
+    }
+    fn verify(
+        &self,
+        parent: Option<&std::path::Path>,
+        id: [u16; 4],
+        phys: &[u8],
+    ) -> io::Result<()> {
+        if parent == Some(self.parent.as_path()) && self.id == id && self.phys == phys {
+            Ok(())
+        } else {
+            Err(io::Error::other("selected input device changed"))
+        }
+    }
+    fn verify_file(&self, file: &File) -> io::Result<()> {
+        let fd = file.as_raw_fd();
+        let mut id = [0u16; 4];
+        let mut phys = [0u8; 256];
+        // EVIOCGID and EVIOCGPHYS, on the same descriptor that will receive EVIOCSFF.
+        if unsafe { libc::ioctl(fd, 0x80084502, id.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = unsafe { libc::ioctl(fd, 0x81004507, phys.as_mut_ptr()) };
+        // A virtual device need not have a physical address (ENOENT).
+        if n < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+            return Err(io::Error::last_os_error());
+        }
+        self.verify(
+            super::playstation::sys_device(&file.metadata()?).as_deref(),
+            id,
+            phys.split(|&b| b == 0).next().unwrap(),
+        )
+    }
 }
 
 /// An event node with force feedback, and our effect on it.
@@ -109,21 +164,24 @@ struct Node {
 }
 
 impl Node {
-    fn open() -> io::Result<Node> {
-        let path = event_node_of_js0()?;
+    fn open(path: std::path::PathBuf, selected: &Identity) -> io::Result<Node> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(&path)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        selected.verify_file(&file)?;
         let mut bits = [0u8; 16];
         // SAFETY: the kernel writes at most the 16 bytes the request encodes.
         if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGBIT_FF as _, bits.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
         if bits[usize::from(FF_RUMBLE / 8)] & (1 << (FF_RUMBLE % 8)) == 0 {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, format!("{} has no FF_RUMBLE", path.display())));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{} has no FF_RUMBLE", path.display()),
+            ));
         }
         Ok(Node { file, path, id: -1 })
     }
@@ -146,14 +204,7 @@ impl Node {
     }
 }
 
-/// The levels the title asked for last, and whether the thread has them.
-struct Wanted {
-    levels: (u16, u16),
-    fresh: bool,
-}
-
-static WANTED: Mutex<Wanted> = Mutex::new(Wanted { levels: (0, 0), fresh: false });
-static CHANGED: Condvar = Condvar::new();
+static WANTED: Mutex<(u16, u16)> = Mutex::new((0, 0));
 
 /// Whether rumble is on: `NATIV64_RUMBLE=1`, and the host pad is read.
 pub(super) fn enabled(rumble: Option<&str>, pad_read: bool) -> bool {
@@ -161,90 +212,102 @@ pub(super) fn enabled(rumble: Option<&str>, pad_read: bool) -> bool {
 }
 
 static ON: LazyLock<bool> = LazyLock::new(|| {
-    let on = enabled(std::env::var("NATIV64_RUMBLE").ok().as_deref(), super::host_pad_wanted(std::env::var("NATIV64_PAD").ok().as_deref()));
-    if on {
-        match std::thread::Builder::new().name("nativ64-rumble".into()).spawn(run) {
-            Ok(_) => eprintln!("nativ64: rumble on: the title's motor levels go to js0's event node (NATIV64_RUMBLE=1)"),
-            Err(e) => {
-                eprintln!("nativ64: rumble: no thread ({e}): off");
-                return false;
-            }
-        }
-    }
-    on
+    enabled(
+        std::env::var("NATIV64_RUMBLE").ok().as_deref(),
+        super::host_pad_wanted(std::env::var("NATIV64_PAD").ok().as_deref()),
+    )
 });
 
-/// The title's motor levels (0 to 1): handed to the rumble thread, at once.
 pub(super) fn set(low: f32, high: f32) {
-    if !*ON {
-        return;
-    }
-    let mut w = WANTED.lock().unwrap_or_else(|e| e.into_inner());
-    let levels = (magnitude(low), magnitude(high));
-    if levels != w.levels || !w.fresh {
-        w.levels = levels;
-        w.fresh = true;
-        CHANGED.notify_one();
+    if *ON {
+        let request = (magnitude(low), magnitude(high));
+        let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if *wanted != request {
+            *wanted = request;
+            super::host::wake();
+        }
     }
 }
 
-/// The rumble thread: sets the newest levels on the node, opening it when needed.
-fn run() {
-    let mut node: Option<Node> = None;
-    let mut retry_at: Option<Instant> = None;
-    let mut applied = (0u16, 0u16);
-    let mut played = Instant::now();
-    let mut said = false;
-    loop {
-        let wanted = {
-            let mut w = WANTED.lock().unwrap_or_else(|e| e.into_inner());
-            while !w.fresh {
-                let (g, timeout) = CHANGED.wait_timeout(w, REPLAY).unwrap_or_else(|e| e.into_inner());
-                w = g;
-                if timeout.timed_out() {
-                    break;
-                }
-            }
-            w.fresh = false;
-            w.levels
-        };
-        let replay = wanted != (0, 0) && played.elapsed() >= REPLAY;
-        if wanted == applied && !replay {
-            continue;
+#[derive(Default)]
+pub(super) struct Output {
+    node: Option<Node>,
+    retry_at: Option<Instant>,
+    applied: (u16, u16),
+    played: Option<Instant>,
+    said: bool,
+    generation: u64,
+}
+impl Output {
+    pub fn update(&mut self, host: &super::host::Host) {
+        if !*ON {
+            return;
         }
-        if node.is_none() && wanted != (0, 0) && retry_at.is_none_or(|t| Instant::now() >= t) {
-            match Node::open() {
+        let wanted = *WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation != host.generation() {
+            *self = Self {
+                generation: host.generation(),
+                ..Default::default()
+            };
+        }
+        let replay = wanted != (0, 0) && self.played.is_some_and(|t| t.elapsed() >= REPLAY);
+        if wanted == self.applied && !replay {
+            return;
+        }
+        if let Some(ok) = host.sdl_rumble(wanted) {
+            if !ok && !self.said {
+                eprintln!(
+                    "nativ64: the selected SDL gamepad refused rumble; input is not affected"
+                );
+            }
+            self.said = !ok;
+            self.applied = wanted;
+            self.played = Some(Instant::now());
+            return;
+        }
+        let Some((path, identity)) = host.feedback() else {
+            self.node = None;
+            return;
+        };
+        if self.node.is_none()
+            && wanted != (0, 0)
+            && self.retry_at.is_none_or(|t| Instant::now() >= t)
+        {
+            match Node::open(path, identity) {
                 Ok(n) => {
                     eprintln!("nativ64: rumble: {} has force feedback", n.path.display());
-                    node = Some(n);
-                    said = false;
+                    self.node = Some(n);
+                    self.said = false;
                 }
                 Err(e) => {
-                    if !said {
+                    if !self.said {
                         eprintln!("nativ64: rumble: no pad to rumble ({e}); input is not affected, tried again while the title asks");
-                        said = true;
+                        self.said = true;
                     }
-                    retry_at = Some(Instant::now() + RETRY);
+                    self.retry_at = Some(Instant::now() + RETRY);
                 }
             }
         }
-        let Some(n) = node.as_mut() else {
+        let Some(n) = self.node.as_mut() else {
             // without a node the levels are kept for when one comes
             if wanted == (0, 0) {
-                applied = wanted;
+                self.applied = wanted;
             }
-            continue;
+            return;
         };
         match n.set(wanted) {
             Ok(()) => {
-                applied = wanted;
-                played = Instant::now();
+                self.applied = wanted;
+                self.played = Some(Instant::now());
             }
             Err(e) => {
-                eprintln!("nativ64: rumble: {} refused the effect ({e}); looked for again", n.path.display());
-                node = None;
-                applied = (0, 0);
-                retry_at = Some(Instant::now() + RETRY);
+                eprintln!(
+                    "nativ64: rumble: {} refused the effect ({e}); looked for again",
+                    n.path.display()
+                );
+                self.node = None;
+                self.applied = (0, 0);
+                self.retry_at = Some(Instant::now() + RETRY);
             }
         }
     }
@@ -254,6 +317,19 @@ fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reused_event_node_must_match_every_identity_field() {
+        let selected = Identity {
+            parent: "input7".into(),
+            id: [3, 1, 2, 4],
+            phys: b"usb-3".to_vec(),
+        };
+        let parent = Some(selected.parent.as_path());
+        assert!(selected.verify(parent, selected.id, b"usb-3").is_ok());
+        assert!(selected.verify(None, selected.id, b"usb-3").is_err());
+        assert!(selected.verify(parent, [0; 4], b"usb-3").is_err());
+        assert!(selected.verify(parent, selected.id, b"usb-4").is_err());
+    }
     #[test]
     fn the_effect_is_the_kernels_layout() {
         let e = rumble_effect(-1, 0x1234, 0xabcd);

@@ -16,7 +16,7 @@
 //!
 //! In a build without diagnostics the functions are empty.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
+use crate::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
@@ -36,7 +36,7 @@ mod on {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    use crate::d3d12::ID3D12Resource;
     use windows::core::Interface;
 
     use crate::host::FastMap;

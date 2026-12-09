@@ -83,7 +83,57 @@ fn timed<T>(
     result
 }
 
+// A stage can be nested (the four texture stages are inside TextureSend).
+// Both reporters snapshot these lifetime totals; neither owns or resets them.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    AskOnce, Deferred, Prelude, Flush, Snapshots, TextureSend, MipSend, TextureDrain,
+    DueLinger, OpenUses, SmallSend, CardBefore,
+}
+const STAGES: usize = Stage::CardBefore as usize + 1;
+const LABELS: [&str; STAGES] = ["ask_once", "run_deferred", "prelude", "flush", "snapshots",
+    "texture_send", "mip_send", "texture_drain", "due_linger", "open_uses", "small_send", "card_before"];
+static STAGE_NS: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+
+pub(crate) struct Timer(Stage, Option<Instant>);
+impl Stage {
+    pub(crate) fn start(self, enabled: bool) -> Timer {
+        Timer(self, enabled.then(Instant::now))
+    }
+
+    pub(crate) fn record(self, duration: std::time::Duration) {
+        STAGE_NS[self as usize].fetch_add(duration.as_nanos() as u64, Relaxed);
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if let Some(t) = self.1 {
+            self.0.record(t.elapsed());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Stages([u64; STAGES]);
+impl Stages {
+    pub(crate) fn now() -> Self {
+        Self(STAGE_NS.each_ref().map(|n| n.load(Relaxed)))
+    }
+    pub(crate) fn line(self, previous: Self, frames: u64) -> String {
+        use std::fmt::Write;
+        let mut line = String::new();
+        for (i, label) in LABELS.iter().enumerate() {
+            let us = (self.0[i] - previous.0[i]) / frames / 1000;
+            write!(line, " {label}_us={us}").unwrap();
+        }
+        line
+    }
+}
+
 pub(crate) struct Sample {
+    release: crate::host::release_batches::Detail,
+    reaper: crate::host::reaper_meter::Sample,
+    stages: Stages,
     counts: [u64; N],
     mip: [u64; 2],
     idle: Option<u64>,
@@ -92,6 +142,9 @@ pub(crate) struct Sample {
 impl Sample {
     pub(crate) fn now() -> Self {
         Self {
+            release: crate::host::release_batches::Detail::now(),
+            reaper: crate::host::reaper_meter::Sample::now(),
+            stages: Stages::now(),
             counts: TOTAL.each_ref().map(|n| n.load(Relaxed)),
             mip: crate::mips::creation::submit_counts(),
             idle: crate::host::detail_gpu_idle(),
@@ -109,7 +162,7 @@ impl Sample {
             },
         );
         format!(
-            "slow frame detail: submit_prepare_us={} mip_create_submit_us={} mip_created_submit={} gpu_busy_est_us={} present_us={} frame_wait_us={} full_buffer_pass_initial={} full_buffer_pass_change_overflow={} full_buffer_pass_release_overflow={} mips_lock_wait_us={} mips_lock_hold_us={} inline_shader_init_us={} inline_shader_inits={} inline_pipeline_us={} inline_pipelines={}",
+            "slow frame detail: submit_prepare_us={} mip_create_submit_us={} mip_created_submit={} gpu_busy_est_us={} present_us={} frame_wait_us={} full_buffer_pass_initial={} full_buffer_pass_change_overflow={} full_buffer_pass_release_overflow={} mips_lock_wait_us={} mips_lock_hold_us={} inline_shader_init_us={} inline_shader_inits={} inline_pipeline_us={} inline_pipelines={}{} {} {}",
             d(Submit),
             self.mip[0] - before.mip[0],
             self.mip[1] - before.mip[1],
@@ -124,7 +177,10 @@ impl Sample {
             d(Shader),
             d(Shaders),
             d(Pipeline),
-            d(Pipelines)
+            d(Pipelines),
+            self.stages.line(before.stages, 1),
+            self.reaper.line(before.reaper),
+            self.release.line(&before.release),
         )
     }
 }
@@ -142,6 +198,9 @@ mod tests {
     #[test]
     fn detail_reports_interval_deltas_not_totals() {
         let sample = |n, idle| Sample {
+            release: Default::default(),
+            reaper: Default::default(),
+            stages: Stages([n * 1000; STAGES]),
             counts: [n; N],
             mip: [n; 2],
             idle,
@@ -149,6 +208,10 @@ mod tests {
         let line = sample(7000, Some(112)).line(&sample(5000, Some(12)), 500);
         for field in [
             "submit_prepare_us",
+            "texture_drain_us",
+            "mip_send_us",
+            "due_linger_us",
+            "card_before_us",
             "mip_create_submit_us",
             "mip_created_submit",
             "present_us",

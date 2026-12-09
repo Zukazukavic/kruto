@@ -1,5 +1,5 @@
 //! A small DXGI for a native Linux process that renders with Direct3D 12 through a native
-//! build of vkd3d-proton, presenting to a Wayland surface. No Wine, no DXVK.
+//! build of vkd3d-proton, presenting to a Wayland or external XCB surface. No Wine, no DXVK.
 //!
 //! It exports `CreateDXGIFactory`, `CreateDXGIFactory1`, `CreateDXGIFactory2`,
 //! `DXGIGetDebugInterface1` and `DXGIDeclareAdapterRemovalSupport` with the Windows
@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND}
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 pub use window::{
-    DXGI_WAYLAND_CLOSE, DXGI_WAYLAND_RESIZED, DXGI_WAYLAND_WINDOW_MAGIC, DxgiWaylandWindow, dxgi_wayland_create_window,
+    DXGI_XCB_WINDOW_MAGIC, DxgiXcbWindow, DXGI_WAYLAND_CLOSE, DXGI_WAYLAND_RESIZED, DXGI_WAYLAND_WINDOW_MAGIC, DxgiWaylandWindow, dxgi_wayland_create_window,
     dxgi_wayland_destroy_window, dxgi_wayland_window_poll, dxgi_wayland_window_set_title, dxgi_wayland_window_wrap,
 };
 

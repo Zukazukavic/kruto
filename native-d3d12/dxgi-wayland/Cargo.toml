@@ -26,6 +26,9 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 libc = "0.2"
 
+[dev-dependencies]
+x11rb = { version = "=0.13.2", default-features = false, features = ["dl-libxcb"] }
+
 [workspace]
 members = [".", "smoke"]
 default-members = [".", "smoke"]

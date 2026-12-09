@@ -63,6 +63,7 @@ pub(crate) struct Core {
     features: Features,
 }
 impl Core {
+    pub(crate) fn device_version(&self) -> u32 { self.device }
     pub(super) fn negotiated(loader: u32, physical: u32, features: Features) -> Self {
         // Vulkan has no VkInstance apiVersion getter. Mirror the native
         // vkd3d build's instance_init / create_vk_device (libs/vkd3d/device.c):

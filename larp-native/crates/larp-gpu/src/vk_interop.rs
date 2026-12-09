@@ -1,13 +1,16 @@
 //! Borrowed Vulkan (native vkd3d-proton only). No Vulkan object obtained from
 //! vkd3d is destroyed here. The caller retains Views through list retirement.
+mod fsr4_preflight;
 mod promotions;
+#[cfg(larp_vk_fsr)]
+pub(crate) mod rgb9e5;
 use ash::vk::Handle;
 use ash::{Entry, vk};
 pub(crate) use promotions::Scope;
 use promotions::{Core, Features};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 
 // vkd3d_device_vkd3d_ext.idl. Native vkd3d's STDMETHODCALLTYPE is SysV.
@@ -168,7 +171,7 @@ impl Device {
                 .ok_or("invalid GetDeviceFeatures chain")?;
             let core = Core::negotiated(loader, physical_version, Features::read(features));
             let device = ash::Device::load(instance.fp_v1_0(), d);
-            Ok(Self {
+            let result = Self {
                 dxvk,
                 core,
                 enabled_features: features.features,
@@ -179,7 +182,20 @@ impl Device {
                 instance_extensions,
                 device_extensions,
                 queue: (q, family),
-            })
+            };
+            if std::env::var_os("LARP_FSR4_PREFLIGHT").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                fsr4_preflight::report(&result, features);
+            }
+            Ok(result)
+        }
+    }
+
+    // The feature chain belongs to the live interop interface. Do not retain it.
+    pub(crate) fn with_enabled_features<T>(&self, f: impl FnOnce(&vk::PhysicalDeviceFeatures2<'_>) -> Result<T,String>) -> Result<T,String> {
+        unsafe {
+            let mut features = std::ptr::null();
+            (self.dxvk.vtable().features)(self.dxvk.as_raw(), &mut features).ok().map_err(|e| e.to_string())?;
+            f(features.as_ref().filter(|v| v.s_type == vk::StructureType::PHYSICAL_DEVICE_FEATURES_2).ok_or("invalid GetDeviceFeatures chain")?)
         }
     }
 
@@ -278,6 +294,49 @@ impl Device {
         Ok((vk::Buffer::from_raw(buffer), offset))
     }
 
+    /// Metadata for a rejection diagnostic. Never query a foreign device's handle.
+    #[cfg(larp_vk_fsr)]
+    pub fn diagnostic(
+        &self,
+        resource: &ID3D12Resource,
+        usage: Usage,
+    ) -> Result<(vk::Format, vk::ImageLayout, [u64; 2]), String> {
+        self.check_owner(resource)?;
+        let t = self.dxvk.vtable();
+        let (mut handle, mut offset, mut format, mut layout) = Default::default();
+        unsafe {
+            let desc = resource.GetDesc();
+            (t.info)(
+                self.dxvk.as_raw(),
+                resource.as_raw(),
+                &mut handle,
+                &mut offset,
+                &mut format,
+            )
+            .ok()
+            .map_err(|e| e.to_string())?;
+            let state = match usage {
+                Usage::Sampled => D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                Usage::Storage => D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            };
+            if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+                return Err("not an image".into());
+            }
+            let state = if matches!(usage, Usage::Storage)
+                && format == vk::Format::E5B9G9R9_UFLOAT_PACK32
+                && !desc
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            } else {
+                state
+            };
+            (t.layout)(self.dxvk.as_raw(), resource.as_raw(), state, &mut layout);
+            Ok((format, layout, [desc.Width, desc.Height.into()]))
+        }
+    }
+
     /// One explicitly selected 2D subresource of a host texture. Resolve and
     /// validate everything before touching the borrowed command buffer.
     pub fn view(
@@ -286,6 +345,23 @@ impl Device {
         usage: Usage,
         mip: u32,
         layer: u32,
+        accept: impl FnOnce(vk::Format) -> bool,
+    ) -> Result<View, String> {
+        self.view_inner(resource, usage, mip, layer, false, accept)
+    }
+
+    #[cfg(larp_vk_fsr)]
+    pub fn sr_output(self: &Arc<Self>, resource: &ID3D12Resource) -> Result<View, String> {
+        self.view_inner(resource, Usage::Storage, 0, 0, true, |f| supported(3, f))
+    }
+
+    fn view_inner(
+        self: &Arc<Self>,
+        resource: &ID3D12Resource,
+        usage: Usage,
+        mip: u32,
+        layer: u32,
+        pack_output: bool,
         accept: impl FnOnce(vk::Format) -> bool,
     ) -> Result<View, String> {
         self.check_owner(resource)?;
@@ -299,21 +375,6 @@ impl Device {
         {
             return Err("expected a single-sample 2D subresource".into());
         }
-        let (state, usage_bit, feature, layout) = match usage {
-            Usage::Sampled if !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) => (
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                vk::ImageUsageFlags::SAMPLED,
-                vk::FormatFeatureFlags::SAMPLED_IMAGE,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            ),
-            Usage::Storage if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) => (
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                vk::ImageUsageFlags::STORAGE,
-                vk::FormatFeatureFlags::STORAGE_IMAGE,
-                vk::ImageLayout::GENERAL,
-            ),
-            _ => return Err("host texture lacks required sampled/storage usage".into()),
-        };
         let (mut handle, mut offset, mut format, mut expected) = Default::default();
         let t = self.dxvk.vtable();
         unsafe {
@@ -326,17 +387,64 @@ impl Device {
             )
             .ok()
             .map_err(|e| e.to_string())?;
+        }
+        // Normal vkd3d 2D resources have TRANSFER_DST usage (D3D12 copies).
+        // A transfer needs no VkImageView, mutable format, or typed UAV.
+        let packed = pack_output && format == vk::Format::E5B9G9R9_UFLOAT_PACK32;
+        let (state, usage_bit, feature, layout) = if packed {
+            (
+                if desc
+                    .Flags
+                    .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_STATE_COPY_DEST
+                },
+                vk::ImageUsageFlags::TRANSFER_DST,
+                vk::FormatFeatureFlags::TRANSFER_DST,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+        } else {
+            match usage {
+                Usage::Sampled
+                    if !desc
+                        .Flags
+                        .contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) =>
+                {
+                    (
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        vk::ImageUsageFlags::SAMPLED,
+                        vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    )
+                }
+                Usage::Storage
+                    if desc
+                        .Flags
+                        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) =>
+                {
+                    (
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        vk::ImageUsageFlags::STORAGE,
+                        vk::FormatFeatureFlags::STORAGE_IMAGE,
+                        vk::ImageLayout::GENERAL,
+                    )
+                }
+                _ => return Err("host texture lacks required sampled/storage usage".into()),
+            }
+        };
+        unsafe {
             (t.layout)(self.dxvk.as_raw(), resource.as_raw(), state, &mut expected);
         }
-        if handle == 0 || offset != 0 || expected == vk::ImageLayout::UNDEFINED || !accept(format) {
-            return Err(format!("unsupported host image: {format:?}, layout {expected:?}"));
-        }
+        validate_image(handle, offset, expected, packed || accept(format))
+            .map_err(|why| format!("{why}: {format:?}, layout {expected:?}"))?;
         let props = unsafe {
             self.instance
                 .get_physical_device_format_properties(self.physical, format)
         };
         if !props.optimal_tiling_features.contains(feature) {
-            return Err(format!("unsupported {usage:?} format {format:?}"));
+            return Err(format!("{format:?} lacks optimal-tiling feature {feature:?}"));
         }
         let (aspect, barrier_aspect) = aspects(format);
         let range = vk::ImageSubresourceRange::default()
@@ -353,7 +461,12 @@ impl Device {
             .format(format)
             .subresource_range(range)
             .push_next(&mut restricted);
-        let view = unsafe { self.device.create_image_view(&ci, None) }.map_err(|e| format!("image view: {e}"))?;
+        let view = if packed {
+            vk::ImageView::null()
+        } else {
+            unsafe { self.device.create_image_view(&ci, None) }
+                .map_err(|e| format!("image view: {e}"))?
+        };
         if trace() {
             eprintln!(
                 "SR view D3D12={:p} image={image:?} view={view:?} {format:?} {usage_bit:?} {aspect:?} mip={mip} layer={layer} {}x{} {expected:?} -> {layout:?} -> {expected:?}",
@@ -362,19 +475,30 @@ impl Device {
                 desc.Height
             );
         }
-        Ok(View {
+        Ok(NativeView {
             image,
             view,
             format,
             range,
-            size: [(desc.Width as u32 >> mip).max(1), (desc.Height >> mip).max(1)],
+            size: [
+                (desc.Width as u32 >> mip).max(1),
+                (desc.Height >> mip).max(1),
+            ],
             expected,
             layout,
             barrier_aspect,
             device: self.clone(),
             _resource: resource.clone(),
-        })
+        }.into())
     }
+}
+
+fn validate_image(handle: u64, offset: u64, layout: vk::ImageLayout, allowed: bool) -> Result<(), &'static str> {
+    if handle == 0 { Err("null host image") }
+    else if offset != 0 { Err("nonzero interop image offset") }
+    else if layout == vk::ImageLayout::UNDEFINED { Err("undefined host layout") }
+    else if !allowed { Err("format not supported for this slot") }
+    else { Ok(()) }
 }
 
 fn bracket<C: Copy, T>(
@@ -403,7 +527,8 @@ fn aspects(f: vk::Format) -> (vk::ImageAspectFlags, vk::ImageAspectFlags) {
         _ => (A::COLOR, A::COLOR),
     }
 }
-pub(crate) struct View {
+pub(crate) type View = crate::release_scope::Owner<NativeView>;
+pub(crate) struct NativeView {
     pub image: vk::Image,
     pub view: vk::ImageView,
     pub format: vk::Format,
@@ -415,7 +540,7 @@ pub(crate) struct View {
     device: Arc<Device>,
     _resource: ID3D12Resource,
 }
-impl View {
+impl NativeView {
     fn barrier(&self, enter: bool) -> vk::ImageMemoryBarrier<'static> {
         image_barrier(
             self.image,
@@ -446,8 +571,10 @@ fn image_barrier(
         .image(image)
         .subresource_range(range)
 }
-impl Drop for View {
+impl Drop for NativeView {
     fn drop(&mut self) {
+        #[cfg(all(test, not(feature = "linux-dxgi-forward")))]
+        crate::gputest::witness("Vulkan image view destruction");
         unsafe { self.device.device.destroy_image_view(self.view, None) }
     }
 }
@@ -464,6 +591,15 @@ pub(crate) fn retain_recording<T, R>(owned: T, record: impl FnOnce(&T) -> R, ret
 mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
+    #[test]
+    fn interop_rejection_distinguishes_the_failed_check() {
+        let layout = vk::ImageLayout::GENERAL;
+        assert_eq!(validate_image(1, 0, layout, true), Ok(()));
+        assert_eq!(validate_image(0, 0, layout, true), Err("null host image"));
+        assert_eq!(validate_image(1, 1, layout, true), Err("nonzero interop image offset"));
+        assert_eq!(validate_image(1, 0, vk::ImageLayout::UNDEFINED, true), Err("undefined host layout"));
+        assert_eq!(validate_image(1, 0, layout, false), Err("format not supported for this slot"));
+    }
     #[test]
     fn no_dxvk_interface_is_an_error_not_an_invalid_vtable_call() {
         unsafe extern "system" fn query(_: Raw, iid: *const GUID, out: *mut Raw) -> HRESULT {

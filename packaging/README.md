@@ -10,7 +10,7 @@ with no Wine or Proton, from game files you supply. This folder holds no game fi
 ```
 
 It reads no game files. It checks that the binaries start, that the libraries they need are
-found, and that the Vulkan loader, a Vulkan driver, Wayland and the launcher are there.
+found, and that the Vulkan loader, a Vulkan driver, display libraries and the launcher are there.
 This release needs glibc 2.44 or newer (`ldd --version` shows yours), so a rolling
 distribution. `RELEASE-NOTES.md` lists what works and what is known to break.
 
@@ -52,8 +52,10 @@ every option.
 - `lib/vkd3d/`: vkd3d-proton builds; `lib/dxil-spirv/`, `lib/dxc/`: dxil-spirv and the DirectX
   Shader Compiler library; `lib/deps/`: the C++ runtime it was built with, used only when the
   system's is older (`NATIV64_SYSTEM_LIBS=0` or `1` forces one or the other)
+- `lib/fsr4/`: the FSR 4 (experimental) sidecar, models and shaders. AMD FSR presets use
+  it by default and fall back to FSR 3.1. Choose FSR 3.1 directly to skip the sidecar.
 - `nativ64/target/shader-replace/`: larp's replacement shaders, compiled
 - `nativ64/launcher/`: the launcher; `scripts/run-title.sh`: what it starts
 - `LICENSE`, `LICENSES.md`, `licenses/`: the licences. NGX has separate NVIDIA terms.
 
-The sources, and how to build them, are in the repository this release was made from.
+See `GUIDE.md` for display, input and save settings. The sources and build scripts are in the repository.

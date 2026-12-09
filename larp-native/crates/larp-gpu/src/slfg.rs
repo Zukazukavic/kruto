@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::d3d12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
@@ -737,6 +737,27 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
 }
 
+impl State {
+    fn keep_tagged(&mut self, input: Box<dyn std::any::Any + Send>, done: &mut crate::host::AfterUnlock) {
+        self.kept.push(input);
+        if self.kept.len() > 4 { done.append_ready(std::iter::once(self.kept.remove(0))); }
+    }
+}
+
+#[test]
+fn superseded_streamline_tag_outlives_present_order() {
+    let mut state = State::default();
+    let mut done = crate::host::AfterUnlock::default();
+    let first = std::sync::Arc::new(());
+    let weak = std::sync::Arc::downgrade(&first);
+    state.keep_tagged(Box::new(first), &mut done);
+    for _ in 0..4 { state.keep_tagged(Box::new(()), &mut done); }
+    assert_eq!(state.kept.len(), 4);
+    assert_eq!(weak.strong_count(), 1);
+    drop(done);
+    assert_eq!(weak.strong_count(), 0);
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
@@ -749,7 +770,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 /// `size` (the back buffer's): the frame's constants and tags, and frame
 /// generation switched as the layer's setting asks. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], taken: &mut crate::dlssfg::TakenInputs, done: &mut crate::host::AfterUnlock) {
     if !live() {
         return;
     }
@@ -771,7 +792,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let inputs = if wanted != 0 { crate::dlssfg::for_streamline(taken) } else { None };
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
@@ -822,10 +843,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
-        }
+        state.keep_tagged(f.keep, done);
     }
     switch(functions, state, tagged, wanted, size);
 }

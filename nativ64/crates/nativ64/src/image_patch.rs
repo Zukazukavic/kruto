@@ -276,19 +276,33 @@ impl<'a> Patcher<'a> {
             }
             return Err(why);
         }
-        for p in &set.patches {
+        // A later mapping can refuse write permission even when the first one
+        // allowed it. Acquire *all* page permissions before publishing a jump.
+        let pages: std::collections::BTreeSet<_> = set.patches.iter().filter(|p| !p.write.is_empty()).flat_map(|p| {
             let at = p.rva as usize + p.offset;
-            if let Err(e) = self.write(at, &p.write) {
-                // Only mprotect can fail here, and then on the first write of the set, as every
-                // page of an image can be made writable or none can: nothing is half written
-                // in practice. Said for each patch not written.
-                eprintln!(
-                    "nativ64: image patch {}: {} at image+{:#x} refused: {e}",
-                    set.name, p.name, p.rva
-                );
-                return Err(e);
+            (at & !4095..(at + p.write.len()).div_ceil(4096) * 4096).step_by(4096)
+        }).collect();
+        let restore = |page: usize| {
+            if unsafe { libc::mprotect(self.base.add(page).cast(), 4096, page_prot(self.prots, page)) } != 0 {
+                // The loader cannot safely start a title with unknown page protections.
+                eprintln!("nativ64: could not restore protection at image+{page:#x}");
+                std::process::abort();
+            }
+        };
+        for &page in &pages {
+            let prot = page_prot(self.prots, page) | libc::PROT_READ | libc::PROT_WRITE;
+            if unsafe { libc::mprotect(self.base.add(page).cast(), 4096, prot) } != 0 {
+                let error = Refused::Protect(errno());
+                for &opened in pages.range(..page) { restore(opened); }
+                eprintln!("nativ64: image patch {} at image+{page:#x} refused: {error}", set.name);
+                return Err(error);
             }
         }
+        for p in &set.patches {
+            let at = p.rva as usize + p.offset;
+            unsafe { std::ptr::copy_nonoverlapping(p.write.as_ptr(), self.base.add(at), p.write.len()) };
+        }
+        for page in pages { restore(page); }
         for p in &set.patches {
             eprintln!(
                 "nativ64: image patch {}: {} at image+{:#x} applied ({} bytes)",
@@ -309,30 +323,6 @@ impl<'a> Patcher<'a> {
         let there = self.bytes(p.rva, p.expect.len()).ok_or(Refused::Outside)?;
         if there != p.expect.as_slice() {
             return Err(Refused::Differs);
-        }
-        Ok(())
-    }
-
-    /// Writes `bytes` at image offset `at`: the pages writable for it, then their protection back.
-    fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), Refused> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let first = at & !4095;
-        let end = (at + bytes.len()).div_ceil(4096) * 4096;
-        for page in (first..end).step_by(4096) {
-            let p = unsafe { self.base.add(page) };
-            let prot = page_prot(self.prots, page);
-            if unsafe { libc::mprotect(p.cast(), 4096, prot | libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-                return Err(Refused::Protect(errno()));
-            }
-        }
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(at), bytes.len()) };
-        for page in (first..end).step_by(4096) {
-            let p = unsafe { self.base.add(page) };
-            if unsafe { libc::mprotect(p.cast(), 4096, page_prot(self.prots, page)) } != 0 {
-                return Err(Refused::Protect(errno()));
-            }
         }
         Ok(())
     }

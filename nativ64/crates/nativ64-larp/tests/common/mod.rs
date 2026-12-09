@@ -28,6 +28,23 @@ pub const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's page count the capacities set writes (`hooks::ALIAS_PAGES`).
 pub const ALIAS_PAGES: u32 = 0x8000;
 
+pub const CAMERA_RVA: u32 = 0xe4_e3d0;
+pub const CAMERA_ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+pub const MOVIE_SLOT: u32 = 0x62f_3388;
+pub const MOVIE_BUILDER: u64 = 0x1a3_0040;
+
+/// Seed the input sites with their relocated contents. Damage deliberately includes
+/// another *executable* target: a slot pointing to any old function isn't enough.
+pub fn seed_input(p: &mut nativ64::image_patch::Patcher, stale_camera: bool, stale_slot: bool) {
+    let mut entry = CAMERA_ENTRY;
+    if stale_camera { entry[7] ^= 1; }
+    let ptr = p.base() + MOVIE_BUILDER + u64::from(stale_slot);
+    p.apply(&PatchSet { name: "input fixture".into(), patches: vec![
+        Patch::new("look_pull", CAMERA_RVA, &[0;8], &entry),
+        Patch::new("movie builder pointer", MOVIE_SLOT, &[0;8], &ptr.to_le_bytes()),
+    ] }).unwrap();
+}
+
 /// The output size checks of `hooks::output_size`.
 pub const POOL_CHECK: u32 = 0x247_af25;
 pub const POOL_OLD: [u8; 8] = [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01];
@@ -173,7 +190,7 @@ impl Config {
 
     /// Every site any set of the package compares, for the title's file.
     pub fn everything() -> Vec<Site> {
-        let mut all = sites(&Config { range_allocator: true, diagnostics: true, resolution: Some((2560, 1080)), tracy: true, upscaler: true, cheats: true, ..Config::default() });
+        let mut all = sites(&Config { range_allocator: true, diagnostics: true, resolution: Some((2560, 1440)), tracy: true, upscaler: true, cheats: true, ..Config::default() });
         let more = sites(&Config { resolution: Some((3440, 1440)), series_s: true, ..Config::default() });
         for s in more {
             if !all.iter().any(|a| a.rva == s.rva && a.expect == s.expect) {
@@ -211,6 +228,31 @@ pub fn range_sites() -> [Site; 2] {
      patch("range_allocator", "is_free_node", FREE_NODE.rva, FREE_NODE.old, FREE_NODE.new)]
 }
 
+// Independent fixtures for the native mode and its fixed 4K UI layout.
+fn native_sites(w: u32, h: u32, series_s: bool) -> Vec<Site> {
+    let size: u32 = match (w,h) {
+        (2560,1080) => 0x0580_0000, (3440,1440) => 0x06a0_0000, (5120,1440) => 0x07c0_0000,
+        _ => unreachable!(),
+    };
+    let set = "native_output";
+    let mode = |x,y| [x,y,60,1].map(u32::to_le_bytes).concat();
+    let (pool, old) = if series_s { UI_POOL_S } else { UI_POOL_X };
+    let mut new = old;
+    new[1..].copy_from_slice(&size.to_le_bytes());
+    let mut code = vec![0xc5,0xfc,0x11,0x86,0x38,6,0,0, 0xc6,0x86,0x38,6,0,0,1,
+        0x48,0xb8,0,15,0,0,0x70,8,0,0, 0x48,0x89,0x86,0x3c,6,0,0, 0x48,0xb8];
+    code.extend_from_slice(&w.to_le_bytes()); code.extend_from_slice(&h.to_le_bytes());
+    code.extend_from_slice(&[0x48,0x89,0x86,0x54,6,0,0,0xc5,0xf8,0x77,0xe9,0xe5,0x18,0x77,0xfc,0xcc,0xcc]);
+    vec![
+        patch(set, "SDR mode", 0x615c100, &mode(3840,2160), &mode(w,h)),
+        patch(set, "temporal scale", 0x28f1e7e, &[0xab,0xaa,0x2a,0x3f], &[0,0,0x80,0x3f]),
+        patch(set, "console pool", pool as usize, &old, &new),
+        patch(set, "settings copy", 0x1d70b98, &[0xc5,0xfc,0x11,0x86,0x38,6,0,0,0xc5,0xf8,0x77],
+            &[0xe9,0xe8,0xe6,0x88,3,0x90,0x90,0x90,0x90,0x90,0x90]),
+        patch(set, "settings padding", 0x55ff285, &[0xcc;59], &code),
+    ]
+}
+
 /// Every site of every set that `config` places, in the provider's order, from larp's tables
 /// (`larp_game::hooks`, `larp_game::mips`) and the constants the sets hold.
 pub fn sites(config: &Config) -> Vec<Site> {
@@ -219,7 +261,9 @@ pub fn sites(config: &Config) -> Vec<Site> {
 
     if let Some((w, hgt)) = config.resolution {
         let stock = if config.series_s { (1920, 1080) } else { (3840, 2160) };
-        if (w, hgt) != stock {
+        if w * 9 > hgt * 16 {
+            v.extend(native_sites(w,hgt,config.series_s));
+        } else if (w, hgt) != stock {
             let (rva, old) = if config.series_s { UI_POOL_S } else { UI_POOL_X };
             let mut new = old;
             new[1..].copy_from_slice(&nativ64_larp::hooks::ui_pool_bytes_for(w, hgt).to_le_bytes());
@@ -367,14 +411,9 @@ pub fn sites(config: &Config) -> Vec<Site> {
     v.push(detour("view_pool_free", "desc_view_pool_free", h.view_pool_free.as_ref().unwrap()));
 
     if let Some((w, hgt)) = config.resolution
-        && (w, hgt) != (3840, 2160)
+        && (w, hgt) != (3840, 2160) && w * 9 == hgt * 16
     {
         v.push(patch("output_size", "the back buffers' pool check", POOL_CHECK as usize, &POOL_OLD, &POOL_NEW));
-        match (w, hgt) {
-            (3440, 1440) => v.push(patch("output_size", "display mode 2560", 0x615c0f0, &2560u32.to_le_bytes(), &w.to_le_bytes())),
-            (2560, 1080) => v.push(patch("output_size", "display mode 1920", 0x615c0e0, &1920u32.to_le_bytes(), &w.to_le_bytes())),
-            _ => {}
-        }
     }
 
     v.push(replace("stream_band_choice", "tex_stream_band_from_thresholds", h.stream_band.as_ref().unwrap()));
@@ -698,4 +737,100 @@ pub fn tallies(sites: &[Site]) -> Vec<(&'static str, [usize; 3])> {
         t.last_mut().unwrap().1[s.kind.column()] += 1;
     }
     t
+}
+
+pub const MENU_ENTRIES: &[(u32, usize)] = &[
+    (0x01290700, 8),
+    (0x022bf310, 7),
+    (0x0583f9b0, 8),
+    (0x0583f320, 5),
+    (0x022bd7d0, 5),
+    (0x022beda0, 7),
+    (0x022bc100, 9),
+];
+pub const MAP_ENTRIES: &[(u32, usize)] = &[
+    (0x02322ea0, 8),
+    (0x02323df0, 7),
+    (0x02322a20, 5),
+    (0x02322dc0, 6),
+    (0x02322ec3, 5),
+    (0x02323392, 5),
+];
+/// Take callable spans directly from the separately supplied reviewed source. Only
+/// these sparse bytes exist in the fixture; vtable slots get the fixture's base.
+pub fn seed_ui(p: &mut nativ64::image_patch::Patcher, source: &[u8], damage: &str) {
+    let pe = nativ64_loader::Pe::parse(source).unwrap();
+    let extra = &[
+        (0x0583fe17, 11), // entry-relative fallback arguments
+        (0x0583fe37, 5),  // caller returning to +0x0583fe3c
+        (0x02322a25, 5),
+        (0x02324020, 6),
+        (0x02a7d664, 8),
+        (0x022daac0, 5),
+        (0x022daf20, 12),
+        (0x022da8c0, 8),
+        (0x022da980, 8),
+        (0x022c9be0, 8),
+        (0x023246d0, 8),
+        (0x02324060, 8),
+        (0x023240c0, 8),
+        (0x02324120, 8),
+        (0x022ddfc0, 8),
+        (0x0108abf0, 8),
+        (0x00c80b90, 8),
+        (0x02a294d0, 8),
+        (0x0232e720, 8),
+        (0x00591360, 8),
+        (0x008e84e0, 8),
+        (0x02a2bc50, 8),
+        (0x0232e580, 8),
+        (0x0232f300, 8),
+        (0x02a28670, 8),
+        (0x02a28820, 8),
+        (0x01601b90, 9),
+        (0x01a3f1e0, 11),
+        (0x01a3f180, 9),
+        (0x02a27e70, 9),
+    ];
+    let mut patches = Vec::new();
+    for &(r, n) in MENU_ENTRIES.iter().chain(MAP_ENTRIES).chain(extra) {
+        let sec = pe
+            .sections
+            .iter()
+            .find(|s| r >= s.virtual_address && r + n as u32 <= s.virtual_address + s.raw_size)
+            .unwrap();
+        let at = (sec.raw_offset + r - sec.virtual_address) as usize;
+        let mut b = source[at..at + n].to_vec();
+        if matches!(
+            (damage, r),
+            ("retail stale menu entry", 0x022bc100)
+                | ("retail stale menu owner", 0x0583fe17)
+                | ("retail stale menu caller", 0x0583fe37)
+                | ("retail stale map helper", 0x022ddfc0)
+        ) {
+            b[n - 1] ^= 1;
+        }
+        if damage == "retail stale map call" && r == 0x02323392 {
+            b[1] ^= 1;
+        } // still E8, wrong destination
+        patches.push(Patch::new("UI fixture", r, &vec![0; n], &b));
+    }
+    for (r, t) in [
+        (0x0619e180, 0x022bd6c0),
+        (0x061b9f10, 0x0232f510),
+        (0x06314eb0, 0x02a26fd0),
+        (0x061bae50, 0x02322dc0),
+    ] {
+        patches.push(Patch::new(
+            "relocated vtable",
+            r,
+            &[0; 8],
+            &(p.base() + t).to_le_bytes(),
+        ));
+    }
+    p.apply(&PatchSet {
+        name: "UI fixture".into(),
+        patches,
+    })
+    .unwrap();
 }

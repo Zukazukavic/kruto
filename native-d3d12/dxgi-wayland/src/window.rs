@@ -1,9 +1,8 @@
-//! What an `HWND` is on Linux: a pointer to a [`DxgiWaylandWindow`].
+//! A Linux `HWND` points to a tagged descriptor, never directly to an XID or surface.
 //!
 //! `CreateSwapChainForHwnd` (and `CreateSwapChain`'s `OutputWindow`) take
-//! `HWND(ptr as *mut c_void)` where `ptr` points at a [`DxgiWaylandWindow`] that names a
-//! `wl_display` and a `wl_surface`. Nothing else is accepted (the magic is checked). Two
-//! ways to get one:
+//! `HWND(ptr as *mut c_void)` where `ptr` points at a [`DxgiXcbWindow`] or a [`DxgiWaylandWindow`].
+//! There are two ways to get a Wayland window:
 //!
 //! * A host that owns its Wayland window fills the struct itself (`magic`, `size`, the two
 //!   pointers, the client size; `kind` 0) or calls [`dxgi_wayland_window_wrap`]. The surface
@@ -18,7 +17,7 @@
 //!   proposals and close requests are read with [`dxgi_wayland_window_poll`]. The window
 //!   shows once the swap chain presents its first frame.
 //!
-//! The struct is `repr(C)`; C hosts see it as
+//! The Wayland struct is `repr(C)`; C hosts see it as
 //! `struct { uint32_t magic, size; void *display, *surface; uint32_t width, height, flags, kind; }`.
 
 use core::ffi::{c_char, c_void};
@@ -91,21 +90,111 @@ impl DxgiWaylandWindow {
     /// The descriptor behind an `HWND`, if it is one.
     ///
     /// # Safety
-    /// `hwnd` is null or points at readable memory of at least 8 bytes.
+    /// A non-null, descriptor-aligned pointer must have a readable header. Only
+    /// DXWL with sufficient declared size promises a live, initialized Wayland
+    /// descriptor valid for the returned lifetime; other tags need no payload.
     pub unsafe fn from_hwnd<'a>(hwnd: *mut c_void) -> Option<&'a DxgiWaylandWindow> {
-        if hwnd.is_null() || !(hwnd as usize).is_multiple_of(align_of::<DxgiWaylandWindow>()) {
+        let header = unsafe { Header::from_hwnd(hwnd)? };
+        if header.magic != DXGI_WAYLAND_WINDOW_MAGIC {
             return None;
         }
-        let w = unsafe { &*(hwnd as *const DxgiWaylandWindow) };
-        (w.magic == DXGI_WAYLAND_WINDOW_MAGIC
-            && w.size as usize >= size_of::<DxgiWaylandWindow>()
-            && !w.display.is_null()
-            && !w.surface.is_null())
-        .then_some(w)
+        unsafe { Self::from_tagged_hwnd(hwnd, header.size) }
+    }
+
+    // The caller has checked alignment and the DXWL tag.
+    unsafe fn from_tagged_hwnd<'a>(hwnd: *mut c_void, size: u32) -> Option<&'a Self> {
+        if (size as usize) < size_of::<Self>() {
+            return None;
+        }
+        let w = unsafe { &*hwnd.cast::<Self>() };
+        (!w.display.is_null() && !w.surface.is_null()).then_some(w)
     }
 
     pub fn client_size(&self) -> (u32, u32) {
         (self.width.load(Ordering::Acquire), self.height.load(Ordering::Acquire))
+    }
+}
+
+/// `"DXCB"` little-endian. The first two words follow the DXWL header convention.
+pub const DXGI_XCB_WINDOW_MAGIC: u32 = u32::from_le_bytes(*b"DXCB");
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Header {
+    magic: u32,
+    size: u32,
+}
+
+// Both tags require the same descriptor alignment, stricter than Header's.
+const _: () = assert!(align_of::<DxgiWaylandWindow>() == align_of::<DxgiXcbWindow>());
+
+impl Header {
+    unsafe fn from_hwnd<'a>(hwnd: *mut c_void) -> Option<&'a Self> {
+        if hwnd.is_null() || !hwnd.cast::<DxgiWaylandWindow>().is_aligned() {
+            return None;
+        }
+        Some(unsafe { &*hwnd.cast::<Self>() })
+    }
+}
+
+/// Descriptor for a borrowed libxcb connection and drawable. Pass the address of
+/// the boxed descriptor as the HWND. Keep it, the connection and the window alive
+/// until all swap chains are released; then drop the box (no X resources are freed).
+#[repr(C)]
+pub struct DxgiXcbWindow {
+    header: Header,
+    pub(crate) connection: *mut c_void,
+    pub(crate) window: u32,
+    /// Update these when the drawable changes; explicit DXGI sizes take precedence.
+    pub width: AtomicU32,
+    pub height: AtomicU32,
+}
+
+impl DxgiXcbWindow {
+    pub fn external(connection: *mut c_void, window: u32, width: u32, height: u32) -> Option<Box<Self>> {
+        if connection.is_null() || window == 0 {
+            return None;
+        }
+        Some(Box::new(Self {
+            header: Header { magic: DXGI_XCB_WINDOW_MAGIC, size: size_of::<Self>() as u32 },
+            connection,
+            window,
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+        }))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Window<'a> {
+    Wayland(&'a DxgiWaylandWindow),
+    Xcb(&'a DxgiXcbWindow),
+}
+
+impl<'a> Window<'a> {
+    /// # Safety
+    /// Not an address probe. A non-null, descriptor-aligned HWND points to at
+    /// least eight readable bytes. A recognized tag with sufficient declared size
+    /// promises the entire initialized descriptor is readable and remains valid for `'a`.
+    pub(crate) unsafe fn from_hwnd(hwnd: *mut c_void) -> Option<Self> {
+        let header = unsafe { Header::from_hwnd(hwnd)? };
+        match header.magic {
+            DXGI_WAYLAND_WINDOW_MAGIC => {
+                unsafe { DxgiWaylandWindow::from_tagged_hwnd(hwnd, header.size) }.map(Self::Wayland)
+            }
+            DXGI_XCB_WINDOW_MAGIC if header.size as usize >= size_of::<DxgiXcbWindow>() => {
+                let w = unsafe { &*hwnd.cast::<DxgiXcbWindow>() };
+                (!w.connection.is_null() && w.window != 0).then_some(Self::Xcb(w))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn size_fields(self) -> (&'a AtomicU32, &'a AtomicU32) {
+        match self {
+            Self::Wayland(w) => (&w.width, &w.height),
+            Self::Xcb(w) => (&w.width, &w.height),
+        }
     }
 }
 
@@ -397,5 +486,79 @@ pub unsafe extern "C" fn dxgi_wayland_destroy_window(hwnd: *mut c_void) {
         KIND_OWNED => drop(unsafe { Box::from_raw(hwnd as *mut Owned) }),
         KIND_WRAPPED => drop(unsafe { Box::from_raw(hwnd as *mut DxgiWaylandWindow) }),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    use super::*;
+
+    #[test]
+    fn reject_null_short_and_unknown_before_payload() {
+        assert!(unsafe { Window::from_hwnd(core::ptr::null_mut()) }.is_none());
+        for (magic, size) in [(DXGI_WAYLAND_WINDOW_MAGIC, 8), (DXGI_XCB_WINDOW_MAGIC, 8), (0, 40)] {
+            // Exactly a header, no readable variant payload is promised.
+            let header = Box::new(Header { magic, size });
+            let hwnd = core::ptr::from_ref(&*header).cast_mut().cast();
+            assert!(unsafe { Window::from_hwnd(hwnd) }.is_none());
+        }
+    }
+
+    #[test]
+    fn reject_misalignment_before_header_and_foreign_tag_before_payload() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE);
+            assert!(page > 0);
+            let page = page as usize;
+            let mem = libc::mmap(core::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(mem, libc::MAP_FAILED);
+            let guard = mem.cast::<u8>().add(page);
+            let header = Header { magic: DXGI_XCB_WINDOW_MAGIC, size: size_of::<DxgiXcbWindow>() as u32 };
+            let aligned = guard.cast::<Header>().sub(1);
+            let misaligned = guard.add(1).cast::<Header>();
+            assert!(aligned.cast::<DxgiWaylandWindow>().is_aligned());
+            aligned.write(header);
+            misaligned.write_unaligned(header);
+            assert_eq!(libc::mprotect(guard.cast(), page, libc::PROT_NONE), 0);
+
+            // Neither decoder may touch the misaligned header in the protected page.
+            assert!(Window::from_hwnd(misaligned.cast()).is_none());
+            assert!(DxgiWaylandWindow::from_hwnd(misaligned.cast()).is_none());
+            // Here the DXCB header is readable, but its connection and XID are not.
+            assert!(DxgiWaylandWindow::from_hwnd(aligned.cast()).is_none());
+            assert_eq!(libc::munmap(mem, 2 * page), 0);
+        }
+    }
+
+    #[test]
+    fn wayland_layout_and_wrap_still_decode() {
+        use core::mem::offset_of;
+        assert_eq!([offset_of!(DxgiWaylandWindow, magic), offset_of!(DxgiWaylandWindow, size),
+            offset_of!(DxgiWaylandWindow, display), offset_of!(DxgiWaylandWindow, surface),
+            offset_of!(DxgiWaylandWindow, width), offset_of!(DxgiWaylandWindow, height),
+            offset_of!(DxgiWaylandWindow, flags), offset_of!(DxgiWaylandWindow, kind), size_of::<DxgiWaylandWindow>()],
+            [0, 4, 8, 16, 24, 28, 32, 36, 40]);
+        let handle = core::ptr::dangling_mut();
+        let hwnd = dxgi_wayland_window_wrap(handle, handle, 64, 32);
+        assert!(matches!(unsafe { Window::from_hwnd(hwnd) }, Some(Window::Wayland(_))));
+        assert_eq!(unsafe { DxgiWaylandWindow::from_hwnd(hwnd) }.unwrap().client_size(), (64, 32));
+        unsafe { dxgi_wayland_destroy_window(hwnd) };
+    }
+
+    #[test]
+    fn xcb_handles_tag_and_live_drawable_size() {
+        let connection = core::ptr::dangling_mut();
+        assert!(DxgiXcbWindow::external(core::ptr::null_mut(), 1, 0, 0).is_none());
+        assert!(DxgiXcbWindow::external(connection, 0, 0, 0).is_none());
+        let w = DxgiXcbWindow::external(connection, 42, 320, 240).unwrap();
+        let hwnd = core::ptr::from_ref(&*w).cast_mut().cast();
+        let decoded = unsafe { Window::from_hwnd(hwnd) }.unwrap();
+        assert!(matches!(decoded, Window::Xcb(x) if (x.connection, x.window) == (connection, 42)));
+        assert!(unsafe { DxgiWaylandWindow::from_hwnd(hwnd) }.is_none());
+        let (width, height) = decoded.size_fields();
+        assert_eq!((width.load(Ordering::Acquire), height.load(Ordering::Acquire)), (320, 240));
+        w.width.store(160, Ordering::Release);
+        assert_eq!(width.load(Ordering::Acquire), 160);
     }
 }

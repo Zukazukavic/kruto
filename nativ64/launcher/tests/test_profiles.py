@@ -22,8 +22,8 @@ from nativ64_launcher.settings import PROFILES, Presets, check_profiles, load_pr
 RUN = "/RUN-DIR"
 CARD = compose.CARD_ID
 PLAY_PROFILES = {
-    f"{card} {label}{suffix}": (card, resolution, provider.lower() if suffix else None, scale if suffix else None)
-    for card, provider in (("NVIDIA", "DLSS"), ("AMD", "FSR"))
+    f"{card} {label}{suffix}": (card, resolution, value if suffix else None, scale if suffix else None)
+    for card, provider, value in (("NVIDIA", "DLSS", "dlss"), ("AMD", "FSR", "fsr4"))
     for suffix in ("", f" {provider}")
     for label, resolution, scale in (("1080p", "1920x1080", "1"),
                                      ("1440p", "2560x1440", "0.6666667"),
