@@ -11,6 +11,12 @@
   driver installs none). DLSS 5 neural rendering (`nvngx_dlssnr.dll`) is still a user drop-in —
   it is NVIDIA's proprietary binary with no redistribution licence.
 
+### Known issues
+
+- **vkx gives a black screen on NVIDIA RTX 30- and 40-series cards.** Only the RTX 5090
+  (50-series) has been played. On a 30- or 40-series card, choose **larp** on Play until this
+  is fixed.
+
 ## 1.5.0
 
 This release adds a second renderer, **vkx**, and makes it the default on NVIDIA cards. larp
