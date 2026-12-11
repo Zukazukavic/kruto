@@ -522,10 +522,17 @@ mod pinned;
 mod vma;
 pub use pinned::{on_pin_retirement, pin_backing, track_private, PinnedRange, PrivateRange};
 
+static POOL: OnceLock<RwLock<PhysicalPool>> = OnceLock::new();
+
 /// The pool. Calls that change it take it for writing; storage writes and lookups share it.
 fn pool() -> &'static RwLock<PhysicalPool> {
-    static P: OnceLock<RwLock<PhysicalPool>> = OnceLock::new();
-    P.get_or_init(Default::default)
+    POOL.get_or_init(Default::default)
+}
+
+/// Whether anything has used this XMem's physical page pool in this process (a runner that
+/// gives XMem to another memory manager checks that this one never started).
+pub fn started() -> bool {
+    POOL.get().is_some()
 }
 
 fn pool_read() -> std::sync::RwLockReadGuard<'static, PhysicalPool> {

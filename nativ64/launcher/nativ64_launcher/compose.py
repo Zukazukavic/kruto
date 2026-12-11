@@ -1,12 +1,11 @@
 """The environment of a run.
 
-Order (a later step wins): the table's defaults, the known settings in
-victory-settings.txt (an empty value unsets), the launcher's own
+Order (a later step wins): the table's defaults, the launcher's own
 choices, the fixed run variables (host binary, vkd3d-proton, timeout), the frame
 captures, then the extra VAR=value line. The input variables are always unset.
 
-The Graphics card setting ("nvidia", the default, or "amd") gives NATIV64_GPU, the part of the
-card's Vulkan name config.toml names for it, and the driver's shader cache variables: NVIDIA's
+The Graphics card setting gives NATIV64_GPU, the detected or configured part of the
+card's Vulkan name, and the driver's shader cache variables: NVIDIA's
 `__GL_SHADER_DISK_CACHE_*` or Mesa's `MESA_SHADER_CACHE_*`, in a folder of the title's own.
 With NVIDIA the environment is what it was before the setting. With AMD the run also gets what
 the 2026-12-01 runs on that card used (branch amd-target-bringup, targets.py): Mesa's radv manifest as the only Vulkan driver, NVIDIA's layers off,
@@ -16,20 +15,21 @@ still wins.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import shlex
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import WINDOW_TITLE, cards
 from .paths import CARDS, Paths
-from .settings import Table
+from .settings import LEGACY_NAMES, Table
 
 INPUT_VARS = ("NATIV64_INPUT_SCRIPT", "NATIV64_INPUT_SOCKET")
 # larp-gpu does not implement the alternate layout in nativ64-larp/src/xg.rs.
-LARP_UNSET = ("VICTORY_XG_CONSOLE_DEFAULTS",)
-# win32-linux::setting checks VICTORY_{name} if LARP_{name} is absent.
-SHIM_LIBRARY_OVERRIDES = ("VICTORY_DXGI_LIBRARY", "VICTORY_DXCOMPILER")
+LARP_UNSET = ("NATIV64_XG_CONSOLE_DEFAULTS",)
 RUN_DIR = "<run dir>"
 # The Graphics card setting's id and values (switches.toml).
 CARD_ID = "card"
@@ -86,23 +86,41 @@ class Composed:
     header: list[str] = field(default_factory=list)  # more comment lines for run.env
     card: str = NVIDIA  # the Graphics card setting
     run_dir: str = RUN_DIR
+    engine: str = "larp"  # the engine the run uses
     warnings: list[str] = field(default_factory=list)
 
+    preload_link: tuple[Path, Path] | None = None  # (link, target) planned by compose
+
+    def ensure_preload_link(self) -> None:
+        if self.preload_link is None:
+            return
+        link, target = self.preload_link
+        link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            if link.readlink() == target:
+                return
+        except FileNotFoundError:
+            pass
+        # Publish in one rename, even when repairing a stale symlink. A non-link
+        # at the destination is an error from readlink, not ours to overwrite.
+        with tempfile.TemporaryDirectory(dir=link.parent) as tmp:
+            staged = Path(tmp) / "link"
+            staged.symlink_to(target)
+            staged.replace(link)
+
     def for_base(self, base: dict) -> Composed:
-        """Resolve the native upscaler's vkd3d requirement against the child's base."""
+        """Merge larp's descriptor-path default with the child's vkd3d flags."""
         def effective(key: str, default: str) -> str:
             return self.set.get(key, default if key in self.unset else base.get(key, default))
 
-        # preinit supplies off only when absent. larp probes DLSS for an
-        # automatic selection, FSR for fsr, fsr4 or 2, and neither for own or DittoSR.
-        if effective("LARP_UPSCALER", "off").strip().lower() in {"off", "0", "dittosr", "3"}:
-            return self
+        if self.engine != "larp" or effective("NATIV64_VKD3D_DESCRIPTOR_HEAP", "") == "1":
+            return self  # vkx has no vkd3d-proton
         key = "VKD3D_CONFIG"
         config = effective(key, "")
         if "no_descriptor_heap" in (flag.strip() for flag in config.split(",")):
             return self
         value = f"{config},no_descriptor_heap" if config else "no_descriptor_heap"
-        return replace(self, set={**self.set, key: value}, source={**self.source, key: "upscaler"},
+        return replace(self, set={**self.set, key: value}, source={**self.source, key: "engine"},
                        unset=[k for k in self.unset if k != key])
 
     def environ(self, base: dict) -> dict:
@@ -143,8 +161,7 @@ NVIDIA_LAYERS = "VK_LAYER_NV_*,VK_LAYER_NVIDIA_*"
 def amd_card(paths: Paths) -> tuple[list[tuple[str, str]], list[str]]:
     """The AMD card's device variables (after the driver's cache), and notes on what was not
     found: the radv manifest names the only Vulkan driver, NVIDIA's layers are off, and DRI_PRIME
-    picks the card (config.toml's card_amd_pci, else the one AMD render node whose pci.ids name
-    holds the card's name)."""
+    picks config.toml's card_amd_pci or the preferred matching AMD render node."""
     name = paths.card_name(AMD)
     out, notes = [], []
     icd = cards.radeon_icd(paths.icd_dir)
@@ -157,9 +174,12 @@ def amd_card(paths: Paths) -> tuple[list[tuple[str, str]], list[str]]:
     if paths.card_amd_pci:
         out.append(("DRI_PRIME", cards.dri_prime(paths.card_amd_pci)))
     else:
-        found = cards.amd_cards(paths.drm, paths.pci_ids, name)
+        found = paths.detected.amd_addresses(name)
         if len(found) == 1:
             out.append(("DRI_PRIME", cards.dri_prime(found[0])))
+        elif not found:
+            notes.append("No AMD card matched the selected name. Check Settings > Graphics card. "
+                         "If you have an NVIDIA card, select NVIDIA.")
         else:
             notes.append(f"AMD card: {len(found)} AMD cards named {name!r} found, not one; DRI_PRIME not set "
                          "(card_amd_pci in config.toml names the card)")
@@ -178,10 +198,17 @@ def make_driver_cache(env: dict[str, str]) -> None:
                 pass  # the driver then keeps no cache; the run goes on
 
 
-def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict[str, str],
-            extra: str, run_dir: str = RUN_DIR) -> Composed:
-    c = Composed(run_dir=run_dir)
+def preload(lib: Path) -> str:
+    return f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so"
+
+
+def compose(paths: Paths, table: Table, values: dict[str, str],
+            extra: str, run_dir: str = RUN_DIR, engine: str = "larp") -> Composed:
+    """The run's environment for the engine: only its switches (switches.toml `engines`) are
+    written; the others keep their saved values and send nothing."""
+    c = Composed(run_dir=run_dir, engine=engine)
     unset: list[str] = list(INPUT_VARS)
+    switches = table.for_engine(engine)
 
     def put(k: str, v: str, src: str) -> None:
         c.set.pop(k, None)
@@ -193,26 +220,15 @@ def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict
         c.source[k] = src
         unset.append(k)
 
-    for s in table.switches:
+    for s in switches:
         # preinit supplies Off if absent. Do not mask an inherited caller choice.
         if s.var == "LARP_UPSCALER":
             continue
         if s.apply == "env" and s.var and s.default:
             put(s.var, s.default, "default")
 
-    # Keep retired keys on disk, but do not pass them to the runner. Read the XG
-    # override too so the layout guard below can explain why it was dropped.
-    for k, v in file_lines.items():
-        known = table.by_var(k)
-        if not (known and known.in_victory_file) and k not in LARP_UNSET and k not in SHIM_LIBRARY_OVERRIDES:
-            continue
-        if v:
-            put(k, v, "settings file")
-        else:
-            drop(k, "settings file")
-
     # The launcher's own choices.
-    for s in table.switches:
+    for s in switches:
         value = values.get(s.id, s.default)
         if s.apply == "vkd3d-prefix":
             c.vkd3d_prefix = value or s.default
@@ -223,7 +239,7 @@ def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict
                 c.card = value
             else:
                 c.notes.append(f"{s.label}: {value!r} is not a card the launcher knows; NVIDIA's is used")
-        elif s.apply == "env" and s.var and not s.in_victory_file and value != s.default:
+        elif s.apply == "env" and s.var and value != s.default:
             if value:
                 put(s.var, value, "launcher")
             else:
@@ -231,13 +247,20 @@ def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict
 
     # The run's fixed variables (they came after the settings file in play-run.sh too).
     lib = paths.vkd3d / c.vkd3d_prefix / "lib"
-    put("LD_PRELOAD", f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so", "fixed")
+    if engine == "larp":
+        put("LD_PRELOAD", preload(lib), "fixed")
+    else:
+        # vkx draws with its own Vulkan renderer: no vkd3d-proton, and the NVIDIA card (the
+        # Graphics card setting is larp's).
+        c.card = NVIDIA
     put("NATIV64_RUN", str(paths.larp_binary), "engine")
-    put("NATIV64_D3D12", "larp", "engine")
+    put("NATIV64_D3D12", engine, "engine")
     # The card's variables: "fixed" with NVIDIA, as before the setting, "card" with AMD.
     card_src = "fixed" if c.card == NVIDIA else "card"
     put("NATIV64_GPU", paths.card_name(c.card), card_src)
     put("NATIV64_WINDOW_TITLE", WINDOW_TITLE, "fixed")
+    if paths.window_icon.is_file():
+        put("NATIV64_WINDOW_ICON_PNG", str(paths.window_icon), "fixed")
     put("NATIV64_TIMEOUT", "0", "fixed")
     # The driver's shader cache, in a folder of the title's own. In NVIDIA's default folder
     # every program that starts applies its own size limit to all of it and removes what is
@@ -258,23 +281,38 @@ def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict
     c.errors += errors
     try:
         cap = table.by_id("captures")
-        if values.get(cap.id, cap.default) == "on":
+        if cap.applies(engine) and values.get(cap.id, cap.default) == "on":
             for k, v in captures(run_dir):
                 put(k, v, "captures")
     except KeyError:
         pass
 
     for k, v in items:
+        k = LEGACY_NAMES.get(k, k)
         if k in INPUT_VARS:
             c.notes.append(f"{k} is always unset for a run (manual input only); ignored")
             continue
-        if k == "NATIV64_D3D12" and v is not None and v != "larp":
-            c.warnings.append(f"{k}={v} ignored: the runner only accepts larp")
+        if k == "NATIV64_D3D12" and v is not None and v != engine:
+            c.warnings.append(f"{k}={v} ignored: the engine is chosen on the Play page ({engine})")
             continue
         if v is None:
             drop(k, "extra")
         else:
             put(k, v, "extra")
+    # ld.so splits LD_PRELOAD on spaces and colons with no escaping. Keep
+    # absolute names: a bare soname can pick up the runner's DT_RPATH build.
+    if c.source.get("LD_PRELOAD") == "fixed" and any(ch in str(lib) for ch in " :"):
+        if any(ch in str(paths.state) for ch in " :"):
+            c.errors.append(f"Cannot create a vkd3d preload link in {paths.state}: "
+                            "set XDG_STATE_HOME to a path without spaces or colons.")
+        else:
+            target = lib.absolute()
+            # Two installations sharing state must not retarget each other's links.
+            key = hashlib.sha256(os.fsencode(target)).hexdigest()
+            link = paths.state / "vkd3d-links" / key
+            c.preload_link = link, target
+            c.set["LD_PRELOAD"] = preload(link)
+
     gpu = c.set.get("NATIV64_GPU", RUN_NATIVE_GPU)  # unset: run-native.sh's
     if c.source.get("NATIV64_GPU") == "extra" and gpu != paths.card_name(c.card):
         c.notes.append(f"NATIV64_GPU={gpu} from the extra line picks the card; the driver's cache variables "
@@ -293,11 +331,16 @@ def compose(paths: Paths, table: Table, file_lines: dict[str, str], values: dict
         if k not in c.set and k not in seen:
             seen.append(k)
     c.unset = seen
-    return c.for_base({})
+    # private build only: begin
+    from . import owner_addons
+    owner_addons.apply(c, paths, table, values)
+    # private build only: end
+    # Keep the overrides unresolved until the caller supplies the child's environment.
+    return c
 
 
-def defaults(paths: Paths, table: Table, run_dir: str = RUN_DIR) -> Composed:
-    return compose(paths, table, {}, {s.id: s.default for s in table.switches}, "", run_dir)
+def defaults(paths: Paths, table: Table, run_dir: str = RUN_DIR, engine: str = "larp") -> Composed:
+    return compose(paths, table, {s.id: s.default for s in table.switches}, "", run_dir, engine)
 
 
 def differences(now: Composed, base: Composed) -> list[str]:

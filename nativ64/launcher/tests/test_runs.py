@@ -28,21 +28,21 @@ class Play(TempHome):
 
     def test_a_run_writes_its_folder_and_exit_line(self):
         core, name = self.core()
-        core.store.set_many({}, extra="FAKE_EXIT=3 FAKE_SHOW=VICTORY_DSP_GAIN")
-        core.store.set("VICTORY_DSP_GAIN", "1")
+        core.store.set_many({}, extra="FAKE_EXIT=3 FAKE_SHOW=LARP_DSP_GAIN")
+        core.store.set("LARP_DSP_GAIN", "1")
         rec = core.play()
         d = rec.log.parent
-        self.assertTrue(d.name.startswith("victory-world-") and len(d.name) == len("victory-world-") + 6)
+        self.assertTrue(d.name.startswith("nativ64-run-") and len(d.name) == len("nativ64-run-") + 6)
         self.assertEqual(d.parent, self.paths.state)
         self.assertTrue((d / "frames").is_dir())
         self.assertTrue(self.ended(core, rec))
         log = rec.log.read_text()
-        self.assertIn("env VICTORY_DSP_GAIN=1", log)
+        self.assertIn("env LARP_DSP_GAIN=1", log)
         self.assertTrue(log.endswith("exit 3\n"))
         env = (d / "run.env").read_text()
-        self.assertIn("# differs: VICTORY_DSP_GAIN=1", env)
+        self.assertIn("# differs: LARP_DSP_GAIN=1", env)
         self.assertNotIn("LARP_CAPTURE=", env)
-        self.assertEqual(history.parse_run_env(d / "run.env")[0], "VICTORY_DSP_GAIN=1    [settings file]")
+        self.assertEqual(history.parse_run_env(d / "run.env")[0], "LARP_DSP_GAIN=1    [launcher]")
         run = history.load_run(d, core.cache)
         self.assertEqual(run.exit, 3)
         self.assertEqual(run.summary["world"]["median"], 10.5)
@@ -136,7 +136,7 @@ class Play(TempHome):
         core.store.set_many({}, extra="not-a-var")
         with self.assertRaises(RunError):
             core.play()
-        self.assertEqual(list(self.paths.state.glob("victory-world-*")), [])
+        self.assertEqual(list(self.paths.state.glob("nativ64-run-*")), [])
 
 
 class Check(TempHome):
@@ -158,7 +158,7 @@ class Check(TempHome):
         """Core.check: the larp binary by default; a missing one is code -1 with the build command."""
         self.fake_game()
         script = self.root / "check.sh"
-        script.write_text('#!/bin/sh\necho "run=$NATIV64_RUN d3d=$NATIV64_D3D12"\n')
+        script.write_text('#!/bin/sh\necho "run=$NATIV64_RUN d3d=$NATIV64_D3D12 gpu=$NATIV64_GPU"\n')
         script.chmod(0o755)
         core = Core(self.paths, runner=Runner(self.paths, check_command=[str(script)]))
         self.fake_repo()
@@ -167,7 +167,7 @@ class Check(TempHome):
         self.assertIn("  ./build.sh", out.splitlines())
         binary = self.fake_larp_binary()
         code, out = core.check({"PATH": os.environ["PATH"]})
-        self.assertEqual((code, out.strip()), (0, f"run={binary} d3d=larp"))
+        self.assertEqual((code, out.strip()), (0, f"run={binary} d3d=larp gpu=NVIDIA"))
 
     def test_check_honors_an_explicitly_unset_renderer(self):
         self.fake_repo()

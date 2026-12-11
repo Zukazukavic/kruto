@@ -14,6 +14,8 @@ Review the terms before distributing a linked binary.
 | `larp-native/crates/larp-formats/src/xma.rs`, `src/xma/tables.rs` in that crate | FFmpeg WMA Pro, LGPL-2.1-or-later, used here under GPL-3.0-or-later | file headers |
 | `nativ64/crates/nativ64-larp/` | GPL-3.0-or-later | `LICENSE` |
 | `nativ64/` (the other crates and the launcher) | MIT OR Apache-2.0, with files that hold code copied from larp under GPL-3.0-or-later | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE`, `nativ64/THIRD_PARTY.md` |
+| `nativ64/crates/nativ64-vkx/` | MIT OR Apache-2.0 | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
+| `vkx-native/` (the donated vkx renderer) | Donated by the shared port's author; no separate licence file. Built into `libvkx.a` and linked into the GPL-3.0-or-later runner. | provenance in the tree's notes |
 | `native-d3d12/dxgi-wayland/` | MIT OR Apache-2.0 | `nativ64/LICENSE-MIT`, `nativ64/LICENSE-APACHE` |
 | `native-d3d12/patches/windows-rs/` (changes to the `windows` crates) | MIT OR Apache-2.0, as those crates | the crates' own licence files |
 | `patches/vkd3d-proton/` (changes to vkd3d-proton) | LGPL-2.1-or-later, as vkd3d-proton | vkd3d-proton's `COPYING` |
@@ -52,6 +54,21 @@ provider but does not extract or convert the DLL. To repackage, use this release
 `lib/fsr4/assets` as the build input. `lib/fsr4/assets.sha256` lists each stored file;
 the sidecar's compiled catalog maps shader requests to those files and checks hashes
 when it loads them. AMD does not sponsor this project.
+
+## Bundled vkx renderer, custom shaders and the DLSS 5 drop-in
+
+The vkx renderer (`vkx-native/`) is donated code, built into `libvkx.a` and linked into the
+runner. The release bundles the libraries it needs beyond glibc and the driver in `lib/deps/`:
+SDL3 (zlib), libzstd (BSD-3-Clause/GPL-2.0 dual), liburing (MIT/LGPL-2.1 dual) and the C++
+runtime. The build also uses glslc, libblake3 and SPIRV-Tools (Apache-2.0/CC0) at build time.
+
+The custom shader pack in `lib/vkx-shaders/` is the donated renderer's built shaders, staged
+from a build input (`NATIV64_VKX_SHADERS`); the public source does not hold it.
+
+NVIDIA's DLSS 5 neural rendering library (`nvngx_dlssnr.dll`) is **not** bundled: it is
+NVIDIA's proprietary binary with no redistribution licence. It is a user drop-in (see the
+README); `package.sh` refuses to package it. The NGX static library linked at build time is
+under the NVIDIA RTX SDKs licence above.
 
 No game files, console system files or anything extracted from them are part of this
 repository or of the release.

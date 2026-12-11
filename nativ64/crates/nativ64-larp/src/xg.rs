@@ -56,7 +56,7 @@ const TILED_UNDEFINED: u32 = 2;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
 
-/// `VICTORY_XG_CONSOLE_DEFAULTS=1`: the console's documented defaults where ours differ, an
+/// `NATIV64_XG_CONSOLE_DEFAULTS=1`: the console's documented defaults where ours differ, an
 /// unordered-access texture in the 64 KiB XOR render mode (as render targets) and a 2D tiled
 /// resource (layout 2) in 64 KiB display mode, which the computer then also calls tiled. One
 /// name for both sides: the renderer's own copy of this rule (`victory-gpu`'s `resource.rs`)
@@ -69,10 +69,10 @@ fn console_defaults() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_XG_CONSOLE_DEFAULTS").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("NATIV64_XG_CONSOLE_DEFAULTS").is_ok_and(|v| v.trim() == "1");
         if on {
             eprintln!(
-                "nativ64-larp: VICTORY_XG_CONSOLE_DEFAULTS=1: xg picks 64KB_R_X for \
+                "nativ64-larp: NATIV64_XG_CONSOLE_DEFAULTS=1: xg picks 64KB_R_X for \
                  unordered-access textures and 64KB_D for 2D tiled ones (the renderer must \
                  follow the same switch)"
             );
@@ -138,7 +138,7 @@ fn note_default_differs(desc: &ResourceDesc, pick: Swizzle, console: bool) {
     eprintln!(
         "nativ64-larp: xg: {what} left to the library (dimension {}, flags {:#x}, layout {}, \
          format {}, {}x{}x{}): mode {} (the console's default: {theirs}; \
-         VICTORY_XG_CONSOLE_DEFAULTS {})",
+         NATIV64_XG_CONSOLE_DEFAULTS {})",
         desc.dimension,
         desc.flags,
         desc.layout,
@@ -679,7 +679,7 @@ extern "win64" fn unused(this: This) -> HRESULT {
 }
 
 /// Slot 0x60, whether the resource is tiled (a bool, read from the low byte): with
-/// `VICTORY_XG_CONSOLE_DEFAULTS=1` whether its layout is 2, else as an unused slot.
+/// `NATIV64_XG_CONSOLE_DEFAULTS=1` whether its layout is 2, else as an unused slot.
 extern "win64" fn tiled(this: This) -> HRESULT {
     if console_defaults() {
         HRESULT::from(computer(this).desc.layout == TILED_UNDEFINED)
@@ -883,7 +883,7 @@ mod tests {
     }
 
     thread_local! {
-        /// `VICTORY_XG_CONSOLE_DEFAULTS` for this test thread.
+        /// `NATIV64_XG_CONSOLE_DEFAULTS` for this test thread.
         pub(super) static CONSOLE_DEFAULTS: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
     }

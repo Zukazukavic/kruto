@@ -42,6 +42,14 @@ pub const IID: Guid = Guid::new(
     [0x82, 0xc6, 0x66, 0xdf, 0xdc, 0x9e, 0x9a, 0x44],
 );
 
+/// The extended interface used for durable licence acquisition (slots 71 and 72).
+pub const DURABLES_IID: Guid = Guid::new(
+    0x2d42_fea5,
+    0xe71d,
+    0x4b76,
+    [0x97, 0xcd, 0xc5, 0x0a, 0xfb, 0xb3, 0xae, 0x5d],
+);
+
 /// The documented "failed to communicate with the store network".
 pub const E_NETWORK: HRESULT = 0x8924_5301u32 as i32;
 
@@ -717,8 +725,16 @@ extern "win64" fn unregister_license_lost(_: This, _: Handle, _: u64, _: bool) -
     true
 }
 
-/// `XStoreAcquireLicenseForDurablesAsync(context, store id, block)`: the user owns no
-/// durables, the licence is not valid.
+// private build only: begin
+#[cfg(feature = "owner-durables")]
+mod owner;
+#[cfg(feature = "owner-durables")]
+pub fn init_durables() {
+    std::sync::LazyLock::force(&owner::IDS);
+}
+// private build only: end
+
+/// Acquire a durable licence by store id, without contacting the store.
 extern "win64" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -726,11 +742,15 @@ extern "win64" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     used(71);
-    note(format_args!(
-        "XStoreAcquireLicenseForDurablesAsync {:?}: not owned",
-        text(store_id).unwrap_or_default()
-    ));
-    licence(false, block)
+    let id = text(store_id).unwrap_or_default();
+    #[cfg(not(feature = "owner-durables"))]
+    let owned = false;
+    // private build only: begin
+    #[cfg(feature = "owner-durables")]
+    let owned = owner::IDS.contains(&id);
+    // private build only: end
+    tracing::debug!(store_id = %id, owned, "store: durable query");
+    licence(owned, block)
 }
 extern "win64" fn license_for_durables_result(
     _: This,
@@ -833,11 +853,11 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     product_page_ui_async,           // 75
     product_page_ui_result,          // 76
 );
-static IIDS: [Guid; 1] = [IID];
+static IIDS: [Guid; 2] = [IID, DURABLES_IID];
 
 /// The store object for `QueryApiImpl`.
 pub fn query(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
-    (*api == PROVIDER && *iid == IID).then(|| new_object(&VTBL, &IIDS))
+    (*api == PROVIDER && IIDS.contains(iid)).then(|| new_object(&VTBL, &IIDS))
 }
 
 #[cfg(test)]
@@ -857,18 +877,40 @@ mod tests {
         }
     }
 
-    struct Store(*mut c_void);
+    pub(super) struct Store(*mut c_void);
     impl Store {
         fn new() -> Store {
+            Self::with_iid(&IID)
+        }
+        pub(super) fn with_iid(iid: &Guid) -> Store {
             let mut obj = std::ptr::null_mut();
             // SAFETY: valid GUIDs and out pointer.
-            assert_eq!(unsafe { QueryApiImpl(&PROVIDER, &IID, &mut obj) }, S_OK);
+            assert_eq!(unsafe { QueryApiImpl(&PROVIDER, iid, &mut obj) }, S_OK);
             assert!(!obj.is_null());
             Store(obj)
         }
         fn m<F: Copy>(&self, slot: usize) -> F {
             // SAFETY: each caller names the slot's real signature.
             unsafe { method(self.0, slot) }
+        }
+        pub(super) fn durable_valid(&self, id: &CStr) -> bool {
+            let acquire: extern "win64" fn(
+                This,
+                Handle,
+                *const c_char,
+                *mut AsyncBlock,
+            ) -> HRESULT = self.m(0x238 / 8);
+            let result: extern "win64" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT =
+                self.m(0x240 / 8);
+            let mut b = block();
+            assert_eq!(acquire(self.0, self.context(), id.as_ptr(), &mut b), S_OK);
+            assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+            let mut licence = std::ptr::null();
+            assert_eq!(result(self.0, &mut b, &mut licence), S_OK);
+            assert!(!licence.is_null());
+            let valid = self.m::<extern "win64" fn(This, Handle) -> bool>(22)(self.0, licence);
+            self.m::<extern "win64" fn(This, Handle)>(23)(self.0, licence);
+            valid
         }
         fn context(&self) -> Handle {
             let f: extern "win64" fn(This, *const c_void, *mut Handle) -> HRESULT = self.m(3);
@@ -898,6 +940,11 @@ mod tests {
             persistent_local_storage_mb: Some(2048),
             ..TitleConfig::default()
         }
+    }
+
+    #[test]
+    fn extended_interface_returns_invalid_licence_for_empty_id() {
+        assert!(!Store::with_iid(&DURABLES_IID).durable_valid(c""));
     }
 
     #[test]
@@ -1184,3 +1231,8 @@ mod tests {
         assert!(query(&PROVIDER, &PROVIDER).is_none());
     }
 }
+
+// private build only: begin
+#[cfg(test)]
+mod owner_tests;
+// private build only: end

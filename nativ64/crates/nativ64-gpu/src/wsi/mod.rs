@@ -15,11 +15,12 @@ mod layout;
 mod policy;
 #[cfg(test)]
 use layout::aspect_fit;
+pub mod external;
 pub mod wayland;
 pub mod x11;
 
 /// Default title for renderer-backed runs. Keep in sync with `nativ64_launcher.WINDOW_TITLE`.
-pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.3.5";
+pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.5.0";
 
 /// What a backend's keyboard does, as the key observer is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,13 @@ pub enum KeyEvent {
     Focus(bool),
 }
 
+/// Whether the desktop cursor is hidden over the game's window: nativ64's default, unless
+/// `NATIV64_CURSOR=show` (the rule the Wayland and X11 windows follow, for a window nativ64 does
+/// not own).
+pub fn hide_cursor_over_game() -> bool {
+    policy::hide_window_cursor()
+}
+
 static KEY_OBSERVER: OnceLock<fn(KeyEvent)> = OnceLock::new();
 
 /// Sets the process's key observer; false (and the first one stays) if one is set already. It
@@ -40,6 +48,10 @@ static KEY_OBSERVER: OnceLock<fn(KeyEvent)> = OnceLock::new();
 pub fn set_key_observer(observer: fn(KeyEvent)) -> bool {
     KEY_OBSERVER.set(observer).is_ok()
 }
+
+/// The tests that use the process-wide key observer run one at a time.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Tells the key observer, if there is one.
 pub(crate) fn key_event(event: KeyEvent) {
@@ -79,9 +91,10 @@ mod tests {
     #[test]
     fn the_key_observer_is_told_and_set_once() {
         fn record(e: KeyEvent) {
-            TOLD.lock().unwrap().push(e);
+            TOLD.lock().unwrap_or_else(|e| e.into_inner()).push(e);
         }
         fn other(_: KeyEvent) {}
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(set_key_observer(record));
         assert!(!set_key_observer(other), "the first one stays");
         key_event(KeyEvent::Focus(true));

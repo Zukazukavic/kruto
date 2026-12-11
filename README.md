@@ -13,9 +13,9 @@ Use the release tarball. You do not need `build.sh` unless you are building from
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.3.5-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.3.5-x86_64.tar.zst
-   cd nativ64-linux-1.3.5-x86_64
+   sha256sum -c nativ64-linux-1.5.0-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.0-x86_64.tar.zst
+   cd nativ64-linux-1.5.0-x86_64
    ```
 
 2. Create `~/.config/nativ64-launcher/` if needed. In that folder, write `config.toml`
@@ -28,15 +28,22 @@ Use the release tarball. You do not need `build.sh` unless you are building from
    This is the only file you need to edit.
 3. Optionally run `./run.sh --self-check`. Its card lines list the NVIDIA and AMD cards it
    found. One vendor is enough. This check does not choose the card or read any game files.
-4. Run `./run.sh` to open the launcher. On **Settings**, choose **Graphics card** and load
-   a profile for that card and your screen. The launcher starts on NVIDIA, even on an AMD-only
-   machine. It does not switch on its own. Set **Graphics card** to **AMD** and load an AMD
-   profile before you press Prepare or Play. Set the upscaler, render scale, frame cap and diagnostics profiles here.
-   You do not need environment variables.
-5. On **Prepare**, press **Prepare** to translate shaders before playing. This is optional
-   and reduces first-run stutter. Prepare again if you change cards. A message about a
-   previous prepare means the shader cache was for another card, not that yours is wrong.
-6. On **Run**, press **Play**.
+4. Run `./run.sh` to open the launcher. It opens on **Play**; Settings are sidebar pages on
+   the left. On **Play**, choose the **Engine** and a profile for your card and screen, then
+   press **Load**. On an NVIDIA card the default engine is **vkx** (the direct-Vulkan
+   renderer); on AMD it is **larp**. See [Two engines](#two-engines). The launcher starts on
+   NVIDIA, even on an AMD-only machine: set **Graphics card** to **AMD** and load an AMD
+   profile before you press Prepare or Play. You do not need environment variables.
+5. On **Prepare** (under Settings > Advanced), press **Prepare** to build the shader cache
+   before playing. This is optional and reduces first-run stutter. Prepare again if you change
+   cards. A message about a previous prepare means the cache was for another card, not that
+   yours is wrong.
+6. On **Play**, press **Play**.
+
+The edition's offline add-ons are on by default; `run.sh` seeds the IDs file on first start.
+To play without them, choose **Base game only** under **Settings > Advanced > Add-ons**.
+DLSS 5 neural rendering needs your own `nvngx_dlssnr.dll` drop-in; see
+[DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in).
 
 See [hardware settings](#choosing-settings-for-your-hardware), [Reporting a problem](#reporting-a-problem)
 or [Known issues](#known-issues). To compile the port yourself, see [Build from source](#build-from-source).
@@ -72,10 +79,56 @@ its version of Direct3D 12 and its GPU.
 
 The Python and Qt launcher loads presets, prepares the shader cache and starts runs.
 
+## Two engines
+
+The port has two renderers. Choose the engine on **Play**; the choice is saved.
+
+- **vkx** (default on NVIDIA) is a direct-Vulkan renderer adapted from a C++ port its author
+  donated. It runs the title's console D3D12 without vkd3d-proton and uses the custom shader
+  pack in `lib/vkx-shaders/`. It needs an NVIDIA card; the launcher offers it only with a
+  vkx-capable runner and an NVIDIA card, and falls back to larp otherwise. Its profiles are
+  `vkx 1440p DLSS`, `vkx 1080p DLSS`, `vkx 4K DLSS`, `vkx 1440p DLSS 5` and `vkx diagnostics`.
+  Under vkx, **Settings > Graphics > vkx** holds the engine's options: Shaders (Custom /
+  Translated), DLSS and ray reconstruction, Neural rendering (DLSS 5), HDR, FOV and the game
+  settings. F9 steps the performance overlay; a corner indicator shows shaders building.
+- **larp** (default on AMD, and the fallback) turns the console's D3D12 into standard D3D12
+  and runs it on vkd3d-proton. Its profiles are the NVIDIA/AMD presets below. Most of this
+  guide's settings (upscaler, render scale, holds, pipeline options) are larp's.
+
+A launcher upgraded from before 1.5.0 on an NVIDIA card moves to vkx automatically, because
+older launchers never saved an engine choice. Pick larp explicitly to stay on it.
+
+### Custom shaders
+
+vkx loads the donated renderer's built shaders from `lib/vkx-shaders/` (**Shaders = Custom**,
+the default). They draw the car glass and the rest correctly. Set **Shaders = Translated** to
+make vkx translate every program itself instead. Without the pack vkx also translates
+everything.
+
+### DLSS 5 neural rendering (drop-in)
+
+vkx can use NVIDIA's DLSS 5 neural rendering library. The release does not bundle
+`nvngx_dlssnr.dll`: it is NVIDIA's proprietary binary with no redistribution licence. Place
+your own copy — the unmodified 310.9.16.0 build from a game you own — in `lib/dlss-nr/` of the
+unpacked release, or in `~/.local/share/nativ64/dlss-nr/`. The runner loads only that known
+build (it checks the SHA-256) and refuses any other file. Turn on **Neural rendering** under
+Graphics > vkx, or load `vkx 1440p DLSS 5`. The Play page notes when Neural rendering is on
+and no file is found. The other DLSS features (SR, FG, ray reconstruction) use the
+driver-installed NGX models and need no drop-in.
+
+### Offline add-ons
+
+The edition's offline add-ons are on by default. On first start `run.sh` seeds
+`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
+store reports them owned; an existing file is never overwritten. To play without them, choose
+**Base game only** under **Settings > Advanced > Add-ons > Offline add-ons**. The switch shows
+only when the IDs file exists. Deleting the file alone does not turn the add-ons off, because
+`run.sh` seeds it again; use the setting.
+
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.3.5 in their titles. Load a hardware
-preset in Settings, or choose each setting yourself. The Help tab opens the local guide.
+The launcher and the game window show version 1.5.0 in their titles. Load a hardware
+preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
 It offers health, wanted level, weather, clock, money and vehicle controls.
@@ -102,6 +155,10 @@ It offers health, wanted level, weather, clock, money and vehicle controls.
 - PipeWire or PulseAudio.
 - Python 3.11 or newer for the launcher, and PySide6 for its window. The command line works
   without PySide6.
+  - Arch/CachyOS: `sudo pacman -S pyside6`
+  - Fedora: `sudo dnf install python3-pyside6`
+  - Debian/Ubuntu: `sudo apt install python3-pyside6.qtwidgets`
+  - Other distributions: `python3 -m pip install --user PySide6`
 - 16 GB of graphics memory and 32 GB of RAM or more. See
   [Graphics memory and RAM](#graphics-memory-and-ram).
 
@@ -178,11 +235,10 @@ Resolution sets the output size, including the swap chain. Loading a preset star
 switch defaults. The plain presets leave Upscaler off, so the game renders at two thirds of
 each output dimension and upscales the result on a 16:9 screen.
 
-For full resolution, set **Render scale (upscaler off)** to **Native (full resolution)**
-(`LARP_NATIVE_RENDER=1`) and restart. TAA2 still smooths edges. At 4K the game now draws
-3840x2160 instead of 2560x1440. Ultrawide already draws at full resolution.
-The matching profiles are `NVIDIA 1080p native`, `NVIDIA 1440p native`, `NVIDIA 4K native`,
-`AMD 1080p native`, `AMD 1440p native` and `AMD 4K native`.
+For full resolution at 1080p or 1440p, set **Render scale (upscaler off)** to **Native
+(full resolution)** (`LARP_NATIVE_RENDER=1`) and restart. TAA2 still smooths edges. The
+matching profiles are `NVIDIA 1080p native`, `NVIDIA 1440p native`, `AMD 1080p native` and
+`AMD 1440p native`.
 
 For an ultrawide screen, set Resolution to 2560x1080, 3440x1440 or 5120x1440. The scene
 fills the screen and the HUD stays in a centered 16:9 area at its normal size. Radar
@@ -191,6 +247,18 @@ now and then a piece of the HUD comes out stretched for a frame.
 
 The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. All NVIDIA
 presets enable the driver's Smooth Motion. The AMD presets leave it off.
+
+### Why there is no 4K native profile
+
+Native render smears textures across the screen once the game draws more than 2560x1440.
+At 4K the game normally draws 2560x1440 and upscales, and that looks right. Native 4K draws
+3840x2160 and smears, with or without Smooth Motion. The cause isn't known yet. The likely
+one is a buffer in the game that stays sized for a 2560x1440 render. For sharper 4K,
+use `NVIDIA 4K DLSS` or `AMD 4K FSR`. Both draw 2560x1440, inside the limit.
+
+Ultrawide hits the same problem. The game draws ultrawide at full resolution, so 3440x1440
+and 5120x1440 go over the limit and smear. 2560x1080 stays under it but hasn't been played
+yet. Until this is fixed, ultrawide at 3440x1440 or wider is not recommended.
 
 ### Upscalers
 
@@ -218,6 +286,16 @@ The play presets use `no_descriptor_heap` to avoid a path that drew red lines on
 and deformed mouths on AMD. They also enable XMA audio, decode Opus on its own thread and honor the game's thread
 priorities. Linux chooses which CPUs run the threads. To restore the game's CPU masks, turn on
 **Apply the title's thread affinity** (`NATIV64_THREAD_AFFINITY=1`).
+The game is told about all of the PC's processors but one, at most 31, the most its processor
+mask can take. **Processors the game sees** (`NATIV64_CPU_LIMIT`) sets another count, from 1 to 31.
+
+The Sound and game page has a group of fixes for running above 30 fps and for bugs the
+console version also has. Frame-rate fixes (swimming, ropes, the game timer, loading
+deadlines), water that steps on the game's 30 Hz tick, GI probe budgets that follow frame
+time, a render thread that wakes on the GPU's signal and a skipped per-frame cache flush are
+on unless you turn them off. **Game bug fixes** (17 of them: animals, AI stalls, weather, GPS,
+turrets) is off in a fresh launcher and on in every play preset. If water ever freezes, turn
+off **Water steps at 30 Hz** and tell us where it happened.
 
 | Extra variable in each play preset | What it does |
 | --- | --- |
@@ -225,6 +303,7 @@ priorities. Linux chooses which CPUs run the threads. To restore the game's CPU 
 | `LARP_NULL_RETURNED_SLOTS=1` | Clears each returned view slot with a matching null descriptor so it no longer points at the old resource. |
 | `LARP_HOLD_RELEASED_S=60` | Keeps released game textures for up to 60 seconds so late reads can still see their contents. |
 | `LARP_HOLD_HEAPS_S=600` | Keeps empty streamed texture heaps mapped for up to 600 seconds so late reads don't hit unmapped memory. |
+| `LARP_HOLD_RELEASED_MB=6144` | Native presets only. Holds up to 6 GB of released textures instead of 2 GB, a test against texture flashing at native 1440p. |
 | `LARP_QUAD_VARIANT_STRICT=1` | Skips a draw if its quad mask variant isn't ready rather than drawing it unmasked. |
 
 ### Window system
@@ -328,6 +407,8 @@ without saves or screenshots. Load your play profile again afterwards.
 - The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
   explicit `NATIV64_WINDOW_BACKEND=x11` to let the runner try Wayland first.
 - Screen-edge HUD placement can stretch some elements. Switch back to the centered layout.
+- Native render scale smears textures above a 2560x1440 render: 4K native and ultrawide at
+  3440x1440 or wider. See [Why there is no 4K native profile](#why-there-is-no-4k-native-profile).
 - The shader cache key changed. Run Prepare or let the first start rebuild the cache.
 
 - Driving can hitch for up to about a second. In the logged runs the longest hitches were the
@@ -346,6 +427,8 @@ without saves or screenshots. Load your play profile again afterwards.
 Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
 C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
 Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
+For the vkx renderer you also need clang, glslc, and the SDL3, libzstd, liburing, libblake3 and
+SPIRV-Tools development packages.
 
 ```
 git clone <this repository>
@@ -370,10 +453,11 @@ cd <its folder>
 7. reads the Linux NGX headers and static library from [NVIDIA/DLSS](https://github.com/NVIDIA/DLSS)
    at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
    at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
-8. builds `nativ64-run` with larp, and a second one with larp's diagnostics
-   (`--no-diagnostics` skips it);
-9. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
-10. stages everything with the launcher in `build/stage`, laid out as the release.
+8. builds the vkx renderer (`libvkx.a` from `vkx-native/` with clang, NGX from the DLSS SDK);
+9. builds `nativ64-run` with larp, vkx and the offline add-ons, and a second one with larp's
+   diagnostics (`--no-diagnostics` skips it);
+10. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
+11. stages everything with the launcher in `build/stage`, laid out as the release.
 
 Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
 `CARGO_TARGET_DIR` moves cargo's output, `VKD3D_SRC` uses a local vkd3d-proton clone,
@@ -388,6 +472,12 @@ Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of
 stages them beside the sidecar. Without them the source build still supports FSR 3.1.
 Packaging requires the complete runtime set, not the SDK DLL or the extraction workspace.
 
+The custom shader pack is a build input too. Set `NATIV64_VKX_SHADERS` to a folder of the
+donated renderer's built shaders (`<hash>.spv` and `.desc`) to stage them in `lib/vkx-shaders/`.
+Without it the release still runs vkx, which translates every program itself. The public source
+does not hold the pack. The DLSS 5 neural rendering DLL is never staged: it is a user drop-in
+(see [DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in)), and `package.sh` refuses it.
+
 `./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
 libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
 loader, and it refuses to package a file that holds a path of the build machine.
@@ -396,7 +486,8 @@ loader, and it refuses to package a file that holds a path of the build machine.
 
 | Folder | What it is |
 | --- | --- |
-| `nativ64/` | The loader, the system services (`crates/nativ64`, `nativ64-gpu`, `nativ64-loader`), the glue to larp (`crates/nativ64-larp`) and the launcher |
+| `nativ64/` | The loader, the system services (`crates/nativ64`, `nativ64-gpu`, `nativ64-loader`), the glue to larp (`crates/nativ64-larp`) and to vkx (`crates/nativ64-vkx`), and the launcher |
+| `vkx-native/` | The donated direct-Vulkan renderer (vkx), built into `libvkx.a` by its own CMake |
 | `larp-native/` | The larp crates nativ64 builds, ported to Linux. larp's replacement shaders are fetched by `build.sh` |
 | `native-d3d12/` | `dxgi-wayland` (DXGI on Wayland or X11) and the patches to the `windows` crates |
 | `patches/vkd3d-proton/` | Our vkd3d-proton patches: `diag2` (diagnostics and pipeline statistics), `scratch-counts`, `bigheap` |
@@ -407,7 +498,8 @@ loader, and it refuses to package a file that holds a path of the build machine.
 ## Licences
 
 Larp and the code copied from it use GPL-3.0-or-later. Other components keep their own
-licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) before distributing a binary.
+licences. NGX is proprietary. The vkx renderer is donated code and the DLSS 5 neural rendering
+DLL is NVIDIA's, never bundled. See [LICENSES.md](LICENSES.md) before distributing a binary.
 
 ## Credits
 
@@ -416,6 +508,8 @@ licences. NGX is proprietary. See [LICENSES.md](LICENSES.md) before distributing
 - [VIctory](https://github.com/Marvisak/VIctory) and its forks, and
   [larp](https://github.com/gamingwithhomie/larp) with its contributors and its AMD fork. The
   renderer is their work, ported to Linux.
+- The author of the shared C++ port, who donated the vkx renderer and its built shaders. vkx
+  adapts their renderer, translator and host core; the custom shader pack is their work.
 - [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton) and
   [dxil-spirv](https://github.com/HansKristian-Work/dxil-spirv).
 - Microsoft's [DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler) and

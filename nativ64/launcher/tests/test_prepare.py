@@ -4,11 +4,13 @@ The fake prints the lines `nativ64-run --prepare` documents and does no work; no
 starts the real program or the title.
 """
 
+import fcntl
 import io
 import os
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -119,7 +121,7 @@ class Lines(unittest.TestCase):
         p.feed("prepare: step shaders total=19110")
         self.assertEqual((p.step, p.total, p.done), ("shaders", 19110, 0))
         p.feed("prepare: shaders 1200/19110 translated=1100 there=97 failed=3")
-        self.assertEqual(p.status(), "Shaders: 1200 of 19110 (1100 translated, 97 already there, 3 failed)")
+        self.assertEqual(p.status(), "Shaders: 1200 of 19110 (1100 translated, 97 already there, 0 skipped (expected), 3 failed)")
         self.assertAlmostEqual(p.fraction(), 1200 / 19110)
         p.feed("prepare: failed shader 6b82bc7d22016cb5 LDS")
         p.feed("prepare: step pipelines total=2553 there=3 failed-before=0 todo=2550 fingerprint=ab")
@@ -130,11 +132,21 @@ class Lines(unittest.TestCase):
                "pipelines_made=4 pipelines_there=5 pipelines_failed=6 why=a play run started")
         p.feed("exit 4")
         self.assertEqual((p.end, p.exit, p.failures), ("stopped", 4, 1))
-        self.assertEqual(p.status(), "Prepare stopped in 12 s. Shaders: 1 translated, 2 already there, 3 failed. "
+        self.assertEqual(p.status(), "Prepare stopped in 12 s. Shaders: 1 translated, 2 already there, 0 skipped (expected), 3 failed. "
                                      "Pipelines: 4 made, 5 already there, 6 failed. (a play run started)")
         r = prep.Progress()
         r.feed("prepare: refused a play run is up (pid 7): prepare once it has ended")
         self.assertEqual(r.status(), "Not started: a play run is up (pid 7): prepare once it has ended")
+
+    def test_expected_skips_are_separate_from_failures(self):
+        p = prep.Progress()
+        p.feed("prepare: skipped shader 123 malformed shader: no DXIL part "
+               "(expected: PC shader in a package DLL the title does not load)")
+        self.assertEqual(p.failures, 0)
+        p.feed("prepare: shaders 26599/26599 translated=25753 there=0 failed=0 skipped=232 duplicates=614 unreadable=0")
+        self.assertIn("232 skipped (expected), 0 failed", p.status())
+        p.feed("prepare: end done seconds=72 shaders_skipped=232 shaders_failed=1")
+        self.assertIn("232 skipped (expected), 1 failed", p.status())
 
     def test_prepares_are_never_titles(self):
         run = ["/x/release/nativ64-run", "--timeout", "0", "--data", "/g", "/g/t.exe"]
@@ -146,6 +158,17 @@ class Lines(unittest.TestCase):
 
 
 class Stamp(TempHome):
+    def test_shader_readiness_distinguishes_why_prepare_is_needed(self):
+        binary = self.root / "runner"
+        self.assertEqual(prep.shader_state(binary, {}), "missing-binary")
+        binary.touch()
+        self.assertEqual(prep.shader_state(binary, {}), "never")
+        stamp = dict(binary=str(binary), binary_size="0", binary_mtime=str(int(binary.stat().st_mtime)))
+        self.assertEqual(prep.shader_state(binary, stamp), "ready")
+        self.assertEqual(prep.shader_state(binary, dict(stamp, binary_size="1")), "earlier-build")
+        self.assertEqual(prep.shader_state(binary, dict(stamp, host="AMD"), "NVIDIA"), "other-card")
+        self.assertEqual(prep.shader_state(binary, stamp, "NVIDIA", "AMD"), "other-card")
+
     def test_the_hint_follows_the_binary(self):
         b = self.root / "nativ64-run"
         self.assertFalse(prep.unprepared(b, {}), "no binary: nothing to prepare")
@@ -227,6 +250,92 @@ class Cli(PrepareHome):
         wait_for(lambda: not self.c.runner.running(rec))
 
 
+class Rebuild(PrepareHome):
+    def test_confirmed_cache_only_then_prepare_for_selected_card(self):
+        c, cache = self.c, self.preparer.cache
+        c.store.set("card", "amd")
+        entries = ["shaders/aa/bin", "pipelines/library", "mesa-cache/a", "nvidia-glcache/b",
+                   "prepare-files.txt", "prepare-failed.txt", "prepare-stamp.txt", "prepare-card.txt",
+                   "vkd3d/vkd3d-proton.nativ64-run.cache", "vkd3d/vkd3d-proton.nativ64-run.cache.write"]
+        for path in [*entries, "unrelated", "vkd3d/other", "prepare.lock"]:
+            (cache / path).parent.mkdir(parents=True, exist_ok=True)
+            (cache / path).write_text("original")
+        (cache / "shaders" / "link").symlink_to(cache / "unrelated")
+        lock_inode = self.preparer.lock.stat().st_ino
+        plan = c.cache_inventory()
+        self.assertGreater(plan.size, 0)
+        self.assertIn("shaders", dict(plan.entries))
+        self.assertNotIn("unrelated", dict(plan.entries))
+        # The fixture records a new stamp only when asked.
+        c.store.set_many({}, extra="FAKE_PREPARE=done")
+        rec = c.prepare(clear=plan)
+        self.preparer.finish()
+        self.assertIn("end done", self.preparer.log.read_text())
+        self.assertEqual(rec.card, self.paths.card_name("amd"))
+        for name in entries:
+            self.assertFalse((cache / name).exists(), name)
+        for name in ("unrelated", "vkd3d/other", "prepare.lock"):
+            self.assertEqual((cache / name).read_text(), "original")
+        self.assertEqual(self.preparer.lock.stat().st_ino, lock_inode)
+
+    def test_refuses_game_prepare_and_locked_cache_after_preview(self):
+        cache = self.preparer.cache
+        cache.mkdir(parents=True)
+        marker = self.preparer.stamp
+        marker.write_text("keep")
+        plan = self.c.cache_inventory()
+        for target, method in ((self.c, "run_up"), (self.preparer, "running")):
+            with patch.object(target, method, return_value=True), self.assertRaisesRegex(prep.PrepareError, "finish"):
+                self.c.prepare(clear=plan)
+        with self.preparer.lock.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(prep.PrepareError, "prepare.lock"):
+                self.c.prepare(clear=plan)
+        self.assertEqual(marker.read_text(), "keep")
+        self.assertFalse(self.preparer.log.exists())
+
+    def test_custom_vkd3d_directory_and_other_program_caches_stay_put(self):
+        cache = self.preparer.cache
+        custom = self.root / "shared"
+        custom.mkdir()
+        (cache / "vkd3d").mkdir(parents=True)
+        survivors = [custom / "vkd3d-proton.nativ64-run.cache", cache / "vkd3d/vkd3d-proton.other.cache",
+                     cache / "vkd3d/vkd3d-proton.nativ64-run.cache"]
+        for path in survivors:
+            path.write_text("keep")
+        self.c.store.set_many({}, extra=f"VKD3D_SHADER_CACHE_PATH={custom}")
+        self.c.prepare(clear=self.c.cache_inventory())
+        self.preparer.finish()
+        for path in survivors:
+            self.assertEqual(path.read_text(), "keep")
+
+    def test_launcher_cannot_start_play_while_rebuild_owns_start_lock(self):
+        from nativ64_launcher.shader_cache import launch_lock
+        with launch_lock(self.paths.state):
+            with self.assertRaisesRegex(RunError, "rebuilding shaders"):
+                self.c.play()
+            with self.assertRaisesRegex(prep.PrepareError, "rebuilding shaders"):
+                self.c.prepare()
+
+    def test_refuses_link_and_save_overlap_and_new_entries_after_preview(self):
+        cache = self.preparer.cache
+        cache.mkdir(parents=True)
+        shaders = cache / "shaders"
+        shaders.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(prep.PrepareError, "file type"):
+            self.c.cache_inventory()
+        shaders.unlink()
+        shaders.mkdir()
+        plan = self.c.cache_inventory()
+        self.preparer.stamp.touch()
+        with self.assertRaisesRegex(prep.PrepareError, "changed"):
+            self.c.prepare(clear=plan)
+        self.c.store.set_many({}, extra=f"XDG_DATA_HOME={shaders}")
+        with self.assertRaisesRegex(prep.PrepareError, "protected folder"):
+            self.c.cache_inventory()
+        self.assertTrue(shaders.is_dir())
+
+
 class Window(PrepareHome):
     def setUp(self):
         super().setUp()
@@ -234,6 +343,7 @@ class Window(PrepareHome):
 
         from nativ64_launcher import gui
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        self.fake_game(installed=True)
         self.w = gui.MainWindow(self.c)
 
     def tearDown(self):
@@ -257,12 +367,67 @@ class Window(PrepareHome):
     def ticked(self, pred):
         return self.pump(lambda: (self.w.tick() or True) and pred())
 
+    def test_last_prepare_without_stamp(self):
+        self.assertFalse(self.preparer.stamp.exists())
+        self.assertEqual(self.w.prepare_page.last.text(), "never")
+
+    def test_shader_details_warn_only_for_failures(self):
+        page, play = self.w.prepare_page, self.w.run_page
+        self.preparer.cache.mkdir(parents=True, exist_ok=True)
+        self.preparer.log.parent.mkdir(parents=True, exist_ok=True)
+        for failed in (1, 0):
+            with self.subTest(failed=failed):
+                self.preparer.stamp.write_text(f"finished=1\nshaders_skipped=232\nshaders_failed={failed}\n")
+                page.show_stamp()
+                play.show_shaders("ready", True, None, page.stamp)
+                self.preparer.log.write_text(f"prepare: end done shaders_skipped=232 shaders_failed={failed}\n")
+                page.follow()
+                for label in (page.last, page.status, play.shaders):
+                    self.assertIn(f"232 skipped (expected), {failed} failed", label.text())
+                for label in (page.last, page.status):
+                    self.assertEqual(bool(label.styleSheet()), bool(failed))
+                self.assertEqual(play.badges["Shaders"].text(), "check" if failed else "ok")
+                self.assertIn("PC shaders", play.shader_details.toolTip())
+
+    def test_last_prepare_without_valid_finish_time(self):
+        self.preparer.cache.mkdir(parents=True, exist_ok=True)
+        for entry in ("finished=0", "binary=/fixture", "finished=unknown", "finished=1e999"):
+            with self.subTest(entry=entry):
+                self.preparer.stamp.write_text(entry + "\n")
+                self.w.prepare_page.show_stamp()
+                self.assertEqual(self.w.prepare_page.last.text(), "never")
+
+    def test_last_prepare_with_unreadable_stamp(self):
+        self.preparer.stamp.mkdir(parents=True)
+        self.w.prepare_page.show_stamp()
+        self.assertEqual(self.w.prepare_page.last.text(), "never")
+
+    def test_both_rebuild_actions_confirm_before_deleting(self):
+        from PySide6.QtWidgets import QMessageBox
+        cache = self.preparer.cache
+        cache.mkdir(parents=True)
+        self.preparer.stamp.write_text("keep")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as confirm:
+            self.w.run_page.rebuild.trigger()
+            self.w.prepare_page.rebuild.click()
+        self.assertEqual(confirm.call_count, 2)
+        prompt = confirm.call_args.args[2]
+        for text in ("prepare-stamp.txt", "on disk", "12 minutes", "stutter"):
+            self.assertIn(text, prompt)
+        self.assertEqual(self.preparer.stamp.read_text(), "keep")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.w.prepare_page.rebuild.click()
+        self.preparer.finish()
+        self.assertIn("end done", self.preparer.log.read_text())
+
     def test_the_prepare_page_follows_a_prepare_and_play_waits(self):
         page = self.w.prepare_page
         self.assertTrue(self.w.run_page.hint.isVisibleTo(self.w.run_page), "no stamp yet: the hint shows")
         self.assertIn("has not prepared its shaders", self.w.run_page.hint.text())
         self.mode("hold")
+        self.w.tabs.setCurrentWidget(self.w.settings)
         page.start_btn.click()
+        self.assertIs(self.w.tabs.currentWidget(), self.w.settings)
         self.assertTrue(self.ticked(lambda: "Pipelines: 20 of 20" in page.status.text()), page.status.text())
         self.assertEqual(page.bar.value(), 1000)
         self.assertIn("prepare: failed shader 6b82bc7d22016cb5", page.log.toPlainText())

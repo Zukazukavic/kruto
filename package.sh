@@ -27,6 +27,12 @@ DIST="$ROOT/dist"
 
 die() { printf 'package.sh: %s\n' "$*" >&2; exit 1; }
 
+# NVIDIA's DLSS 5 neural rendering library is a user drop-in, never bundled: it is NVIDIA's
+# binary with no redistribution license. Refuse the file anywhere in the stage.
+if find "$STAGE" -name 'nvngx_dlssnr.dll' 2>/dev/null | grep -q .; then
+    die "nvngx_dlssnr.dll is staged; the DLSS 5 library is a user drop-in, never bundled"
+fi
+
 for f in run.sh nativ64/target/larp/release/nativ64-run \
          lib/vkd3d/prefix-{diag2,player}/lib/libvkd3d-proton-{d3d12,d3d12core}.so lib/dxc/libdxcompiler.so \
          nativ64/target/shader-replace nativ64/launcher/nativ64-launcher scripts/run-title.sh; do

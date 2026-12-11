@@ -52,6 +52,8 @@ pub mod cardmem;
 mod hostmem;
 mod buffer_trace;
 mod poolheap;
+/// Reads of the alias pool's textures the console would answer otherwise (`LARP_POOL_CHECK=1`).
+mod poolcheck;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -78,6 +80,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod historyrules;
 mod fsrfg;
 mod mvfg;
 pub mod capture;

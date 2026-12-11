@@ -48,11 +48,11 @@ class RunRecord:
 
 
 def new_run_dir(state: Path) -> Path:
-    """victory-world-XXXXXX, as `mktemp -d` makes it."""
+    """nativ64-run-XXXXXX, as `mktemp -d` makes it."""
     state.mkdir(parents=True, exist_ok=True)
     letters = string.ascii_letters + string.digits
     for _ in range(100):
-        d = state / ("victory-world-" + "".join(random.choice(letters) for _ in range(6)))
+        d = state / ("nativ64-run-" + "".join(random.choice(letters) for _ in range(6)))
         try:
             d.mkdir(mode=0o700)
             return d
@@ -133,6 +133,10 @@ class Runner:
         (d / "frames").mkdir()
         base = os.environ if base_env is None else base_env
         composed = make(str(d)).for_base(base)
+        try:
+            composed.ensure_preload_link()
+        except OSError as e:
+            raise RunError(f"Cannot set up vkd3d preload: {e}") from e
         log = d / "title.log"
         started = time.time()
         write_run_env(d / "run.env", composed, diffs(composed), started)
@@ -183,9 +187,9 @@ class Runner:
     def check_env(self, runner_env: dict[str, str], base_env: dict | None = None) -> dict:
         """Run the import check without a display or scripted input."""
         env = dict(os.environ if base_env is None else base_env)
-        for k in (*INPUT_VARS, "WAYLAND_DISPLAY", "DISPLAY", "NATIV64_D3D12"):
+        for k in (*INPUT_VARS, "WAYLAND_DISPLAY", "DISPLAY", "NATIV64_D3D12", "NATIV64_GPU"):
             env.pop(k, None)
-        env.update({"NATIV64_GPU": "RTX 5090", **runner_env})
+        env.update(runner_env)
         return env
 
     def check(self, runner_env: dict[str, str], base_env: dict | None = None, timeout: float = 600) -> tuple[int, str]:

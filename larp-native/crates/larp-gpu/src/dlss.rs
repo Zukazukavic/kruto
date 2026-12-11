@@ -1219,6 +1219,7 @@ impl History {
 
 impl Drop for NativeFeature {
     fn drop(&mut self) {
+        crate::historyrules::forget(self.handle);
         let _held = lock();
         #[cfg(larp_vk_ngx)]
         vulkan::release(self.handle, self.params);
@@ -1990,7 +1991,8 @@ pub extern "win64" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u3
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let restart = crate::historyrules::restart(feature.handle, jitter);
+            let reset = feature.history.needs_reset(dispatch, reset) || restart;
             let scale = scale.map(|s| if s == 0.0 { 1.0 } else { s });
             let pre_exposure = if pre_exposure == 0.0 { 1.0 } else { pre_exposure };
             let result = ngx.evaluate(

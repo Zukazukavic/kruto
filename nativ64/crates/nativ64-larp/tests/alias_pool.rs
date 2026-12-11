@@ -3,7 +3,7 @@
 //! `(0x2040_2000, 0x23, 0x2404)`; larp leaves those views uncommitted, and nativ64's pool file
 //! is sparse, so pages mapped and never touched cost nothing. The glue touches every other new
 //! view so that the kernel's write watch counts it written; a touch of the pool's views would
-//! give the pool file every page of the pool (0x8000 pages, 2 GiB).
+//! give the pool file every page of the pool (4 GiB less one 64 KiB page).
 //!
 //! One test in this binary: it measures the pool file, which every test of a binary shares.
 
@@ -69,14 +69,20 @@ fn views_in_the_alias_pool_are_not_populated_and_others_are() {
     assert!(nativ64_gpu::xmem::set_observer(&nativ64_larp::glue::OBSERVER));
     assert!(win32_linux::hooks::install(&nativ64_larp::glue::HOOKS));
     const N: usize = 64;
-    let pool = reserve(N, ALIAS_POOL);
+    const POOL_PAGES: usize = 0xFFFF;
+    let (outstanding, backing) = pool_usage();
+    let pool = reserve(POOL_PAGES, ALIAS_POOL);
     let plain = reserve(N, (MEM_RESERVE, 3, PAGE_READWRITE));
     assert!(nativ64_larp::glue::in_pool(pool, N * PAGE) && !nativ64_larp::glue::in_pool(plain, N * PAGE));
-    let (for_pool, for_plain) = (physical_pages(N), physical_pages(N));
+    let for_pool = physical_pages(POOL_PAGES);
+    assert_eq!(pool_usage(), (outstanding + (POOL_PAGES * PAGE) as u64, backing),
+               "allocating the full alias pool should cost slots, not memfd blocks");
+    let for_plain = physical_pages(N);
 
     // 4 MiB of pool pages mapped under the pool's reservation: the file holds no more.
     let before = held();
-    map(pool, &for_pool);
+    let pool = pool + (POOL_PAGES - N) * PAGE;
+    map(pool, &for_pool[POOL_PAGES - N..]);
     let after = held();
     eprintln!("pool file: {before} bytes before the pool's views, {after} after");
     assert_eq!(after, before, "the alias pool's views were populated");

@@ -1715,6 +1715,7 @@ pub(crate) fn memory_line(reaper_baseline: &mut crate::host::reaper_meter::Sampl
     crate::lifetime::backing::line();
     crate::descriptor::stage::memory_line();
     crate::host::landed_line();
+    crate::staging::line();
     crate::hold::line();
     crate::heaphold::line();
 }
@@ -3990,9 +3991,6 @@ fn owned_upload_held(
     why: Upload,
 ) {
     let len = shadow.len;
-    let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4007,15 +4005,15 @@ fn owned_upload_held(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                piece.write_from(&beside);
                 crate::bufobj::sent(object, why, &beside);
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
-                crate::bufobj::sent(object, why, into);
+                sends.staging.fill_with(&piece, |into| {
+                    if !crate::host::read_title(shadow.start as *const u8, into) { into.fill(0); }
+                    crate::bufobj::sent(object, why, into);
+                });
             }
         }
         None => {
@@ -4026,11 +4024,12 @@ fn owned_upload_held(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                piece.write_from(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
-                into.fill(0);
+            } else {
+                sends.staging.fill_with(&piece, |into| {
+                    if !crate::host::read_title(shadow.start as *const u8, into) { into.fill(0); }
+                });
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;
@@ -4039,6 +4038,7 @@ fn owned_upload_held(
             }
         }
     }
+    let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }

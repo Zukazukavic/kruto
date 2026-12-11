@@ -11,6 +11,11 @@
 mod hooks;
 mod upscaler;
 mod temporal;
+mod fencewait;
+mod gicadence;
+mod water;
+mod framerate;
+mod titlefixes;
 pub(crate) mod ultrawide;
 mod mousehook;
 mod menuhook;
@@ -76,6 +81,26 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         }
     }
     eprintln!("nativ64-larp: title render scale {scale_note}");
+    match framerate::install(p, range_source_matches) {
+        Ok(n) => eprintln!("nativ64-larp: frame-rate fixes placed ({n} patches)"),
+        Err(why) => eprintln!("nativ64-larp: frame-rate fixes not placed ({why})"),
+    }
+    match titlefixes::install(p, range_source_matches) {
+        Ok((n, of)) => eprintln!("nativ64-larp: title fixes placed: {n} of {of}"),
+        Err(why) => eprintln!("nativ64-larp: title fixes not placed ({why})"),
+    }
+    match water::install(p, range_source_matches) {
+        Ok(n) => eprintln!("nativ64-larp: water solvers step at 30 Hz ({n} sites)"),
+        Err(why) => eprintln!("nativ64-larp: water solvers unchanged ({why})"),
+    }
+    match gicadence::install(p, range_source_matches) {
+        Ok(()) => eprintln!("nativ64-larp: GI probe budgets follow frame time"),
+        Err(why) => eprintln!("nativ64-larp: GI probe budgets unchanged ({why})"),
+    }
+    match fencewait::install(p, range_source_matches) {
+        Ok(n) => eprintln!("nativ64-larp: title fence wait wakes on fence publish ({n} sleep calls redirected)"),
+        Err(why) => eprintln!("nativ64-larp: title fence wait unchanged ({why})"),
+    }
     let base = p.base() as usize;
     loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
 }

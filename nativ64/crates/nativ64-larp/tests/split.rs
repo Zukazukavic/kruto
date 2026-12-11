@@ -125,9 +125,9 @@ fn race(frames: usize, writers: usize, askers: usize, seed: u64) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name])
             .env(CHILD, "1")
-            .env("NATIV64_VICTORY_ALIAS_WATCH", "1")
-            .env("NATIV64_VICTORY_ALIAS_SPLIT", "1")
-            .env("VICTORY_REFRESH_CHECK", "1")
+            .env("NATIV64_ALIAS_WATCH", "1")
+            .env("NATIV64_ALIAS_SPLIT", "1")
+            .env("NATIV64_REFRESH_CHECK", "1")
             .status()
             .unwrap();
         assert!(status.success(), "{name}: {status}");

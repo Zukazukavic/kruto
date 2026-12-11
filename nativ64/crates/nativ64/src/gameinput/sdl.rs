@@ -123,6 +123,10 @@ pub(super) trait Api {
 }
 
 const GAMEPAD: u32 = 0x2000;
+const VIDEO: u32 = 0x20;
+// SDL_GETEVENT, and the joystick and gamepad event types (the same block in SDL2 and SDL3).
+const GET_EVENT: i32 = 2;
+const PAD_EVENTS: (u32, u32) = (0x600, 0x6ff);
 const BUTTONS: [u32; 15] = [
     A,
     B,
@@ -231,7 +235,11 @@ macro_rules! backend {
                     if !self.pad.is_null() {
                         (self.f.close)(self.pad);
                     }
-                    (self.f.quit)();
+                    (self.f.quit_sub)(GAMEPAD);
+                    // Another user of the same SDL (vkx's window) keeps the rest up.
+                    if (self.f.was_init)(0) == 0 {
+                        (self.f.quit)();
+                    }
                 }
             }
         }
@@ -249,7 +257,9 @@ macro_rules! backend {
                 // event thread. No video/windows: init, pump, output and quit
                 // all stay on this owner, never on a guest caller.
                 if !init_ok((f.init)(GAMEPAD)) {
-                    (f.quit)();
+                    if (f.was_init)(0) == 0 {
+                        (f.quit)();
+                    }
                     return None;
                 }
                 local_mappings(
@@ -349,7 +359,35 @@ macro_rules! backend {
             fn poll(&mut self) -> Option<Event> {
                 let mut raw = RawEvent::default();
                 unsafe {
-                    while (self.f.poll)(&mut raw) as i32 != 0 {
+                    // SDL's event queue is one per process. With a window up
+                    // (vkx's, on the same SDL), take only the joystick and
+                    // gamepad events and leave its keys and focus to it; its
+                    // thread pumps the window, this one only updates the pads.
+                    let shared = (self.f.was_init)(VIDEO) != 0;
+                    let mut updated = false;
+                    loop {
+                        let got = if shared {
+                            let mut got =
+                                (self.f.peep)(&mut raw, 1, GET_EVENT, PAD_EVENTS.0, PAD_EVENTS.1)
+                                    == 1;
+                            if !got && !updated {
+                                (self.f.update)();
+                                updated = true;
+                                got = (self.f.peep)(
+                                    &mut raw,
+                                    1,
+                                    GET_EVENT,
+                                    PAD_EVENTS.0,
+                                    PAD_EVENTS.1,
+                                ) == 1;
+                            }
+                            got
+                        } else {
+                            (self.f.poll)(&mut raw) as i32 != 0
+                        };
+                        if !got {
+                            return None;
+                        }
                         if let Some(event) =
                             raw.decode($v3, (self.f.ticks)() as u64, &mut self.clock)
                         {
@@ -357,12 +395,17 @@ macro_rules! backend {
                         }
                     }
                 }
-                None
             }
             fn wait(&self) {
-                // A null output waits without removing the event. Bound the
-                // wait for non-SDL output and stop requests; no cross-thread SDL.
                 unsafe {
+                    if (self.f.was_init)(VIDEO) != 0 {
+                        // A shared SDL: waiting would pump the window here and
+                        // wake on its events; poll the pads at 500 Hz instead.
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        return;
+                    }
+                    // A null output waits without removing the event. Bound the
+                    // wait for non-SDL output and stop requests; no cross-thread SDL.
                     (self.f.wait)(std::ptr::null_mut(), 8);
                 }
             }
@@ -378,6 +421,9 @@ mod v3 {
     table! {
         init: unsafe extern "C" fn(u32) -> bool = c"SDL_InitSubSystem",
         quit: unsafe extern "C" fn() = c"SDL_Quit",
+        quit_sub: unsafe extern "C" fn(u32) = c"SDL_QuitSubSystem",
+        was_init: unsafe extern "C" fn(u32) -> u32 = c"SDL_WasInit",
+        peep: unsafe extern "C" fn(*mut RawEvent, i32, i32, u32, u32) -> i32 = c"SDL_PeepEvents",
         hint: unsafe extern "C" fn(*const c_char, *const c_char, i32) -> bool = c"SDL_SetHintWithPriority",
         name: unsafe extern "C" fn(u32) -> *const c_char = c"SDL_GetJoystickNameForID",
         guid: unsafe extern "C" fn(u32) -> Guid = c"SDL_GetJoystickGUIDForID",
@@ -440,6 +486,9 @@ mod v2 {
     table! {
         init: unsafe extern "C" fn(u32) -> i32 = c"SDL_InitSubSystem",
         quit: unsafe extern "C" fn() = c"SDL_Quit",
+        quit_sub: unsafe extern "C" fn(u32) = c"SDL_QuitSubSystem",
+        was_init: unsafe extern "C" fn(u32) -> u32 = c"SDL_WasInit",
+        peep: unsafe extern "C" fn(*mut RawEvent, i32, i32, u32, u32) -> i32 = c"SDL_PeepEvents",
         hint: unsafe extern "C" fn(*const c_char, *const c_char, i32) -> i32 = c"SDL_SetHintWithPriority",
         name: unsafe extern "C" fn(i32) -> *const c_char = c"SDL_JoystickNameForIndex",
         guid: unsafe extern "C" fn(i32) -> Guid = c"SDL_JoystickGetDeviceGUID",
@@ -583,6 +632,52 @@ mod tests {
             ),
             (A | MENU | UP, 1., 1., -1., -1., 0., 1.)
         );
+    }
+    #[test]
+    #[ignore = "initializes installed SDL3 with its dummy video driver"]
+    fn a_shared_sdl_leaves_the_window_its_events() {
+        let Some(lib) = Library::open(c"libSDL3.so.0") else {
+            return;
+        };
+        unsafe {
+            let hint: unsafe extern "C" fn(*const c_char, *const c_char) -> bool =
+                lib.symbol(c"SDL_SetHint").unwrap();
+            let init: unsafe extern "C" fn(u32) -> bool = lib.symbol(c"SDL_InitSubSystem").unwrap();
+            let quit_sub: unsafe extern "C" fn(u32) = lib.symbol(c"SDL_QuitSubSystem").unwrap();
+            let push: unsafe extern "C" fn(*mut RawEvent) -> bool =
+                lib.symbol(c"SDL_PushEvent").unwrap();
+            let peep: unsafe extern "C" fn(*mut RawEvent, i32, i32, u32, u32) -> i32 =
+                lib.symbol(c"SDL_PeepEvents").unwrap();
+            let mut api = v3::load(c"libSDL3.so.0").expect("installed SDL3 should initialize");
+            hint(c"SDL_VIDEO_DRIVER".as_ptr(), c"dummy".as_ptr());
+            assert!(init(VIDEO), "the dummy video driver");
+            // A key for the window, then a pad button (B down on instance 77).
+            let mut key = RawEvent::default();
+            key.0[0] = 0x300;
+            assert!(push(&mut key));
+            let mut pad = RawEvent::default();
+            pad.0[0] = 0x651;
+            let b: &mut [u8; 128] = &mut *std::ptr::from_mut(&mut pad).cast();
+            b[16..20].copy_from_slice(&77u32.to_ne_bytes());
+            b[20] = 1;
+            assert!(push(&mut pad));
+            let mut seen = false;
+            while let Some(e) = api.poll() {
+                seen |= e.which == 77 && matches!(e.change, Change::Button(super::super::B, true));
+            }
+            assert!(seen, "the pad reads its button");
+            let mut out = RawEvent::default();
+            assert_eq!(
+                peep(&mut out, 1, GET_EVENT, 0x300, 0x300),
+                1,
+                "the key is left for the window"
+            );
+            // The pad's end keeps the window's SDL up.
+            drop(api);
+            let was_init: unsafe extern "C" fn(u32) -> u32 = lib.symbol(c"SDL_WasInit").unwrap();
+            assert_ne!(was_init(VIDEO), 0);
+            quit_sub(VIDEO);
+        }
     }
     #[test]
     #[ignore = "initializes installed SDL and enumerates without opening a gamepad"]

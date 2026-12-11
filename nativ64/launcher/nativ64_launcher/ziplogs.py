@@ -5,7 +5,7 @@ the user's name masked as the launcher shows paths (`paths.mask_user`). The port
 What goes in: the run folder's own files of the kinds a run writes as text (title.log,
 run.env, watch.log, stacks-N.txt, crumbs-*.txt, bcpack-requests.tsv, amdgpu.jsonl and the
 like), not its subfolders (frames/, shots/: pictures), and the launcher's settings file
-(victory-settings.txt). Never a save: nothing is read from the save folder, a file that
+(settings.json). Never a save: nothing is read from the save folder, a file that
 lies there (through a link) is left out, and links are not followed."""
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def members(run: Path, paths: Paths) -> list[tuple[str, Path]]:
         if f.is_symlink() or not f.is_file() or f.suffix not in KINDS:
             continue
         found.append((f"{run.name}/{f.name}", f))
-    settings = paths.victory_settings
+    settings = paths.own_settings
     if settings.is_file() and not settings.is_symlink():
         found.append((f"settings/{settings.name}", settings))
     return [(name, f) for name, f in found if not _inside(f, paths.saves)]

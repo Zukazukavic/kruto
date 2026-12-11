@@ -27,7 +27,7 @@ def text(script: Path) -> str:
         f"Name={DISPLAY_NAME}",
         "Comment=Pick settings and start the native Linux port",
         f"Exec={_exec_arg(str(script))}",
-        f"Path={_exec_arg(str(script.parent))}",
+        f"Path={script.parent}",
         "Icon=applications-games",
         "Terminal=false",
         "Categories=Game;",
@@ -37,7 +37,8 @@ def text(script: Path) -> str:
 
 
 def install(paths: Paths, script: Path | None = None) -> Path:
-    script = (script or LAUNCHER_DIR / "nativ64-launcher").resolve()
+    wrapper = os.environ.get("NATIV64_LAUNCHER_SCRIPT")
+    script = (script or (Path(wrapper) if wrapper else LAUNCHER_DIR / "nativ64-launcher")).resolve()
     paths.applications.mkdir(parents=True, exist_ok=True)
     target = paths.applications / NAME
     tmp = target.with_name(f".{NAME}.tmp")

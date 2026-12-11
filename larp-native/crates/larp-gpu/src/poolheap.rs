@@ -146,11 +146,13 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
+    crate::poolcheck::member(object, address, end, &desc);
     state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
 }
 
 /// `object` at `address` ended.
 pub(crate) fn gone(object: usize, address: usize) {
+    crate::poolcheck::gone(object);
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
     if s.members.get(&address).is_some_and(|m| m.object == object) {

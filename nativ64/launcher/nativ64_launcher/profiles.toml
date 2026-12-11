@@ -9,6 +9,8 @@
 #   name     the name shown in the list
 #   played   true: play runs have used it (on this card); false: never
 #   about    one or two plain sentences on what has run, shown as the item's tooltip
+#   engine   the engine whose list it is in: "larp" (default) or "vkx". Its values may only be
+#            switches of that engine.
 #   base     optional: what the profile starts from before its own values and extra line
 #            { profile = "<name>" }  another built-in profile
 #            { preset = "<name>" }   the user's preset of that name, if there is one
@@ -45,10 +47,12 @@ extra = [
 card = "nvidia"
 # Collect frames, refresh checks, thread stacks and the vkd3d-proton fault report.
 captures = "on"
-VICTORY_REFRESH_CHECK = "1"
+NATIV64_REFRESH_CHECK = "1"
 hang-watch = "on"
 VKD3D_CONFIG = "fault"
 VKD3D_PREFIX = "prefix-diag2"
+# Log reads of shared render targets nothing wrote (larp poolcheck.rs).
+LARP_POOL_CHECK = "1"
 
 [[profile]]
 name = "AMD diagnostics"
@@ -70,10 +74,12 @@ extra = [
 card = "amd"
 # Collect frames, refresh checks, thread stacks and the vkd3d-proton fault report.
 captures = "on"
-VICTORY_REFRESH_CHECK = "1"
+NATIV64_REFRESH_CHECK = "1"
 hang-watch = "on"
 VKD3D_CONFIG = "fault"
 VKD3D_PREFIX = "prefix-diag2"
+# Log reads of shared render targets nothing wrote (larp poolcheck.rs).
+LARP_POOL_CHECK = "1"
 
 [[profile]]
 name = "NVIDIA 1080p"
@@ -102,6 +108,13 @@ NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
 NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
 NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
 NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+# Fixes from the shared port (nativ64 HANDOFF 2026-12-10): written out so loading a profile turns them back on.
+NATIV64_FRAMERATE_FIXES = ""  # Frame-rate fixes: On
+NATIV64_WATER_STEP = ""  # Water steps at 30 Hz: On
+NATIV64_GI_CADENCE = ""  # GI probe budgets follow frame time: On
+NATIV64_FENCE_WAIT = ""  # Render thread wakes on GPU signal: On
+NATIV64_CLWB = ""  # Per-frame cache flush: Skip
+NATIV64_TITLE_FIXES = "1"  # Game bug fixes: On
 # The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
 NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
 # Output size; the title controls its own render scale.
@@ -115,6 +128,10 @@ name = "NVIDIA 1080p native"
 played = false
 about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as NVIDIA 1080p. Not yet played."
 base = { profile = "NVIDIA 1080p" }
+
+# Test against texture flashing at native 1440p: larp refused 36,718 holds at its 2 GB cap
+# (run 57aiVZ). A given cap is not scaled to the card; the hold still lets go under memory pressure.
+extra = ["LARP_HOLD_RELEASED_MB=6144"]
 
 [profile.values]
 card = "nvidia"
@@ -138,6 +155,10 @@ played = false
 about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as NVIDIA 1440p. Not yet played."
 base = { profile = "NVIDIA 1440p" }
 
+# Test against texture flashing at native 1440p: larp refused 36,718 holds at its 2 GB cap
+# (run 57aiVZ). A given cap is not scaled to the card; the hold still lets go under memory pressure.
+extra = ["LARP_HOLD_RELEASED_MB=6144"]
+
 [profile.values]
 card = "nvidia"
 # Keep TAA2 at output resolution instead of scaling from two thirds.
@@ -153,17 +174,6 @@ base = { profile = "NVIDIA 1080p" }
 card = "nvidia"
 # Same play settings, larger output.
 LARP_RESOLUTION = "3840x2160"
-
-[[profile]]
-name = "NVIDIA 4K native"
-played = false
-about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as NVIDIA 4K. Not yet played."
-base = { profile = "NVIDIA 4K" }
-
-[profile.values]
-card = "nvidia"
-# Keep TAA2 at output resolution instead of scaling from two thirds.
-LARP_NATIVE_RENDER = "1"
 
 [[profile]]
 name = "NVIDIA 1080p DLSS"
@@ -228,6 +238,13 @@ NATIV64_CONSOLE_MODE = "series-x"  # Console: Series X (told in the registry)
 NATIV64_APU_MAP_ONE_ARG = "1"  # Sound: XMA voices (music and most effects): On
 NATIV64_XAPU_WORKER = "1"  # Sound: Opus decoding on its own thread: On
 NATIV64_THREAD_PRIORITY = "1"  # Thread priorities the game asks for: On
+# Fixes from the shared port (nativ64 HANDOFF 2026-12-10): written out so loading a profile turns them back on.
+NATIV64_FRAMERATE_FIXES = ""  # Frame-rate fixes: On
+NATIV64_WATER_STEP = ""  # Water steps at 30 Hz: On
+NATIV64_GI_CADENCE = ""  # GI probe budgets follow frame time: On
+NATIV64_FENCE_WAIT = ""  # Render thread wakes on GPU signal: On
+NATIV64_CLWB = ""  # Per-frame cache flush: Skip
+NATIV64_TITLE_FIXES = "1"  # Game bug fixes: On
 # Output size; the title controls its own render scale.
 LARP_RESOLUTION = "1920x1080"
 # A custom size forces a floating window, even in fullscreen mode.
@@ -239,6 +256,10 @@ name = "AMD 1080p native"
 played = false
 about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as AMD 1080p. Not yet played."
 base = { profile = "AMD 1080p" }
+
+# Test against texture flashing at native 1440p: larp refused 36,718 holds at its 2 GB cap
+# (run 57aiVZ). A given cap is not scaled to the card; the hold still lets go under memory pressure.
+extra = ["LARP_HOLD_RELEASED_MB=6144"]
 
 [profile.values]
 card = "amd"
@@ -262,6 +283,10 @@ played = false
 about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as AMD 1440p. Not yet played."
 base = { profile = "AMD 1440p" }
 
+# Test against texture flashing at native 1440p: larp refused 36,718 holds at its 2 GB cap
+# (run 57aiVZ). A given cap is not scaled to the card; the hold still lets go under memory pressure.
+extra = ["LARP_HOLD_RELEASED_MB=6144"]
+
 [profile.values]
 card = "amd"
 # Keep TAA2 at output resolution instead of scaling from two thirds.
@@ -277,17 +302,6 @@ base = { profile = "AMD 1080p" }
 card = "amd"
 # Same play settings, larger output.
 LARP_RESOLUTION = "3840x2160"
-
-[[profile]]
-name = "AMD 4K native"
-played = false
-about = "Renders at full resolution with the title's TAA2 for anti-aliasing. The GPU draws 2.25 times as many scene pixels as AMD 4K. Not yet played."
-base = { profile = "AMD 4K" }
-
-[profile.values]
-card = "amd"
-# Keep TAA2 at output resolution instead of scaling from two thirds.
-LARP_NATIVE_RENDER = "1"
 
 [[profile]]
 name = "AMD 1080p FSR"
@@ -324,3 +338,80 @@ card = "amd"
 # Quality renders at two thirds of each output dimension.
 LARP_UPSCALER = "fsr4"
 LARP_UPSCALER_SCALE = "0.6666667"
+
+# vkx's profiles. vkx runs on the NVIDIA card only, so they name no card. Evidence: the vkx
+# play runs of 2026-12-10 on the RTX 5090 (run folders TR5CDX ... QzR1xw), frame rates from their
+# metrics.frames lines past the first 30 seconds. The first is the one vkx's list starts at.
+
+[[profile]]
+name = "vkx 1440p DLSS"
+engine = "vkx"
+played = false
+about = "DLSS Quality with ray reconstruction scales a 1707x960 scene to 2560x1440, capped at 60 fps. Not yet played; at native scale the same settings ran at about 40 fps."
+
+[profile.values]
+# Without a cap the game holds 30 fps (runs TR5CDX, y7niYQ: 29.95). 60 is the cap of every vkx
+# play run since, and turns on vkx's timing rules for frame rates above 30.
+LARP_FRAME_RATE = "60"
+LARP_RESOLUTION = "2560x1440"
+# DLSS with ray reconstruction and the picture from before smoke and glass: the settings of the
+# 1440p runs jTfCiw, GQu8LT and QlanRm onward. Ray reconstruction needs DLSS super resolution.
+LARP_UPSCALER = "dlss"
+NATIV64_VKX_DLSS_RR = "on"
+NATIV64_VKX_DLSS_RR_PRETRANSP = "on"
+# Quality, not DLAA: DLAA with ray reconstruction at 2560x1440 ran at a median 38 to 40 fps
+# (jTfCiw, GQu8LT), under the 60 cap. Quality renders 1707x960 (tests/vkx_dlss.rs).
+LARP_UPSCALER_SCALE = "0.6666667"
+
+[[profile]]
+name = "vkx 1080p DLSS"
+engine = "vkx"
+played = false
+about = "DLSS at native scale (DLAA) with ray reconstruction for 1920x1080 output, capped at 60 fps. Not yet played; the same settings ran at 1440p."
+base = { profile = "vkx 1440p DLSS" }
+
+[profile.values]
+# Same play settings, smaller output.
+LARP_RESOLUTION = "1920x1080"
+# DLAA: a 1920x1080 render is less work than the 2560x1440 DLAA renders those runs drew.
+LARP_UPSCALER_SCALE = "1"
+
+[[profile]]
+name = "vkx 4K DLSS"
+engine = "vkx"
+played = false
+about = "DLSS Performance with ray reconstruction scales a 1920x1080 scene to 3840x2160, capped at 60 fps. Not yet played."
+base = { profile = "vkx 1440p DLSS" }
+
+[profile.values]
+# Same play settings, larger output.
+LARP_RESOLUTION = "3840x2160"
+# Performance renders half of each dimension, 1920x1080. Quality's 2560x1440 render is the size
+# that ran at about 40 fps with DLAA at 1440p, before the larger output.
+LARP_UPSCALER_SCALE = "0.5"
+
+[[profile]]
+name = "vkx 1440p DLSS 5"
+engine = "vkx"
+played = true
+about = "DLSS 5 neural rendering on top of DLSS at native scale (DLAA) with ray reconstruction, 2560x1440, capped at 60 fps. Needs the Neural rendering file. Played at about 35 to 43 fps."
+base = { profile = "vkx 1440p DLSS" }
+
+[profile.values]
+# The settings of runs 02a0m1 through QzR1xw: neural rendering went live at 2560x1440 with no
+# error, a median 35 to 43 fps.
+LARP_UPSCALER_SCALE = "1"
+NATIV64_VKX_DLSS_NR = "on"
+
+[[profile]]
+name = "vkx diagnostics"
+engine = "vkx"
+played = false
+about = "Use this to report a crash or freeze under vkx. It plays as vkx 1440p DLSS, shows the frame timing and writes thread stacks if the game stops. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
+base = { profile = "vkx 1440p DLSS" }
+
+[profile.values]
+# Thread stacks after 20 seconds without progress, as the larp diagnostics profiles.
+hang-watch = "on"
+# The frame-rate and timing overlay, so a screenshot of a problem shows it. F9 steps it.
+NATIV64_VKX_HUD = "frame"

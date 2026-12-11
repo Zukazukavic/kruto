@@ -125,6 +125,9 @@ pub(crate) struct Tally {
     ms_pipelines: usize,
     /// Programs whose code was replaced by our own (`shader_replace`).
     pub(crate) replaced: usize,
+    /// Per container only (not merged): the replacement check for the program `emit::translate`
+    /// selects, if the report tried it without a translation. Reuse it for skip classification.
+    pub(crate) selected_fallback: Option<bool>,
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
     /// without a live lane leaves there; every lane goes on), and those translated with
     /// killed lanes leaving at the kill, as before (`structure::without_live_quads`).
@@ -332,7 +335,8 @@ fn translate_programs(
     example: &dyn Fn() -> String,
     t: &mut Tally,
 ) {
-    for p in programs {
+    let selected = programs.iter().position(|p| shader_replace::stage_name(p.stage).is_some());
+    for (i, p) in programs.into_iter().enumerate() {
         // A pixel program whose killed lanes go on with their quad and does not translate so:
         // once more with them leaving at the kill, as `emit::translate` does
         // (`structure::without_live_quads`).
@@ -340,6 +344,9 @@ fn translate_programs(
         let emitted = translate_program(container, hash, &p, example, &mut first);
         let quads = || larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty());
         if emitted || !quads() {
+            if Some(i) == selected && !emitted {
+                t.selected_fallback = Some(first.replaced != 0);
+            }
             t.merge(first);
             continue;
         }
@@ -357,6 +364,8 @@ fn translate_programs(
                     p.stage
                 ));
             }
+        } else if Some(i) == selected {
+            t.selected_fallback = Some(again.replaced != 0);
         }
         t.merge(again);
     }

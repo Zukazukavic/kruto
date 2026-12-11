@@ -63,6 +63,20 @@ fn interface<T: Interface>(device: &T) -> Result<Dxvk, String> {
 }
 /// Ask the physical device selected by vkd3d, not the first adapter enumerated.
 pub(crate) fn driver_version(device: &ID3D12Device) -> Option<u32> {
+    physical_query(device, |instance, p| unsafe { instance.get_physical_device_properties(p).driver_version })
+}
+
+/// The largest single host-visible device-local heap, not total dedicated VRAM.
+pub(crate) fn upload_heap_bytes(device: &ID3D12Device) -> Option<u64> {
+    physical_query(device, |instance, p| {
+        let props = unsafe { instance.get_physical_device_memory_properties(p) };
+        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        props.memory_types_as_slice().iter().filter(|ty| ty.property_flags.contains(flags))
+            .map(|ty| props.memory_heaps[ty.heap_index as usize].size).max().unwrap_or(0)
+    })
+}
+
+fn physical_query<T>(device: &ID3D12Device, query: impl FnOnce(&ash::Instance, vk::PhysicalDevice) -> T) -> Option<T> {
     let dxvk = interface(device).ok()?;
     let (mut i, mut p, mut d) = Default::default();
     // SAFETY: live interop device and its borrowed instance and physical device.
@@ -70,7 +84,7 @@ pub(crate) fn driver_version(device: &ID3D12Device) -> Option<u32> {
         (dxvk.vtable().handles)(dxvk.as_raw(), &mut i, &mut p, &mut d).ok().ok()?;
         if i.is_null() || p.is_null() { return None; }
         let entry = Entry::load().ok()?;
-        Some(ash::Instance::load(entry.static_fn(), i).get_physical_device_properties(p).driver_version)
+        Some(query(&ash::Instance::load(entry.static_fn(), i), p))
     }
 }
 

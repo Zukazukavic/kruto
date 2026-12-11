@@ -13,9 +13,15 @@ nativ64-gpu = { path = "../nativ64-gpu" }
 libc = "0.2"
 # A runner linked with larp is GPL-3.0-or-later.
 nativ64-larp = { path = "../nativ64-larp", optional = true }
+# The experimental direct Vulkan renderer (vkx-native), off by default.
+nativ64-vkx = { path = "../nativ64-vkx", optional = true }
 
 [features]
+owner-durables = ["larp", "nativ64-larp/owner-durables"]
 larp = ["dep:nativ64-larp"]
+# Links the vkx renderer (phase 2: its memory manager, used only once started; the runner still
+# uses larp and starts nothing of vkx).
+vkx = ["dep:nativ64-vkx"]
 # The same with larp-gpu's diagnostics.
 larp-diagnostics = ["larp", "nativ64-larp/diagnostics"]
 

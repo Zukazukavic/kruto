@@ -1,5 +1,65 @@
 # Release notes
 
+## 1.5.0
+
+This release adds a second renderer, **vkx**, and makes it the default on NVIDIA cards. larp
+(the D3D12-over-vkd3d renderer) stays the default on AMD and the fallback everywhere. Pick the
+engine on **Play**; every choice is saved. A launcher upgraded from before 1.5.0 on an NVIDIA
+card moves to vkx on its own.
+
+### The vkx renderer
+
+- vkx is a direct-Vulkan renderer adapted from a C++ port its author donated. It runs the
+  title's console D3D12 without vkd3d-proton. It needs an NVIDIA card; the launcher offers it
+  only when a vkx-capable runner and an NVIDIA card are present, and falls back to larp
+  otherwise.
+- Built-in vkx profiles: `vkx 1440p DLSS` (the first entry, full play settings), `vkx 1080p
+  DLSS` (DLAA), `vkx 4K DLSS` (Performance), `vkx 1440p DLSS 5` and `vkx diagnostics`. The
+  DLSS profiles use ray reconstruction with the pre-transparency picture and a 60 fps cap.
+- **Custom shaders** ship in `lib/vkx-shaders/`: the donated renderer's built shader pack.
+  **Settings > Graphics > vkx > Shaders** is **Custom** by default; **Translated** makes vkx
+  translate every program itself. The custom set draws the car glass and the rest correctly.
+- **Prepare** under vkx prebuilds the pipeline cache ahead of play. The first start is still
+  slow while pipelines compile; a shader-building indicator shows progress, and F9 steps the
+  performance overlay (off, fps, frame, full).
+- New under vkx: **HDR** (Auto/On/Off) on Graphics, and the **Screen** connector choice on
+  Display now applies to both engines. The window's close button ends the game.
+
+### DLSS 5 neural rendering (drop-in)
+
+vkx can use NVIDIA's DLSS 5 neural rendering library (`nvngx_dlssnr.dll`). The release does
+**not** bundle it: it is NVIDIA's proprietary binary with no redistribution licence. To use
+it, place your own copy — the unmodified 310.9.16.0 build from a game you own — in
+`lib/dlss-nr/` of the unpacked release, or in `~/.local/share/nativ64/dlss-nr/`. The runner
+loads only that known build (it checks the SHA-256) and refuses any other file. Turn on
+**Neural rendering** under Graphics > vkx, or load `vkx 1440p DLSS 5`. Without the file the
+launcher says so and the other DLSS features still work.
+
+### Offline add-ons
+
+The edition's offline add-ons are on by default. On first start `run.sh` seeds
+`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
+store reports them owned. To play without them, choose **Base game only** under
+**Settings > Advanced > Add-ons > Offline add-ons**. The switch appears only when the IDs file
+exists.
+
+### Launcher
+
+The launcher opens on **Play** with file, card, shader and controller readiness as flat
+coloured labels plus the last run's summary. Settings are sidebar pages (Graphics, Display,
+Controls, Sound and game, Profiles, Advanced, Developer); Prepare, History and Saves are under
+Advanced. There is no developer flag any more: the developer options are always shown.
+`--developer` is accepted and ignored so older desktop entries still start.
+
+### Known issues
+
+- vkx frame generation does not generate frames yet (the log shows `fg_frames generated=0`).
+  Leave it off; the DLSS profiles do not enable it.
+- A cold vkx start compiles pipelines for several minutes before the title accepts input.
+  Prepare ahead of time, or let the first start build the cache.
+- vkx has been played on the RTX 5090 only. AMD cards use larp.
+- Everything under 1.3.5 still applies to larp.
+
 ## 1.3.5
 
 - The desktop pointer hides over the game window without locking the mouse. Set

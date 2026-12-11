@@ -232,6 +232,7 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
         crate::xuser::query(api, iid)
             .or_else(|| crate::xasync::query(api, iid))
             .or_else(|| crate::xgamesave::query(api, iid))
+            .or_else(|| crate::xdisplay::query(api, iid))
             .or_else(|| crate::xgame::query_areas(api, iid))
     }
 }

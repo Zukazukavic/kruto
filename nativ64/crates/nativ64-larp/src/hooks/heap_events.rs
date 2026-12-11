@@ -174,15 +174,84 @@ impl Marks {
     }
 }
 
+/// What `xmem_cache_writeback_range` does with its cache lines
+/// (`NATIV64_CLWB`, read once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clwb {
+    /// Default: skip the loop. Host memory is coherent with the card's
+    /// reads, and larp copies from ordinary cached RAM, so the write-back
+    /// has no effect here; one call a frame covers an 11 MiB pool.
+    Skip,
+    /// `keep`: run it as the title does.
+    Keep,
+    /// `time`: run it and log its total time every [`FLIPS_PER_LINE`] flips.
+    Time,
+}
+
+fn clwb() -> Clwb {
+    static MODE: OnceLock<Clwb> = OnceLock::new();
+    *MODE.get_or_init(|| clwb_mode(std::env::var("NATIV64_CLWB").ok().as_deref()))
+}
+
+fn clwb_mode(value: Option<&str>) -> Clwb {
+    match value.map(str::trim) {
+        Some("keep") => Clwb::Keep,
+        Some("time") => Clwb::Time,
+        _ => Clwb::Skip,
+    }
+}
+
+/// The function's return value without its loop: `address + len - 1`
+/// (it returns the last byte's address in rax).
+fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
+/// `NATIV64_CLWB=time`: nanoseconds, calls and bytes in the function since
+/// the last line.
+static CLWB_NS: AtomicU64 = AtomicU64::new(0);
+static CLWB_CALLS: AtomicU64 = AtomicU64::new(0);
+static CLWB_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The function as [`clwb`] says.
+fn write_back(original: extern "win64" fn(usize, usize) -> u64, address: usize, len: usize) -> u64 {
+    match clwb() {
+        Clwb::Skip => writeback_result(address, len),
+        Clwb::Keep => original(address, len),
+        Clwb::Time => {
+            let began = std::time::Instant::now();
+            let r = original(address, len);
+            CLWB_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            CLWB_CALLS.fetch_add(1, Ordering::Relaxed);
+            CLWB_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+            r
+        }
+    }
+}
+
+/// `NATIV64_CLWB=time`: one line of the write-back's cost over the last
+/// `flips` frames.
+fn print_clwb(flips: u64) {
+    let ns = CLWB_NS.swap(0, Ordering::Relaxed);
+    let calls = CLWB_CALLS.swap(0, Ordering::Relaxed);
+    let bytes = CLWB_BYTES.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "clwb: {calls} write-backs, {:.1} MiB, {:.3} ms in {flips} frames ({:.3} ms a frame)",
+        bytes as f64 / (1 << 20) as f64,
+        ns as f64 / 1e6,
+        ns as f64 / 1e6 / flips.max(1) as f64
+    );
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless [`clwb`] skips it.
 extern "win64" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "win64" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
-        return original(address, len);
+        return write_back(original, address, len);
     }
     if let Some((t, image)) = TABLE.get() {
         if len > 0 {
@@ -197,7 +266,7 @@ extern "win64" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    write_back(original, address, len)
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -209,6 +278,12 @@ extern "win64" fn flipping() -> u64 {
     let original: extern "win64" fn() -> u64 = unsafe { original(FLIP) };
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    if clwb() == Clwb::Time {
+        static TIMED: AtomicU64 = AtomicU64::new(0);
+        if (TIMED.fetch_add(1, Ordering::Relaxed) + 1) % FLIPS_PER_LINE == 0 {
+            print_clwb(FLIPS_PER_LINE);
+        }
+    }
     if !heapfeed::on() {
         return original();
     }
@@ -1572,4 +1647,26 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod clwb_tests {
+    use super::*;
+
+    #[test]
+    fn skip_is_the_default_and_keep_and_time_are_named() {
+        assert_eq!(clwb_mode(None), Clwb::Skip);
+        assert_eq!(clwb_mode(Some("")), Clwb::Skip);
+        assert_eq!(clwb_mode(Some("skip")), Clwb::Skip);
+        assert_eq!(clwb_mode(Some(" keep ")), Clwb::Keep);
+        assert_eq!(clwb_mode(Some("time")), Clwb::Time);
+    }
+
+    /// The title's loop, as it computes rax: `lea rax, [rdx + rcx - 1]`.
+    #[test]
+    fn skipped_result_is_the_functions() {
+        assert_eq!(writeback_result(0x1000, 0x40), 0x103f);
+        assert_eq!(writeback_result(0x1000, 0), 0xfff);
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+    }
 }

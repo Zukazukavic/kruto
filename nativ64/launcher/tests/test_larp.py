@@ -49,6 +49,7 @@ class LarpHome(TempHome):
         self.runners.append(runner)
         preparer = preparer or Preparer(self.paths, process_name="fkp-" + name[6:])
         core = Core(self.paths, runner=runner, preparer=preparer)
+        core.store.set_engine("larp")
         return core
 
 
@@ -64,7 +65,7 @@ class Default(LarpHome):
         self.assertEqual(c.set["__GL_SHADER_DISK_CACHE_PATH"],
                          str(self.paths.state / "larp-cache" / "nvidia-glcache"))
         self.assertEqual(c.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
-        self.assertEqual(c.unset, [*compose.INPUT_VARS, "VICTORY_XG_CONSOLE_DEFAULTS"])
+        self.assertEqual(c.unset, [*compose.INPUT_VARS, "NATIV64_XG_CONSOLE_DEFAULTS", "LARP_OWNED_DURABLES"])
         self.assertEqual(core.differences(c), [])
 
     def test_the_default_prepare_is_in_larp_cache_for_the_larp_binary(self):
@@ -171,13 +172,13 @@ class Runs(LarpHome):
     def test_a_larp_run_says_which_engine_ran(self):
         core, _ = self.core()
         larp = self.larp_binary()
-        core.store.set_many({}, extra="FAKE_SHOW=NATIV64_D3D12 VICTORY_XG_CONSOLE_DEFAULTS=1")
+        core.store.set_many({}, extra="FAKE_SHOW=NATIV64_D3D12 NATIV64_XG_CONSOLE_DEFAULTS=1")
         err = io.StringIO()
         self.assertEqual(cli.main(["--play"], core=core, out=io.StringIO(), err=err), 0)
-        self.assertIn("warning: larp: VICTORY_XG_CONSOLE_DEFAULTS=1 ignored", err.getvalue())
+        self.assertIn("warning: larp: NATIV64_XG_CONSOLE_DEFAULTS=1 ignored", err.getvalue())
         rec = core.runner.current()
         wait_for(lambda: not core.runner.running(rec), timeout=15)
-        self.assertTrue(Path(rec.dir).name.startswith("victory-world-"), "the folder naming is kept")
+        self.assertTrue(Path(rec.dir).name.startswith("nativ64-run-"), "the folder naming is kept")
         env = (Path(rec.dir) / "run.env").read_text().splitlines()
         self.assertIn(f"# engine: {LABEL}", env)
         self.assertIn(f"# engine binary: {larp} (target/larp of the launcher's checkout)", env)
@@ -199,7 +200,7 @@ class Runs(LarpHome):
             "  ./build.sh",
             'See docs/launcher.md, "Graphics engine".',
         ])
-        self.assertEqual(list(self.paths.state.glob("victory-world-*")), [])
+        self.assertEqual(list(self.paths.state.glob("nativ64-run-*")), [])
         out = io.StringIO()
         self.assertEqual(cli.main(["--play"], core=core, out=out, err=io.StringIO()), 1)
         self.assertIn("not started: The larp base needs a nativ64-run", out.getvalue())
@@ -309,6 +310,7 @@ class Window(LarpHome):
         from nativ64_launcher import gui
         self.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         self.c, _ = self.core()
+        self.fake_game(installed=True)
         self.w = gui.MainWindow(self.c)
 
     def tearDown(self):
@@ -322,7 +324,7 @@ class Window(LarpHome):
         self.assertEqual(self.w.prepare_page.why.text(), "")
         hint = self.w.run_page.hint.text().splitlines()
         self.assertEqual(hint[-1], prep.HINT, "the larp binary has no stamp in larp-cache")
-        self.assertEqual(self.w.prepare_page.last.text(), "none finished yet")
+        self.assertEqual(self.w.prepare_page.last.text(), "never")
         larp = self.paths.state / "larp-cache"
         larp.mkdir(parents=True)
         (larp / "prepare-stamp.txt").write_text(f"binary=/elsewhere\nfinished={int(time.time())}\n"
@@ -343,7 +345,7 @@ class CheatsSwitch(LarpHome):
         self.assertEqual((s.id, s.group, s.label, s.default, s.apply, s.experiment, s.free),
                          (CHEATS, "gameplay", "Cheats", "", "env", False, False))
         self.assertEqual([(c.value, c.label) for c in s.choices], [("", "Off"), ("1", "On")])
-        for words in ("F10 menu", "marks the save as cheated", "real cash"):
+        for words in ("F10 menu", "stays in your save"):
             self.assertIn(words, s.description)
 
     def test_no_built_in_profile_turns_it_on(self):

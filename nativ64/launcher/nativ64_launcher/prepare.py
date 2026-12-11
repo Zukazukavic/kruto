@@ -1,5 +1,9 @@
 """Prepare: `nativ64-run --prepare` with the environment of the next run.
 
+Under vkx the same command fills vkx's pipeline store (beside it: prepare-stamp.txt, base=vkx)
+with the game's shipped shader stages, so the game loads without compiling them. The rest of
+this text is larp's prepare.
+
 The program translates the title's shaders into the larp base's shader cache, without the
 title. The runner holds larp-cache/prepare.lock and writes prepare-stamp.txt there
 when it finishes. The stamp identifies the runner and card. After a prepare ends with
@@ -54,6 +58,34 @@ def words(text: str) -> dict[str, str]:
     return out
 
 
+SKIP_HINT = ("Expected skips are unused shader stages, PC shaders in a package DLL the title does not load, "
+             "or shaders that larp replaces.")
+
+
+def shader_outcomes(counts: dict[str, str], prefix: str = "shaders_") -> str:
+    return (f"{counts.get(prefix + 'skipped', '0')} skipped (expected), "
+            f"{counts.get(prefix + 'failed', '0')} failed")
+
+
+def has_shader_failures(counts: dict[str, str], prefix: str = "shaders_") -> bool:
+    if counts.get("base") == "vkx":
+        prefix = "pipelines_"
+    try:
+        return int(counts.get(prefix + "failed", "0")) > 0
+    except ValueError:
+        return False
+
+
+def stamp_outcome(stamp: dict[str, str]) -> str:
+    """What the last prepare did, for the Prepare page's line."""
+    g = lambda k: stamp.get(k, "0")  # noqa: E731
+    if stamp.get("base") == "vkx":
+        return (f"{g('pipelines_made')} shaders built, {g('pipelines_failed')} failed, "
+                f"{g('pipelines_refused')} without a translation, {stamp.get('seconds', '?')} s")
+    return (f"{g('shaders_translated')} shaders translated, {g('shaders_there')} already there, "
+            f"{shader_outcomes(stamp)}, {stamp.get('seconds', '?')} s")
+
+
 @dataclass
 class Progress:
     """What the lines read so far say."""
@@ -99,14 +131,20 @@ class Progress:
         c = self.counts
         if self.step == "shaders":
             return (f"Shaders: {self.done} of {self.total} ({c.get('translated', '0')} translated, "
-                    f"{c.get('there', '0')} already there, {c.get('failed', '0')} failed)")
+                    f"{c.get('there', '0')} already there, {shader_outcomes(c, '')})")
+        if "compiled" in c:  # vkx's prebuild
+            return f"Shaders: {self.done} of {self.total} ({c.get('made', '0')} built, {c.get('failed', '0')} failed)"
         return f"Pipelines: {self.done} of {self.total} ({c.get('made', '0')} made, {c.get('failed', '0')} failed)"
 
 
 def summary_text(end: str, s: dict[str, str]) -> str:
     g = lambda k: s.get(k, "0")  # noqa: E731
+    if s.get("base") == "vkx":
+        text = (f"Prepare {end} in {g('seconds')} s. Shaders: {g('pipelines_made')} built, "
+                f"{g('pipelines_failed')} failed, {g('pipelines_refused')} without a translation.")
+        return text + (f" ({s['why']})" if s.get("why") else "")
     text = (f"Prepare {end} in {g('seconds')} s. Shaders: {g('shaders_translated')} translated, "
-            f"{g('shaders_there')} already there, {g('shaders_failed')} failed. Pipelines: "
+            f"{g('shaders_there')} already there, {shader_outcomes(s)}. Pipelines: "
             f"{g('pipelines_made')} made, {g('pipelines_there')} already there, {g('pipelines_failed')} failed.")
     if s.get("why"):
         text += f" ({s['why']})"
@@ -130,7 +168,7 @@ def read_stamp(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except OSError:
         return out
     for line in text.splitlines():
         if line.startswith("#") or "=" not in line:
@@ -146,25 +184,30 @@ def other_card(stamp: dict[str, str], card: str | None) -> bool:
     return bool(card) and "host" in stamp and card not in stamp["host"]
 
 
-def unprepared(binary: Path, stamp: dict[str, str], card: str | None = None,
-               prepared_for: str | None = None) -> bool:
-    """Whether the play binary has not been prepared: no stamp, a stamp of another binary
-    (path, size or modification time differ), or a prepare of another card (the stamp's
-    `host=`, or `prepared_for`, the launcher's record)."""
+def shader_state(binary: Path, stamp: dict[str, str], card: str | None = None,
+                 prepared_for: str | None = None) -> str:
     try:
         st = binary.stat()
-    except FileNotFoundError:
-        return False  # nothing to prepare yet
+    except OSError:
+        return "missing-binary"
     if not stamp:
-        return True
-    return (stamp.get("binary") != str(binary) or stamp.get("binary_size") != str(st.st_size)
-            or stamp.get("binary_mtime") != str(int(st.st_mtime)) or other_card(stamp, card)
-            or bool(card and prepared_for is not None and prepared_for != card))
+        return "never"
+    if other_card(stamp, card) or (card and prepared_for is not None and prepared_for != card):
+        return "other-card"
+    if (stamp.get("binary") != str(binary) or stamp.get("binary_size") != str(st.st_size)
+            or stamp.get("binary_mtime") != str(int(st.st_mtime))):
+        return "earlier-build"
+    return "ready"
+
+
+def unprepared(binary: Path, stamp: dict[str, str], card: str | None = None,
+               prepared_for: str | None = None) -> bool:
+    return shader_state(binary, stamp, card, prepared_for) not in {"ready", "missing-binary"}
 
 
 HINT = "This build has not prepared its shaders: the first run will stutter more. The Prepare page does it."
-HINT_CARD = ("The last prepare was for another card: the first run on this card will stutter more. "
-             "The Prepare page does it.")
+HINT_CARD = ("The shader cache was prepared for another card. Check Settings > Graphics card, "
+             "then press Prepare for the selected card.")
 
 
 # Starting, finding and stopping
@@ -191,6 +234,10 @@ class Preparer:
         self.name = process_name
         # The run's NATIV64_GPU, for the stamp's card (Core sets it; None: not checked).
         self.card: Callable[[], str | None] = lambda: None
+        # The engine the next run uses, and vkx's pipeline store (Core sets them): a vkx prepare's
+        # stamp is beside its store.
+        self.engine: Callable[[], str] = lambda: "larp"
+        self.vkx_cache: Callable[[], Path | None] = lambda: None
         self._children: list[subprocess.Popen] = []
         self._settled: float | None = None  # the start time of the last prepare whose card is recorded
 
@@ -204,6 +251,9 @@ class Preparer:
 
     @property
     def stamp(self) -> Path:
+        if self.engine() == "vkx":
+            store = self.vkx_cache()
+            return store / "prepare-stamp.txt" if store else self.cache / "no-vkx-pipeline-cache"
         return self.cache / "prepare-stamp.txt"
 
     @property
@@ -282,18 +332,18 @@ class Preparer:
             time.sleep(0.05)
         self.settle()
 
-    def unprepared(self) -> bool:
+    def readiness(self, binary: Path | None = None) -> str:
         self.settle()
         card = self.card()
-        return unprepared(self.paths.larp_binary, read_stamp(self.stamp), card,
-                          self.prepared_for() if card else None)
+        larp = self.engine() != "vkx"  # larp-cache's card record is larp's
+        return shader_state(binary or self.paths.larp_binary, read_stamp(self.stamp), card,
+                            self.prepared_for() if card and larp else None)
+
+    def unprepared(self) -> bool:
+        return self.readiness() not in {"ready", "missing-binary"}
 
     def other_card(self) -> bool:
-        """Whether the last prepare was for another card than the run's."""
-        self.settle()
-        card = self.card()
-        stamp = read_stamp(self.stamp)
-        return bool(card and stamp) and (other_card(stamp, card) or self.prepared_for() != card)
+        return self.readiness() == "other-card"
 
     def start(self, composed: Composed, *, base_env: dict | None = None,
               run_up: bool = False) -> PrepareRecord:
@@ -318,6 +368,7 @@ class Preparer:
         # The last prepare's log is kept beside (and never read as this one's).
         if log.exists():
             os.replace(log, log.with_name(log.name + ".1"))
+        composed.ensure_preload_link()
         make_driver_cache(env)
         wrapper = subprocess.Popen(
             ["bash", "-c", WRAPPER, "nativ64-prepare", str(log), *program, "--prepare"],
@@ -326,7 +377,7 @@ class Preparer:
         self._children.append(wrapper)
         info = procs.read(wrapper.pid)
         rec = PrepareRecord(wrapper.pid, info.start if info else 0, time.time(), str(log),
-                            env["NATIV64_GPU"])
+                            env["NATIV64_GPU"], self.engine())
         self.current_file.write_text(json.dumps(asdict(rec)) + "\n", encoding="utf-8")
         return rec
 

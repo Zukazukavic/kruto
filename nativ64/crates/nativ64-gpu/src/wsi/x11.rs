@@ -581,6 +581,9 @@ impl Server {
             {
                 if let Some(&h) = self.parents.get(&e.window) {
                     self.messages.push(Msg::new(h, WM_CLOSE, 0, 0));
+                    // Not in this crate's tests: a close there would end the test run.
+                    #[cfg(not(test))]
+                    nativ64::windowing::end_after_close();
                 }
             }
             _ => {}

@@ -510,6 +510,90 @@ pub struct DestinationHooks {
 
 static DESTINATION_HOOKS: OnceLock<DestinationHooks> = OnceLock::new();
 
+// ------------------------------------------------------------------ page hooks
+
+/// A request's tag from the host that owns the title's physical pages (for the vkx renderer: the
+/// streamed texture a read belongs to), taken at EnqueueRequest on the enqueuing thread. Opaque
+/// here: carried unchanged to [`PageHooks::write`] and [`PageHooks::completed`].
+pub type RequestTag = [u64; 12];
+
+/// What a read did, for [`PageHooks::completed`].
+pub struct Completed<'a> {
+    pub tag: Option<&'a RequestTag>,
+    /// The source file's descriptor, or -1 for a memory source.
+    pub file_fd: i32,
+    pub file_offset: u64,
+    pub destination_size: u32,
+    /// An address destination, or 0 for a page destination.
+    pub destination: usize,
+    /// A page destination's page numbers as the read used them (empty for an address).
+    pub pages: &'a [usize],
+    pub page_offset: u32,
+    pub hresult: HRESULT,
+}
+
+/// A host whose memory manager owns the title's physical pages (not this crate's XMem) takes
+/// page-destination reads: each read's bytes go to [`write`](Self::write) instead of this
+/// crate's page pool. Without these hooks nothing changes.
+/// A request's destination as EnqueueRequest saw it, for [`PageHooks::tag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enqueued {
+    /// Page numbers (`OPT_PAGE_DESTINATION`): `destination` is the address of the title's page
+    /// list, `page_offset` the offset in its first page. Otherwise `destination` is an address.
+    pub page_destination: bool,
+    pub destination: usize,
+    pub page_offset: u64,
+    pub destination_size: u32,
+}
+
+pub struct PageHooks {
+    /// At EnqueueRequest, on the enqueuing thread: the request's tag, if it has one. A read the
+    /// title splits into several requests is enqueued in order; the host places each by its
+    /// destination (where it lies in the enclosing read).
+    pub tag: fn(&Enqueued) -> Option<RequestTag>,
+    /// Writes a page-destination read's bytes: `pages` one page number for each 64 KiB the
+    /// bytes cover from `offset` in the first. On the queue's thread, before anything later of
+    /// its queue. An error fails the read.
+    pub write: fn(pages: &[usize], offset: usize, data: &[u8], tag: Option<&RequestTag>) -> Result<(), HRESULT>,
+    /// After each read ran or failed (also an address destination), on the queue's thread,
+    /// before anything later of its queue.
+    pub completed: fn(&Completed),
+    /// A tagged read to an address destination, once its bytes are in title memory: the host
+    /// takes them as it takes a page read's (the vkx renderer stages a streamed texture's
+    /// texels from them). On the queue's thread, before [`completed`](Self::completed).
+    pub stage: fn(data: &[u8], tag: &RequestTag),
+}
+
+/// Tagged reads by destination and packing, since the start: (page, plain), (page, packed),
+/// (address, plain), (address, packed). Packed: zlib or BCPack.
+static TAGGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`TAGGED`]'s counts.
+pub fn tagged_reads() -> [u64; 4] {
+    std::array::from_fn(|i| TAGGED[i].load(Ordering::Relaxed))
+}
+
+static PAGE_HOOKS: OnceLock<PageHooks> = OnceLock::new();
+
+/// Sets the page hooks, once for the process: false if they were set already.
+pub fn set_page_hooks(hooks: PageHooks) -> bool {
+    PAGE_HOOKS.set(hooks).is_ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's page hooks for its own thread, in place of the process's (tests share it).
+    static TEST_PAGE_HOOKS: std::cell::Cell<Option<&'static PageHooks>> = const { std::cell::Cell::new(None) };
+}
+
+fn page_hooks() -> Option<&'static PageHooks> {
+    #[cfg(test)]
+    if let Some(h) = TEST_PAGE_HOOKS.with(|t| t.get()) {
+        return Some(h);
+    }
+    PAGE_HOOKS.get()
+}
+
 /// Sets the destination hooks, once for the process: false if they were set already. A read
 /// enqueued before keeps the behaviour of no hooks (its destination is the title's).
 pub fn set_destination_hooks(hooks: DestinationHooks) -> bool {
@@ -583,6 +667,8 @@ impl<V, T> Drop for Reference<V, T> {
 #[derive(Default)]
 struct Held {
     place: Option<Place>,
+    /// The request's tag ([`PageHooks::tag`]), when page hooks are set.
+    tag: Option<RequestTag>,
     callback: Option<Option<Kept>>,
     _in_flight: Option<InFlight>,
     _file: Option<Reference<FileVtbl, FileState>>,
@@ -592,6 +678,15 @@ impl Held {
     unsafe fn at_enqueue(r: &Request) -> Held {
         let mut held = Held::default();
         held._file = source_file(r).map(|f| Reference::retain(f));
+        if let Some(h) = page_hooks() {
+            let e = Enqueued {
+                page_destination: r.options & OPT_PAGE_DESTINATION != 0,
+                destination: r.destination as usize,
+                page_offset: r.page_offset,
+                destination_size: r.destination_size,
+            };
+            held.tag = guarded("page tag", || (h.tag)(&e)).flatten();
+        }
         if r.options & OPT_PAGE_DESTINATION != 0 {
             PAGE_LISTS[PL_ENQUEUED].fetch_add(1, Ordering::Relaxed);
             return held;
@@ -984,6 +1079,11 @@ pub fn set_bc_decoder(decode: BcDecode) {
     let _ = BC_DECODER.set(decode);
 }
 
+/// Whether a BCPack decoder is registered.
+pub fn has_bc_decoder() -> bool {
+    BC_DECODER.get().is_some()
+}
+
 /// BCPack requests since the start: unpacked, their bytes, refused for want of a decoder,
 /// and failed as invalid data.
 static BC_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -1301,6 +1401,7 @@ unsafe fn execute(
     decode: Option<BcDecode>,
     ahead: Option<Unpacked>,
     place: Place,
+    tag: Option<&RequestTag>,
 ) -> Result<(), HRESULT> {
     if place == Place::Refused {
         // No memory to write: nothing is read.
@@ -1326,6 +1427,11 @@ unsafe fn execute(
         return Err(E_INVALIDARG);
     }
     let len = r.source_size as usize;
+    if tag.is_some() {
+        let page = usize::from(r.options & OPT_PAGE_DESTINATION == 0) * 2;
+        let packed = usize::from(r.options & OPT_ZLIB != 0 || bc != 0);
+        TAGGED[page + packed].fetch_add(1, Ordering::Relaxed);
+    }
     if r.options & OPT_PAGE_DESTINATION != 0 {
         use crate::xmem::{write_pages, PHYSICAL_PAGE};
         let cap = r.destination_size as usize;
@@ -1367,6 +1473,9 @@ unsafe fn execute(
                 }
             }
         };
+        if let Some(h) = page_hooks() {
+            return guarded("page write", || (h.write)(pages, offset, &bytes, tag)).unwrap_or(Err(ERROR_GEN_FAILURE));
+        }
         return write_pages(pages, offset, &bytes).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidInput {
                 E_INVALIDARG
@@ -1383,27 +1492,61 @@ unsafe fn execute(
         _ => nativ64::kernel_write::around(at, len, f),
     };
     let at = r.destination as usize;
+    // A tagged read's bytes, now in title memory, go to the host as a page read's do.
+    let stage = |written: usize| {
+        if let (Some(t), Some(h)) = (tag, page_hooks()) {
+            if written > 0 {
+                let bytes = std::slice::from_raw_parts(at as *const u8, written);
+                guarded("address stage", || (h.stage)(bytes, t));
+            }
+        }
+    };
     if let Some(decode) = unpack {
         let out = bc_counted(r, ahead.unwrap_or_else(|| read_unpacked(r, bc, decode)))?;
-        return write(at, out.len(), &mut || {
+        write(at, out.len(), &mut || {
             std::ptr::copy_nonoverlapping(out.as_ptr(), at as *mut u8, out.len());
             Ok(())
-        });
+        })?;
+        stage(out.len());
+        return Ok(());
     }
     if r.options & OPT_ZLIB != 0 {
         let mut scratch = vec![0u8; len];
         read_source(r, &mut scratch)?;
         let cap = r.destination_size as usize;
-        return write(at, cap, &mut || {
-            inflate(&scratch, std::slice::from_raw_parts_mut(at as *mut u8, cap)).map(|_| ())
-        });
+        let mut inflated = 0;
+        write(at, cap, &mut || {
+            inflated = inflate(&scratch, std::slice::from_raw_parts_mut(at as *mut u8, cap))?;
+            Ok(())
+        })?;
+        stage(inflated);
+        return Ok(());
     }
     if len > r.destination_size as usize {
         return Err(ERROR_INSUFFICIENT_BUFFER);
     }
     write(at, len, &mut || {
         read_source(r, std::slice::from_raw_parts_mut(at as *mut u8, len))
-    })
+    })?;
+    stage(len);
+    Ok(())
+}
+
+/// Tells the page hooks what a read did ([`PageHooks::completed`]).
+unsafe fn completed(h: &PageHooks, r: &Request, list: Option<&PageList>, held: &Held, result: Result<(), HRESULT>) {
+    let page = r.options & OPT_PAGE_DESTINATION != 0;
+    let file_fd = held._file.as_ref().map_or(-1, |f| (*f.0).data.fd.load(Ordering::Acquire));
+    let c = Completed {
+        tag: held.tag.as_ref(),
+        file_fd,
+        file_offset: r.offset,
+        destination_size: r.destination_size,
+        destination: if page { 0 } else { r.destination as usize },
+        pages: if page { list.and_then(|l| l.at_read.as_deref()).unwrap_or(&[]) } else { &[] },
+        page_offset: (r.page_offset as u32) & (crate::xmem::PHYSICAL_PAGE as u32 - 1),
+        hresult: result.err().unwrap_or(S_OK),
+    };
+    guarded("page completed", || (h.completed)(&c));
 }
 
 unsafe fn record_failure(q: &QueueState, f: Failure) {
@@ -1516,7 +1659,10 @@ unsafe fn run_commands(q: Q, cmds: Vec<Command>) {
         match c {
             Command::Read(r, name, mut list, held) => {
                 let mode = (*q).data.pages;
-                let result = execute(&r, list.as_mut(), mode, decode, ahead[at].take(), held.place());
+                let result = execute(&r, list.as_mut(), mode, decode, ahead[at].take(), held.place(), held.tag.as_ref());
+                if let Some(h) = page_hooks() {
+                    completed(h, &r, list.as_ref(), &held, result);
+                }
                 // The renderer hears of its read before anything later of the queue runs (a
                 // status entry, an event) and before the range leaves the in-flight index.
                 let completion = held.ended(result.is_ok());
@@ -2713,6 +2859,86 @@ mod tests {
         drop(Box::from_raw(list));
         free_shown(&pages, base);
         (got, counts)
+    }
+
+    /// With page hooks (the vkx renderer's memory manager owns the pages): a page-destination
+    /// read's bytes go to the hook, not this crate's pool, with the tag taken at the enqueue; a
+    /// tagged address read is written to title memory and then handed to the stage hook, before
+    /// its completion; every read is reported done with its tag; a refused write fails the read.
+    /// Page 1234 is in no pool: the default path would fail it.
+    #[test]
+    fn page_hooks_take_page_reads_with_their_tag_and_hear_every_read() {
+        let _serial = serial();
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn tag(_: &Enqueued) -> Option<RequestTag> {
+            Some([0x7a; 12])
+        }
+        fn write(pages: &[usize], offset: usize, data: &[u8], tag: Option<&RequestTag>) -> Result<(), HRESULT> {
+            LOG.lock().unwrap().push(format!(
+                "write {pages:?} at {offset}: {:?} tag {:?}",
+                String::from_utf8_lossy(data),
+                tag.map(|t| t[0])
+            ));
+            if REFUSE.load(Ordering::Relaxed) { Err(E_INVALIDARG) } else { Ok(()) }
+        }
+        fn completed(c: &Completed) {
+            LOG.lock().unwrap().push(format!(
+                "done pages {:?} page_offset {} destination {} size {} fd {} tag {:?} hr {:#x}",
+                c.pages,
+                c.page_offset,
+                (c.destination != 0) as u8,
+                c.destination_size,
+                c.file_fd,
+                c.tag.map(|t| t[11]),
+                c.hresult
+            ));
+        }
+        fn stage(data: &[u8], tag: &RequestTag) {
+            LOG.lock().unwrap().push(format!("stage {data:?} tag {}", tag[0]));
+        }
+        static HOOKS: PageHooks = PageHooks { tag, write, completed, stage };
+        TEST_PAGE_HOOKS.with(|t| t.set(Some(&HOOKS)));
+        unsafe {
+            let e = env();
+            (*e.queue).data.asynchronous = false;
+            let qv = vt::<QueueVtbl>(e.queue as *mut c_void);
+            let sv = vt::<StatusVtbl>(e.status as *mut c_void);
+            let mut list = [1234usize];
+            let r = page_request(&mut list);
+            let mut dst = [0u8; 4];
+            let src = [9u8; 4];
+            let a = request(&mut dst, src.as_ptr().cast(), OPT_MEMORY_SOURCE, 0, 4);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_request)(e.queue, &a);
+            (qv.enqueue_status)(e.queue, e.status, 0);
+            (qv.submit)(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 0), S_OK);
+            assert_eq!(dst, src, "an address read is written as before");
+            REFUSE.store(true, Ordering::Relaxed);
+            (qv.enqueue_request)(e.queue, &r);
+            (qv.enqueue_status)(e.queue, e.status, 1);
+            (qv.submit)(e.queue);
+            assert_eq!((sv.get_hresult)(e.status, 1), E_INVALIDARG, "a refused page write fails its read");
+            REFUSE.store(false, Ordering::Relaxed);
+            assert_eq!((qv.unknown.release)(e.queue), 0);
+            assert_eq!((sv.unknown.release)(e.status), 0);
+        }
+        TEST_PAGE_HOOKS.with(|t| t.set(None));
+        let tagged = tagged_reads();
+        assert!(tagged[0] >= 2 && tagged[2] >= 1, "tagged reads counted by destination: {tagged:?}");
+        let log = std::mem::take(&mut *LOG.lock().unwrap());
+        assert_eq!(
+            log,
+            [
+                "write [1234] at 100: \"three versions\" tag Some(122)",
+                "done pages [1234] page_offset 100 destination 0 size 65536 fd -1 tag Some(122) hr 0x0",
+                "stage [9, 9, 9, 9] tag 122",
+                "done pages [] page_offset 0 destination 1 size 4 fd -1 tag Some(122) hr 0x0",
+                "write [1234] at 100: \"three versions\" tag Some(122)",
+                "done pages [1234] page_offset 100 destination 0 size 65536 fd -1 tag Some(122) hr 0x80070057",
+            ]
+        );
     }
 
     #[test]

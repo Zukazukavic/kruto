@@ -1,5 +1,5 @@
 //! Write watching of pool pages shown at two or more addresses on a second userfaultfd
-//! ("split"), behind `NATIV64_VICTORY_ALIAS_SPLIT=1`. Off by default: [`crate::aliases`]
+//! ("split"), behind `NATIV64_ALIAS_SPLIT=1`. Off by default: [`crate::aliases`]
 //! answers as before then, and nothing here runs.
 //!
 //! The kernel's asynchronous watch marks the page table of the address written through, so
@@ -47,9 +47,9 @@
 //! here (a no-op where the mapping was replaced) and its entry cleared after, so a write that
 //! faults always finds its entry. A pool page that cannot move (a refused registration, or
 //! more than [`crate::aliases::MANY_VIEWS`] views) is refused at every view, as
-//! `NATIV64_VICTORY_ALIAS_WATCH=0` refuses it.
+//! `NATIV64_ALIAS_WATCH=0` refuses it.
 //!
-//! Checks kept (`NATIV64_VICTORY_ALIAS_SPLIT_CHECK=2`, the default): the walk for unwatched
+//! Checks kept (`NATIV64_ALIAS_SPLIT_CHECK=2`, the default): the walk for unwatched
 //! memory is the kernel's word, and its verdict that every 64 KiB page of a range is on one of
 //! the two watches is kept ([`verified`]) until something that could change that reaches the
 //! page's 2 MiB region. Every such change bumps a generation of its regions ([`bump`]) after
@@ -158,18 +158,18 @@ struct ScanArg {
     return_mask: u64,
 }
 
-/// Whether pages shown at several addresses are watched here (`NATIV64_VICTORY_ALIAS_SPLIT=1`,
-/// and `NATIV64_VICTORY_ALIAS_WATCH` not 0, which refuses them). Read once.
+/// Whether pages shown at several addresses are watched here (`NATIV64_ALIAS_SPLIT=1`,
+/// and `NATIV64_ALIAS_WATCH` not 0, which refuses them). Read once.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("NATIV64_VICTORY_ALIAS_SPLIT").is_some_and(|v| v == "1") && crate::aliases::on()
+        crate::legacy_env::setting("ALIAS_SPLIT").is_some_and(|v| v == "1") && crate::aliases::on()
     })
 }
 
 /// How a question over pages of both watches makes sure that nothing in its range is on
 /// neither (it is refused then, as the shim refuses memory it does not watch),
-/// `NATIV64_VICTORY_ALIAS_SPLIT_CHECK`:
+/// `NATIV64_ALIAS_SPLIT_CHECK`:
 /// - `1`: a walk of the range at every question ([`unwatched_is_ours`]). The walk goes through
 ///   the page tables of the synchronous mappings in it (the kernel has no category for them as
 ///   a whole): in the benchmark
@@ -183,9 +183,9 @@ pub(crate) fn on() -> bool {
 /// Read once.
 fn check_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("NATIV64_VICTORY_ALIAS_SPLIT_CHECK").as_deref() {
-        Ok("0") => 0,
-        Ok("1") => 1,
+    *MODE.get_or_init(|| match crate::legacy_env::setting("ALIAS_SPLIT_CHECK").as_deref().and_then(|v| v.to_str()) {
+        Some("0") => 0,
+        Some("1") => 1,
         _ => 2,
     })
 }
@@ -439,7 +439,7 @@ fn init() -> bool {
         arm();
         hook_mappings();
         tracing::info!(
-            "nativ64-larp: split write watch on (NATIV64_VICTORY_ALIAS_SPLIT=1): pool pages shown at two or more \
+            "nativ64-larp: split write watch on (NATIV64_ALIAS_SPLIT=1): pool pages shown at two or more \
              addresses are watched through a second userfaultfd, faults as SIGBUS"
         );
         true
@@ -1366,7 +1366,7 @@ pub(crate) fn forget(at: usize, len: usize) {
     bump(at, len);
 }
 
-/// With `VICTORY_REFRESH_CHECK=1`: what the synchronous watch holds for the page at `at`.
+/// With `NATIV64_REFRESH_CHECK=1`: what the synchronous watch holds for the page at `at`.
 pub(crate) fn facts(at: usize) -> String {
     match entry(at & !(PAGE - 1)) {
         Some(e) if e.slot.load(Relaxed) != 0 => format!(
@@ -1425,8 +1425,8 @@ fn vmas() -> u64 {
 pub(crate) fn line(answered: u64, alone: u64, refused: u64) -> String {
     let s = |i: usize| STATS[i].load(Relaxed);
     format!(
-        "write-watch questions since the start (NATIV64_VICTORY_ALIAS_WATCH=1, NATIV64_VICTORY_ALIAS_SPLIT=1, \
-         NATIV64_VICTORY_ALIAS_SPLIT_CHECK={}): {answered} \
+        "write-watch questions since the start (NATIV64_ALIAS_WATCH=1, NATIV64_ALIAS_SPLIT=1, \
+         NATIV64_ALIAS_SPLIT_CHECK={}): {answered} \
          answered from the marks of pages shown at several addresses ({} pages of 4 KiB told from marks, {} kernel \
          calls, {:.1} ms), {alone} by the kernel alone ({:.1} ms), {refused} refused; split watch: {} write faults \
          taken ({} stray), {} protect and {} unprotect calls, {} pages of 64 KiB moved to it ({} failed, {} pool pages \

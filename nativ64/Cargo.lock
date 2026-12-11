@@ -320,6 +320,7 @@ name = "nativ64"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tracing",
 ]
 
 [[package]]
@@ -369,6 +370,17 @@ dependencies = [
  "nativ64",
  "nativ64-gpu",
  "nativ64-larp",
+ "nativ64-vkx",
+]
+
+[[package]]
+name = "nativ64-vkx"
+version = "0.1.0"
+dependencies = [
+ "larp-formats",
+ "libc",
+ "nativ64",
+ "nativ64-gpu",
 ]
 
 [[package]]

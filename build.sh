@@ -100,6 +100,15 @@ check_tools() {
     command -v ninja >/dev/null || need ninja ninja ninja-build ninja-build
     command -v cmake >/dev/null || need cmake cmake cmake cmake
     command -v glslang >/dev/null || command -v glslangValidator >/dev/null || need "glslang (glslangValidator)" glslang glslang glslang-tools
+    command -v clang >/dev/null || need "clang (the vkx renderer)" clang clang clang
+    command -v glslc >/dev/null || need "glslc (vkx's GLSL)" shaderc glslc glslc
+    if command -v pkg-config >/dev/null; then
+        pkg-config --exists sdl3 || need "SDL3 (vkx's window)" sdl3 sdl3-devel libsdl3-dev
+        pkg-config --exists libzstd || need "libzstd (vkx)" libzstd libzstd-devel libzstd-dev
+        pkg-config --exists liburing || need "liburing (vkx)" liburing liburing-devel liburing-dev
+        pkg-config --exists libblake3 || need "libblake3 (vkx census)" libblake3 libblake3-devel libblake3-dev
+        pkg-config --exists SPIRV-Tools || need "SPIRV-Tools (vkx census)" spirv-tools spirv-tools-devel spirv-tools
+    fi
     command -v widl >/dev/null || command -v widl-stable >/dev/null \
         || need "widl (vkd3d-proton's IDL compiler)" wine wine-devel "wine64-tools (widl-stable)"
     if command -v python3 >/dev/null; then
@@ -435,6 +444,33 @@ fsr4() {
     cp "$ROOT"/licenses/AMD-FidelityFX-SDK-*.md "$BUILD/licenses/"
 }
 
+# 6b. The vkx renderer (direct Vulkan), a static archive nativ64-vkx links.
+
+vkx() {
+    local bld="$BUILD/vkx-native"
+    say "vkx: libvkx.a (clang, NGX from the DLSS SDK)"
+    cmake -S "$ROOT/vkx-native" -B "$bld" -G Ninja \
+        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release \
+        -DVKX_DLSS_SDK_DIR="$BUILD/dlss"
+    cmake --build "$bld" --target vkx --parallel "$JOBS"
+}
+
+# The custom shader pack (the donated renderer's built shaders). Without it vkx translates every
+# program itself; with it the glass and the rest draw as played. A build-time path, never game files.
+vkx_shaders() {
+    local src=${NATIV64_VKX_SHADERS:-} dest="$STAGE/lib/vkx-shaders" n
+    if [[ -z $src ]]; then
+        say "No custom shader pack (NATIV64_VKX_SHADERS): vkx translates every program itself."
+        return
+    fi
+    n=$(find -L "$src" -maxdepth 1 -name '*.spv' | wc -l)
+    ((n > 0)) || die "NATIV64_VKX_SHADERS=$src has no .spv files"
+    mkdir -p "$dest"
+    find -L "$src" -maxdepth 1 -type f \( -name '*.spv' -o -name '*.desc' -o -name '*.meta' \) \
+        -exec cp -t "$dest/" -- {} +
+    say "custom shaders: $n programs staged in lib/vkx-shaders"
+}
+
 # 7. nativ64-run
 
 cargo_config() {  # cargo_config <file> <cfg> <rpath...>: rustflags and build variables
@@ -459,6 +495,8 @@ LARP_SHADERS = "${LARP_SHADERS_DIR:-}"
 # The replacement shaders are found beside the binary (run.sh also names them), so no build
 # folder is compiled in.
 NATIV64_LARP_SHADER_REPLACE_AS = ""
+# The vkx renderer's static archive, built by vkx() from the vkx-native component.
+VKX_NATIVE_LIB_DIR = "$BUILD/vkx-native"
 EOF
 }
 
@@ -478,7 +516,7 @@ larp() {
     cargo_config "$config" larp_linux_d3d12 "$RPATH_VKD3D"
     for tree in larp larp-diag; do
         [[ $tree == larp-diag && $WITH_DIAG == 0 ]] && continue
-        features=larp
+        features=larp,vkx,owner-durables
         [[ $tree == larp-diag ]] && features=larp-diagnostics
         say "nativ64-run ($features): cargo build -j $JOBS"
         (cd "$ROOT/nativ64" && cargo --config "$config" build --locked --release -j "$JOBS" \
@@ -515,6 +553,8 @@ stage_rest() {
     rm -rf "$n/launcher"
     mv "$n/launcher.new" "$n/launcher"
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
+    # The overlay supplies it; a pre-add-ons checkout staged for comparison has none.
+    cp "$ROOT/owned-addons.txt" "$STAGE/owned-addons.txt" 2>/dev/null || true
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
     cp "$ROOT/README.md" "$STAGE/GUIDE.md"
@@ -559,7 +599,9 @@ main() {
     dxc
     upscaler_sdks
     fsr4
+    vkx
     larp
+    vkx_shaders
     stage_rest
     say "staged in build/stage; start it with ./run.sh (./run.sh --self-check checks it without game files)"
 }

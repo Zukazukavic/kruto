@@ -19,13 +19,13 @@ STAMP = re.compile(rb"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z")
 EXIT = re.compile(rb"^exit (-?\d+)\s*$")
 SAVED = b"nativ64: XGameSave saved"
 WORLD_DRAWS = 500  # a frame line with more draws than this is a world frame
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 
 def stats(values: list[float]) -> dict | None:
     if not values:
         return None
-    out = {"n": len(values), "median": statistics.median(values), "min": min(values), "max": max(values)}
+    out = {"n": len(values), "mean": statistics.fmean(values), "median": statistics.median(values), "min": min(values), "max": max(values)}
     if len(values) >= 2:
         q = statistics.quantiles(values, n=4, method="inclusive")
         out["p25"], out["p75"] = q[0], q[2]
@@ -176,7 +176,7 @@ class Cache:
 
 def run_dirs(state: Path) -> list[Path]:
     try:
-        dirs = [d for d in state.iterdir() if d.name.startswith("victory-world-") and (d / "title.log").is_file()]
+        dirs = [d for d in state.iterdir() if d.name.startswith(("nativ64-run-", "victory-world-")) and (d / "title.log").is_file()]
     except FileNotFoundError:
         return []
     return sorted(dirs, key=lambda d: (d / "title.log").stat().st_mtime, reverse=True)

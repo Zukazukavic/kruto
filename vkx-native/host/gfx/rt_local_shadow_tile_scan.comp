@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Sub-pass 1 of tile-driven RT local shadow unpack + secondary hair/non-BVH shadow composite.
+//
+// Scans the primary RT tile map (`u_prim_tilemap`, BankedFormat2ATargets[idx], read-only so next-frame
+// temporal history t373 is never modified) alongside the denoised secondary hair/contact tile map
+// (`u_sec_tilemap`, DenoiseFormat2ATarget, updated in-place to the composited tile map bound to t231).
+// Emits active tile worklist records for sub-pass 2 (`rt_local_shadow_resolve.comp`), allocating top-down
+// atlas slots whenever a uniform-lit primary tile intersects a non-uniform secondary hair shadow tile.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform utexture2D u_prim_tilemap;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D u_sec_tilemap;
+layout(set = 0, binding = 2) buffer Counters {
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+    uint top_alloc;
+}
+counters;
+layout(set = 0, binding = 3) writeonly buffer Worklist {
+    uvec4 items[];
+}
+worklist;
+
+layout(push_constant) uniform TileScanPush {
+    uint tile_w;
+    uint tile_h;
+    uint max_slots;
+    uint max_extra_slots;
+}
+pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.tile_w || gid.y >= pc.tile_h)
+        return;
+
+    uint p = texelFetch(u_prim_tilemap, ivec2(gid), 0).r;
+    if (p == 0xffffffffu) {
+        imageStore(u_sec_tilemap, ivec2(gid), uvec4(0xffffffffu, 0u, 0u, 0u));
+        return;
+    }
+
+    uint s = imageLoad(u_sec_tilemap, ivec2(gid)).r;
+    if (s == 0xffffffffu)
+        s = 255u;
+
+    uint out_hdr;
+    if (p == 0u || s == 0u) {
+        out_hdr = 0u;
+    } else if (p < 256u && s < 256u) {
+        out_hdr = min(p, s);
+    } else if (p >= 256u) {
+        uint p_slot = p - 256u;
+        out_hdr = p;
+        uint wi = atomicAdd(counters.dispatch_x, 1u);
+        if (wi < pc.max_slots)
+            worklist.items[wi] = uvec4(p_slot, 255u, s, p_slot);
+    } else {
+        // Uniform primary (0 < p < 256) intersected with non-uniform secondary hair/contact tile (s >= 256):
+        // allocate a free atlas slot top-down from the end of TraceResolveFormat3ETarget.
+        uint alloc = atomicAdd(counters.top_alloc, 1u);
+        if (alloc < pc.max_extra_slots) {
+            uint dst_slot = (pc.max_slots - 1u) - alloc;
+            out_hdr = 256u + dst_slot;
+            uint wi = atomicAdd(counters.dispatch_x, 1u);
+            if (wi < pc.max_slots)
+                worklist.items[wi] = uvec4(0xffffffffu, p, s, dst_slot);
+        } else {
+            out_hdr = p;
+        }
+    }
+    imageStore(u_sec_tilemap, ivec2(gid), uvec4(out_hdr, 0u, 0u, 0u));
+}

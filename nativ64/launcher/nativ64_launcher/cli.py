@@ -19,6 +19,8 @@ from .runs import RunError
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="nativ64-launcher", description="Settings and play runs for the nativ64 port.")
     ap.add_argument("--version", action="version", version=WINDOW_TITLE)
+    # Developer options are always shown now; older desktop entries may still pass the flag.
+    ap.add_argument("--developer", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--game-dir", help="the game folder (default: the parent of the nativ64 checkout)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--print-env", action="store_true", help="print the environment of the next run")
@@ -49,7 +51,7 @@ def parser() -> argparse.ArgumentParser:
                          "does (before --card)")
     ap.add_argument("--card", choices=paths.CARDS,
                     help="store the graphics card of the next runs and prepares, as the Settings page does: "
-                         "nvidia (the default) or amd; config.toml's card_nvidia "
+                         "nvidia or amd; config.toml's card_nvidia "
                          "and card_amd name them")
     ap.add_argument("--kill", action="store_true", help="with --stop: SIGKILL instead of SIGTERM")
     return ap
@@ -140,18 +142,28 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
     action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
                   a.zip_logs is not None, a.import_saves is not None])
-    if not action and not stores:
-        from .gui import run_gui
-        return run_gui(core or Core(paths.load(game=a.game_dir)))
     core = core or Core(paths.load(game=a.game_dir))
+    if not action and not stores:
+        try:
+            from .gui import run_gui
+        except ImportError as e:
+            if e.name != "PySide6" and not (e.name or "").startswith("PySide6."):
+                raise
+            print("The launcher window needs PySide6 and Python 3.11 or newer.\n"
+                  "Arch/CachyOS: sudo pacman -S pyside6\n"
+                  "Fedora: sudo dnf install python3-pyside6\n"
+                  "Debian/Ubuntu: sudo apt install python3-pyside6.qtwidgets\n"
+                  "Other distributions: python3 -m pip install --user PySide6\n"
+                  "./run.sh --help lists the command-line actions, which work without PySide6.", file=err)
+            return 1
+        return run_gui(core)
 
     if a.load_preset is not None:
         try:
-            snap = core.presets.get(a.load_preset)
+            core.load_preset(a.load_preset)
         except KeyError:
             print(f"no preset named {a.load_preset!r} (--presets lists them)", file=err)
             return 1
-        core.store.apply_snapshot(snap)
         print(f"preset loaded: {a.load_preset}", file=err)
     if a.card is not None:
         s = core.table.by_id(compose.CARD_ID)
@@ -199,7 +211,9 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         c = core.compose().for_base(os.environ)
         try:
             use_larp(c, *larp_binary(core.paths, c))
-        except RunError as e:
+            if not c.errors:
+                c.ensure_preload_link()  # The printed environment can be used as-is.
+        except (RunError, OSError) as e:
             c.errors.append(str(e))
         for line in c.errors + c.notes:
             for part in line.splitlines():

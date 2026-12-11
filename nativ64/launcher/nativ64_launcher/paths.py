@@ -5,22 +5,22 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
+from .cards import DetectedCards, detect_cards
+
 APP = "nativ64-launcher"
-# The Graphics card setting's values and the part of each card's Vulkan name that picks it
-# (NATIV64_GPU), unless config.toml names others (card_nvidia, card_amd). These are the
-# cards of the computer the port is made on.
 CARDS = ("nvidia", "amd")
-CARD_NAMES = {"nvidia": "RTX 5090", "amd": "RX 9070"}
+DRM = Path("/sys/class/drm")
 PCI_IDS = (Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"), Path("/usr/share/pci.ids"))
+
+LAUNCHER_DIR = Path(__file__).resolve().parent.parent  # nativ64/launcher
+REPO_DIR = LAUNCHER_DIR.parent  # the nativ64 checkout
 
 
 def _pci_ids() -> Path:
     return next((p for p in PCI_IDS if p.is_file()), PCI_IDS[0])
-LAUNCHER_DIR = Path(__file__).resolve().parent.parent  # nativ64/launcher
-REPO_DIR = LAUNCHER_DIR.parent  # the nativ64 checkout
 
 
 def mask_user(text: str, home: str | os.PathLike | None = None) -> str:
@@ -53,16 +53,14 @@ class Paths:
     game: Path  # the game folder: run-native.sh and the title files
     repo: Path  # the nativ64 checkout
     config: Path  # ~/.config/nativ64-launcher
-    state: Path  # ~/.local/state/nativ64-launcher (run folders, victory-settings.txt, caches)
+    state: Path  # ~/.local/state/nativ64-launcher (run folders and caches)
     data: Path  # ~/.local/share
-    vkd3d_root: Path | None = None
     # The part of each card's Vulkan name that NATIV64_GPU gives (config.toml: card_<value>).
-    cards: dict[str, str] = field(default_factory=lambda: dict(CARD_NAMES))
+    cards: dict[str, str]
+    detected: DetectedCards
+    vkd3d_root: Path | None = None
     # The AMD card's PCI address for DRI_PRIME (config.toml: card_amd_pci); None: found in sysfs.
     card_amd_pci: str | None = None
-    # Where the AMD card and Mesa's manifest are looked for (cards.py); the tests give their own.
-    drm: Path = Path("/sys/class/drm")
-    pci_ids: Path = field(default_factory=_pci_ids)
     icd_dir: Path = Path("/usr/share/vulkan/icd.d")
 
     def card_name(self, card: str) -> str:
@@ -73,6 +71,11 @@ class Paths:
     def own_state(self) -> Path:
         """The launcher's own state: summary cache and the current run."""
         return self.state / "launcher"
+
+    @property
+    def window_icon(self) -> Path:
+        """The game window's icon as a PNG, written by the launcher's window at start."""
+        return self.own_state / "window-icon.png"
 
     @property
     def victory_settings(self) -> Path:
@@ -124,12 +127,18 @@ class Paths:
         return self.data / "applications"
 
 
-def load(env: dict | None = None, game: str | None = None) -> Paths:
+def load(env: dict | None = None, game: str | None = None, *,
+         drm: Path = DRM, pci_ids: Path | None = None) -> Paths:
     """Paths from the environment, the config file, then the --game-dir option."""
     env = dict(os.environ if env is None else env)
     home = Path(env.get("HOME") or os.path.expanduser("~"))
     config = _xdg(env, "XDG_CONFIG_HOME", home, ".config") / APP
+    detected = detect_cards(drm, pci_ids or _pci_ids())
+    names = detected.names()
+    for card in CARDS:
+        names[card] = env.get(f"NATIV64_CARD_{card.upper()}", "").strip() or names[card]
     paths = Paths(
+        detected=detected, cards=names,
         home=home,
         game=REPO_DIR.parent,
         repo=REPO_DIR,

@@ -13,6 +13,7 @@ switch	LARP_DLSS_JITTER	../larp-native/crates/larp-gpu/src/dlss/vulkan.rs:222; .
 switch	LARP_DLSS_PATH	../larp-native/crates/larp-gpu/src/dlss/vulkan.rs:202
 switch	LARP_FSR_AUTO_EXPOSURE	../larp-native/crates/larp-gpu/src/fsr.rs:124,310
 switch	LARP_FSR_PRE_EXPOSURE	../larp-native/crates/larp-gpu/src/fsr.rs:138,557
+switch	LARP_UPLOAD_REBAR	../larp-native/crates/larp-gpu/src/staging.rs:62
 switch	LARP_DLSS_VK_TRACE	../larp-native/crates/larp-gpu/src/vk_interop.rs:63,207; ../larp-native/crates/larp-gpu/src/dlss/vulkan.rs:215
 switch	LARP_FRAME_GENERATOR	../larp-native/crates/larp-game/src/settings.rs:416; crates/nativ64-larp/src/hle/settings.rs:179; ../larp-native/crates/larp-gpu/src/dlssfg.rs:216,712
 switch	LARP_FRAME_GENERATION	../larp-native/crates/larp-game/src/settings.rs:406; crates/nativ64-larp/src/hle/settings.rs:179; ../larp-native/crates/larp-gpu/src/dlssfg.rs:247,323
@@ -24,9 +25,9 @@ switch	NATIV64_OUTPUT	crates/nativ64-gpu/src/wsi/wayland.rs:1400
 switch	NATIV64_WINDOW_SIZE	crates/nativ64-gpu/src/wsi/wayland.rs:348
 switch	NATIV64_WINDOW_TOLD	crates/nativ64-gpu/src/wsi/wayland.rs:391
 switch	NVPRESENT_ENABLE_SMOOTH_MOTION	/usr/share/vulkan/implicit_layer.d/nvidia_layers.json:32
-switch	NATIV64_VICTORY_ALIAS_SPLIT	crates/nativ64-larp/src/split.rs:166
-switch	NATIV64_VICTORY_REMAP_CREDIT	crates/nativ64-larp/src/aliases.rs:468
-switch	NATIV64_VICTORY_FAILED_ASK	crates/nativ64-larp/src/armed.rs:35
+switch	NATIV64_ALIAS_SPLIT	crates/nativ64-larp/src/split.rs:166
+switch	NATIV64_REMAP_CREDIT	crates/nativ64-larp/src/aliases.rs:468
+switch	NATIV64_FAILED_ASK	crates/nativ64-larp/src/armed.rs:35
 switch	VKD3D_PREFIX	launcher/nativ64_launcher/compose.py:218
 switch	NATIV64_CONSOLE_MODE	crates/nativ64/src/api_ms_win_core_registry.rs:147
 switch	NATIV64_PAD	crates/nativ64/src/gameinput/host.rs:28
@@ -42,16 +43,25 @@ switch	NATIV64_SPEEDOMETER	crates/nativ64-larp/src/hle/cheats.rs:253
 switch	NATIV64_RUMBLE	crates/nativ64/src/gameinput/rumble.rs:164
 switch	NATIV64_DS_LIGHTBAR	crates/nativ64/src/gameinput/playstation.rs:444
 switch	NATIV64_DSP	crates/nativ64/src/chad.rs:81
-switch	VICTORY_DSP_CONVOLVE	crates/nativ64-larp/src/dsp.rs:30
-switch	VICTORY_DSP_GAIN	crates/nativ64-larp/src/dsp.rs:42
+switch	LARP_DSP_CONVOLVE	crates/nativ64-larp/src/dsp.rs:30
+switch	LARP_DSP_GAIN	crates/nativ64-larp/src/dsp.rs:42
 switch	captures	launcher/nativ64_launcher/compose.py:261; ../larp-native/crates/larp-gpu/src/capture.rs:18,79,214,246,255
-switch	VICTORY_REFRESH_CHECK	crates/nativ64-larp/src/aliases.rs:133
+switch	NATIV64_REFRESH_CHECK	crates/nativ64-larp/src/aliases.rs:133
 switch	VKD3D_CONFIG	vkd3d-proton/libs/vkd3d/device.c:607; vkd3d-proton/include/private/config_flag_decl.h:11,28,64
 switch	hang-watch	launcher/nativ64_launcher/runs.py:151
+switch	NATIV64_VKD3D_DESCRIPTOR_HEAP	launcher/nativ64_launcher/compose.py:115
 switch	VKD3D_DISABLE_EXTENSIONS	vkd3d-proton/libs/vkd3d/device.c:204,166
 switch	NATIV64_XMEM_OWN_LARGE	crates/nativ64-gpu/src/xmem.rs:1460
 switch	NATIV64_APU_MAP_ONE_ARG	crates/nativ64/src/acphal.rs:132
 switch	NATIV64_XAPU_WORKER	crates/nativ64/src/xapu.rs:163
+switch	LARP_POOL_CHECK	../larp-native/crates/larp-gpu/src/poolcheck.rs:41
+switch	NATIV64_FRAMERATE_FIXES	crates/nativ64-larp/src/hooks/framerate.rs:60
+switch	NATIV64_WATER_STEP	crates/nativ64-larp/src/hooks/water.rs:382
+switch	NATIV64_GI_CADENCE	crates/nativ64-larp/src/hooks/gicadence.rs:169
+switch	NATIV64_FENCE_WAIT	crates/nativ64-larp/src/hooks/fencewait.rs:55
+switch	NATIV64_CLWB	crates/nativ64-larp/src/hooks/heap_events.rs:193
+switch	NATIV64_TITLE_FIXES	crates/nativ64-larp/src/hooks/titlefixes.rs:139
+switch	NATIV64_CPU_LIMIT	crates/nativ64/src/api_ms_win_core_sysinfo.rs:130
 switch	NATIV64_THREAD_PRIORITY	crates/nativ64/src/handles/threads.rs:382
 runtime env	DRI_PRIME	crates/nativ64-larp/src/prepare.rs:189
 runtime env	HOME	crates/nativ64-larp/src/lib.rs:70
@@ -87,7 +97,7 @@ runtime env	NATIV64_ACP_MESSAGES	crates/nativ64/src/acphal.rs:256
 runtime env	NATIV64_APP_ID	crates/nativ64-gpu/src/wsi/wayland.rs:1469
 runtime env	NATIV64_AUDIO	crates/nativ64/src/audio_out.rs:82
 runtime env	NATIV64_AUDIO_LATE_POLICY	crates/nativ64/src/audio_out.rs:55
-runtime env	NATIV64_CONSOLE_CPUS	crates/nativ64/src/api_ms_win_core_sysinfo.rs:93
+runtime env	NATIV64_CONSOLE_CPUS	crates/nativ64/src/api_ms_win_core_sysinfo.rs:130
 runtime env	NATIV64_CONSOLE_MEMORY	crates/nativ64/src/console.rs:94
 runtime env	NATIV64_D3D12	crates/nativ64-loader/src/bin/nativ64-run.rs:20
 runtime env	NATIV64_FAULT_DETAILS	crates/nativ64-loader/src/fault.rs:525
@@ -116,12 +126,12 @@ runtime env	NATIV64_STORAGE_PAGES	crates/nativ64-gpu/src/xcrdapi.rs:281
 runtime env	NATIV64_STORAGE_UNPACK_THREADS	crates/nativ64-gpu/src/xcrdapi.rs:1191
 runtime env	NATIV64_TRACE_FILTER	crates/nativ64-loader/src/stubs.rs:112
 runtime env	NATIV64_TRACE_PAD_READS	crates/nativ64/src/gameinput.rs:953
-runtime env	NATIV64_VICTORY_ALIAS_SPLIT_CHECK	crates/nativ64-larp/src/split.rs:186
-runtime env	NATIV64_VICTORY_ALIAS_WATCH	crates/nativ64-larp/src/aliases.rs:60
-runtime env	NATIV64_VICTORY_DECOMMIT	crates/nativ64-larp/src/glue.rs:692
-runtime env	NATIV64_VICTORY_KEEP_MARKS	crates/nativ64-larp/src/glue.rs:760
-runtime env	NATIV64_VICTORY_TOUCH_KEEP	crates/nativ64-larp/src/glue.rs:782
-runtime env	NATIV64_VICTORY_TOUCH_VIEWS	crates/nativ64-larp/src/glue.rs:752
+runtime env	NATIV64_ALIAS_SPLIT_CHECK	crates/nativ64-larp/src/split.rs:186
+runtime env	NATIV64_ALIAS_WATCH	crates/nativ64-larp/src/aliases.rs:60
+runtime env	NATIV64_DECOMMIT	crates/nativ64-larp/src/glue.rs:716
+runtime env	NATIV64_KEEP_MARKS	crates/nativ64-larp/src/glue.rs:784
+runtime env	NATIV64_TOUCH_KEEP	crates/nativ64-larp/src/glue.rs:806
+runtime env	NATIV64_TOUCH_VIEWS	crates/nativ64-larp/src/glue.rs:776
 runtime env	NATIV64_WINDOW_ICON	crates/nativ64-gpu/src/wsi/wayland.rs:1196
 runtime env	NATIV64_WINDOW_TITLE	crates/nativ64-gpu/src/wsi/wayland.rs:1191
 runtime env	NATIV64_XASYNC_DEFER	crates/nativ64/src/xasync.rs:131
@@ -135,9 +145,7 @@ runtime env	NATIV64_XMA_UPDATES	crates/nativ64/src/shape_xma.rs:85
 runtime env	NATIV64_XMEM_STATS_FULL	crates/nativ64-gpu/src/xmem.rs:319
 runtime env	NATIV64_XMEM_USED	crates/nativ64-gpu/src/xmem.rs:353
 runtime env	RUST_LOG	crates/nativ64-larp/src/lib.rs:129
-runtime env	VICTORY_DXCOMPILER	../larp-native/crates/win32-linux/src/compile.rs:40; ../larp-native/crates/win32-linux/src/lib.rs:100
-runtime env	VICTORY_DXGI_LIBRARY	../larp-native/crates/win32-linux/src/dxgi.rs:47; ../larp-native/crates/win32-linux/src/lib.rs:100
-runtime env	VICTORY_XG_CONSOLE_DEFAULTS	crates/nativ64-larp/src/xg.rs:72
+runtime env	NATIV64_XG_CONSOLE_DEFAULTS	crates/nativ64-larp/src/xg.rs:72
 runtime env	VKD3D_FILTER_DEVICE_NAME	vkd3d-proton/libs/vkd3d/device.c:2714; crates/nativ64-larp/src/prepare.rs:191
 runtime env	VKD3D_SHADER_CACHE_PATH	vkd3d-proton/libs/vkd3d/cache.c:3230
 runtime env	WAYLAND_DISPLAY	crates/nativ64-gpu/src/wsi/wayland.rs:1068

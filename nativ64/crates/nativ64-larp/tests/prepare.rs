@@ -178,12 +178,13 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     // SAFETY: the test's only thread sets the environment before anything reads it.
     unsafe {
         std::env::set_var("HOME", &home);
+        std::env::set_var("XDG_STATE_HOME", root.join("state"));
         std::env::set_var("NATIV64_D3D12", "larp");
         std::env::remove_var("LARP_GAME_DIR");
         std::env::remove_var("NATIV64_WINDOW_TITLE");
     }
     nativ64_larp::preinit();
-    assert_eq!(std::env::var("NATIV64_WINDOW_TITLE").unwrap(), "nativ64 launcher 1.3.5");
+    assert_eq!(std::env::var("NATIV64_WINDOW_TITLE").unwrap(), "nativ64 launcher 1.5.0");
 
     let good = compute_container();
     // A container whose program the translator refuses: no DXIL part.
@@ -193,6 +194,11 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     file.extend(&bad);
     file.extend(&good);
     std::fs::write(game.join("shaders.bin"), &file).unwrap();
+    // The DLL sorts first. Only the distinct PC shader in it is an expected skip:
+    // the copy of `bad` cannot excuse the missing DXIL in shaders.bin.
+    let mut dll = container(&[(b"STAT", vec![1u8; 16])]);
+    dll.extend(&bad);
+    std::fs::write(game.join("amd_fidelityfx_upscaler_xbox.dll"), dll).unwrap();
     std::fs::write(game.join("nothing.bin"), b"no shader here").unwrap();
 
     let options = |more: &[&str]| {
@@ -205,16 +211,17 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     let unknown = prepare::Host::of(&[], None, None, None);
     assert_eq!(prepare::run_for_host(options(&[game_arg]), unknown), prepare::REFUSED);
     assert_eq!(prepare::run_for_host(options(&[game_arg]), host.clone()), prepare::DONE);
-    let cache_dir = home.join(".local/state/nativ64-launcher/larp-cache");
+    let cache_dir = root.join("state/nativ64-launcher/larp-cache");
     assert_eq!(prepare::shaders_dir(), cache_dir.join("shaders"));
     let s = stamp(&cache_dir);
     // the packed record, the stored copy inside it (stored deflate keeps the bytes), the
-    // refused container and the stored copy after it
-    assert_eq!(s["shaders_found"], "4", "{s:?}");
+    // refused container and the stored copy after it, plus two containers in the DLL
+    assert_eq!(s["shaders_found"], "6", "{s:?}");
     assert_eq!(s["shaders_translated"], "1", "{s:?}");
     assert_eq!(s["shaders_there"], "0", "{s:?}");
     assert_eq!(s["shaders_failed"], "1", "{s:?}");
-    assert_eq!(s["shaders_duplicates"], "2", "{s:?}");
+    assert_eq!(s["shaders_skipped"], "1", "{s:?}");
+    assert_eq!(s["shaders_duplicates"], "3", "{s:?}");
 
     // Read back as larp-gpu does: same converter name and version, the same input.
     let cache = Cache::open(prepare::shaders_dir()).unwrap();
@@ -234,7 +241,7 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     assert_eq!(cache.path_for(&prepare::entry_key(&build, &good)), path);
 
     let failed = std::fs::read_to_string(cache_dir.join("prepare-failed.txt")).unwrap();
-    assert_eq!(failed.lines().count(), 1, "{failed}");
+    assert_eq!(failed.lines().count(), 2, "{failed}");
     let index = std::fs::read_to_string(cache_dir.join("prepare-files.txt")).unwrap();
     assert!(index.lines().any(|l| l.starts_with("0 ") && l.ends_with("nothing.bin")), "{index}");
     assert!(index.lines().any(|l| l.starts_with("4 ") && l.ends_with("shaders.bin")), "{index}");
@@ -243,6 +250,7 @@ fn prepare_translates_into_the_cache_a_run_reads() {
     assert_eq!(prepare::run_for_host(options(&[game_arg]), host.clone()), prepare::DONE);
     let s = stamp(&cache_dir);
     assert_eq!((s["shaders_translated"].as_str(), s["shaders_there"].as_str()), ("0", "1"), "{s:?}");
+    assert_eq!(s["shaders_skipped"], "1", "{s:?}");
     assert_eq!((s["shaders_failed"].as_str(), s["shaders_failed_before"].as_str()), ("1", "1"), "{s:?}");
 
     // larp's statistics: the program and its outcome counted, the container without code too.

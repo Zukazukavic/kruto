@@ -19,7 +19,7 @@
 //! address asked about. Counted, with the first few failures said and kept for the glue's line
 //! ([`line`]). A question about memory the glue never armed (memory of
 //! the title's own `VirtualAlloc`, a run of victory-gpu's across two reservations, which it
-//! then asks by halves) is refused as before. `NATIV64_VICTORY_FAILED_ASK=refuse` refuses every
+//! then asks by halves) is refused as before. `NATIV64_FAILED_ASK=refuse` refuses every
 //! failed question, as before.
 
 use std::collections::BTreeMap;
@@ -29,10 +29,10 @@ use std::sync::{Mutex, OnceLock, RwLock};
 const KPAGE: usize = 4096;
 
 /// Whether a failed question about armed memory is answered "written" (on unless
-/// `NATIV64_VICTORY_FAILED_ASK=refuse`). Read once.
+/// `NATIV64_FAILED_ASK=refuse`). Read once.
 pub(crate) fn as_written() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_FAILED_ASK").is_none_or(|v| v != "refuse"))
+    *ON.get_or_init(|| crate::legacy_env::setting("FAILED_ASK").is_none_or(|v| v != "refuse"))
 }
 
 /// Armed ranges, start → end, disjoint and not touching (joined when they do).
@@ -112,7 +112,7 @@ pub(crate) enum Failure {
     OtherView(i32),
     /// A page of it is shown at too many addresses.
     ManyViews,
-    /// The split watch could not answer (`NATIV64_VICTORY_ALIAS_SPLIT=1`).
+    /// The split watch could not answer (`NATIV64_ALIAS_SPLIT=1`).
     Split(i32),
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn note_failure(start: usize, end: usize, why: Failure) {
         drop(first);
         tracing::warn!(
             "nativ64-larp: a write-watch walk of watched memory {start:#x}..{end:#x} failed ({why:?}): \
-             what it does not answer is told written (NATIV64_VICTORY_FAILED_ASK=refuse refuses it)"
+             what it does not answer is told written (NATIV64_FAILED_ASK=refuse refuses it)"
         );
     }
 }
@@ -206,7 +206,7 @@ pub(crate) fn line() -> String {
         })
         .collect();
     format!(
-        "failed write-watch walks since the start (NATIV64_VICTORY_FAILED_ASK={}): {} of watched memory answered \
+        "failed write-watch walks since the start (NATIV64_FAILED_ASK={}): {} of watched memory answered \
          as written where they failed ({} pages of 4 KiB), {} questions refused, {} pages of 64 KiB shown at too many \
          places told written; first: [{}]",
         if as_written() { "written" } else { "refuse" },

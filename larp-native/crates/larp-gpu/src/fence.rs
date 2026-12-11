@@ -174,7 +174,8 @@ fn publish(this: This, update: impl FnOnce(&AtomicU64) -> u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let value = update(&fence.value);
-    fence.value.store(value, Ordering::Release);
+    fence.value.store(value, Ordering::SeqCst);
+    title_wait::published();
     crate::framewaits::reached(this as usize, value);
     waiters.retain(|(wanted, completion)| {
         if *wanted > value {
@@ -514,6 +515,119 @@ mod tests {
         unsafe {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
+        }
+    }
+}
+
+/// A wake for threads that wait by reading a fence word in memory (the
+/// title's own fence wait polls the word and sleeps in between): every
+/// publish bumps one epoch and wakes its waiters.
+pub mod title_wait {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static EPOCH: AtomicU32 = AtomicU32::new(0);
+    static WAITERS: AtomicU32 = AtomicU32::new(0);
+    /// Waits that ended by a wake or a changed word, and by the bound.
+    pub static WOKEN: AtomicU64 = AtomicU64::new(0);
+    pub static TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+
+    /// After a fence word is stored: the epoch moves, then waiters wake.
+    pub(crate) fn published() {
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+        if WAITERS.load(Ordering::SeqCst) != 0 {
+            // SAFETY: a futex wake on a static word.
+            unsafe {
+                libc::syscall(libc::SYS_futex, EPOCH.as_ptr(), libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG, i32::MAX);
+            }
+        }
+    }
+
+    /// Blocks until a fence is published, the 64-bit word at `word` no
+    /// longer reads `seen`, or `bound` passes. A publish that stores the
+    /// word after this read it moves the epoch after this loaded it, so
+    /// the futex returns at once: no wake is lost. True unless the bound
+    /// passed.
+    ///
+    /// # Safety
+    /// `word` is readable and 8-byte aligned.
+    pub unsafe fn wait_change(word: *const u64, seen: u64, bound: Duration) -> bool {
+        WAITERS.fetch_add(1, Ordering::SeqCst);
+        let epoch = EPOCH.load(Ordering::SeqCst);
+        // SAFETY: the caller's word; read as an atomic like the fence's own.
+        let now = unsafe { (*word.cast::<AtomicU64>()).load(Ordering::SeqCst) };
+        let woken = if now != seen {
+            true
+        } else {
+            let ts = libc::timespec {
+                tv_sec: bound.as_secs() as libc::time_t,
+                tv_nsec: bound.subsec_nanos() as libc::c_long,
+            };
+            // SAFETY: a futex wait on a static word with a relative timeout.
+            let r = unsafe {
+                libc::syscall(libc::SYS_futex, EPOCH.as_ptr(), libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG, epoch, &ts as *const libc::timespec)
+            };
+            !(r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ETIMEDOUT))
+        };
+        WAITERS.fetch_sub(1, Ordering::SeqCst);
+        if woken { &WOKEN } else { &TIMED_OUT }.fetch_add(1, Ordering::Relaxed);
+        woken
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        /// The epoch is global: a publish in one test wakes the other's wait.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+        #[test]
+        fn a_changed_word_returns_at_once_and_a_quiet_one_times_out() {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let word = AtomicU64::new(5);
+            assert!(unsafe { wait_change(word.as_ptr(), 4, Duration::from_secs(5)) });
+            let began = std::time::Instant::now();
+            assert!(!unsafe { wait_change(word.as_ptr(), 5, Duration::from_millis(5)) });
+            assert!(began.elapsed() >= Duration::from_millis(4));
+        }
+
+        /// A publisher and a waiter race; the waiter must never sleep to
+        /// the bound once the value it waits for is stored.
+        #[test]
+        fn no_wake_is_lost() {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let word = Arc::new(AtomicU64::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let rounds = 20_000u64;
+            let w = (word.clone(), done.clone());
+            let waiter = std::thread::spawn(move || {
+                let mut slow = 0;
+                for target in 1..=rounds {
+                    loop {
+                        let seen = w.0.load(Ordering::SeqCst);
+                        if seen >= target {
+                            break;
+                        }
+                        if !unsafe { wait_change(w.0.as_ptr(), seen, Duration::from_secs(2)) } {
+                            slow += 1;
+                        }
+                    }
+                }
+                w.1.store(true, Ordering::SeqCst);
+                slow
+            });
+            for v in 1..=rounds {
+                word.store(v, Ordering::SeqCst);
+                published();
+                if v % 64 == 0 {
+                    std::thread::yield_now();
+                }
+            }
+            assert_eq!(waiter.join().unwrap(), 0);
+            assert!(done.load(Ordering::SeqCst));
         }
     }
 }

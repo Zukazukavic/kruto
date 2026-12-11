@@ -25,6 +25,7 @@ compile_error!(
 );
 
 mod aliases;
+mod legacy_env;
 mod armed;
 pub mod d3d12;
 pub mod dsp;
@@ -78,7 +79,11 @@ pub const SHADER_REPLACE: &str = env!("NATIV64_LARP_SHADER_REPLACE");
 /// The renderer's caches: `shaders`, `pipelines` and vkd3d-proton's `vkd3d`. Not victory's
 /// folder: the two bases' caches are not interchangeable.
 pub fn cache_dir() -> PathBuf {
-    state_dir().join("larp-cache")
+    // Keep prepare.lock and both producers of shader entries in the same
+    // XDG state folder as the launcher. Ignore relative XDG paths as it does.
+    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
+        .filter(|p| p.is_absolute()).map(|p| p.join("nativ64-launcher"));
+    state.unwrap_or_else(state_dir).join("larp-cache")
 }
 
 /// Sets `name` to `value` unless the user set it.
@@ -106,6 +111,10 @@ pub fn preinit() {
     default_env("NATIV64_WINDOW_TITLE", nativ64_gpu::wsi::DEFAULT_WINDOW_TITLE);
     default_env("NATIV64_WINDOW_ICON", "applications-games");
     logging();
+    // private build only: begin
+    #[cfg(feature = "owner-durables")]
+    nativ64::xstore::init_durables();
+    // private build only: end
     default_env("LARP_UPSCALER", "off");
     if !SHADER_REPLACE.is_empty() {
         default_env("LARP_SHADER_REPLACE", SHADER_REPLACE);

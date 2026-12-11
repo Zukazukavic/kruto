@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "crates/nativ64-larp"]
+members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "crates/nativ64-larp", "crates/nativ64-vkx"]
 # Build the larp integration explicitly with the native larp config.
 default-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader"]
 

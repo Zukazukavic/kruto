@@ -34,6 +34,7 @@ class Window(TempHome):
         super().setUp()
         self.with_xdg()
         self.c, self.name = self.core()
+        self.fake_game(installed=True)
         self.w = gui.MainWindow(self.c)
 
     def tearDown(self):
@@ -134,14 +135,28 @@ class Window(TempHome):
             pump(lambda: not dialog.scanning)
             close_window(dialog)
 
+    def test_every_button_fits_its_text_at_the_minimum_window_size(self):
+        # Under KDE at 140% a window can open near its minimum; one row of five Saves buttons
+        # made that 1161 px and cut their text.
+        self.assertLessEqual(self.w.minimumSizeHint().width(), 900)
+        self.w.show()
+        self.w.resize(self.w.minimumSizeHint())
+        nav = self.w.findChild(gui.theme.SideNav)
+        for i in range(nav.count()):
+            nav.setCurrentIndex(i)
+            APP.processEvents()
+            for b in nav.currentWidget().findChildren(QtWidgets.QPushButton):
+                if b.isVisible():
+                    self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
+
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.3.5")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.0")
 
     def test_help_is_the_last_tab_with_no_menu_bar(self):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Settings", "Run", "Prepare", "History", "Saves", "Files", "Help"])
+                         ["Play", "Settings", "Prepare", "History", "Saves", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)
@@ -157,15 +172,15 @@ class Window(TempHome):
             open_url.assert_called_once_with(gui.QtCore.QUrl.fromLocalFile(str(gui.README)))
 
     def test_a_combo_change_is_written_and_shown_in_the_diff(self):
-        combo = self.w.settings.combos["VICTORY_DSP_GAIN"]
+        combo = self.w.settings.combos["LARP_DSP_GAIN"]
         self.assertEqual(combo.currentData(), "")
         self.assertIn("nothing", self.w.settings.diff.toPlainText())
         combo.setCurrentIndex([combo.itemData(i) for i in range(combo.count())].index("1"))
-        self.assertIn("VICTORY_DSP_GAIN=1", self.c.paths.victory_settings.read_text())
-        self.assertIn("VICTORY_DSP_GAIN=1", self.w.settings.diff.toPlainText())
+        self.assertEqual(self.c.store.own().values["LARP_DSP_GAIN"], "1")
+        self.assertIn("LARP_DSP_GAIN=1", self.w.settings.diff.toPlainText())
         self.w.settings.defaults_btn.click()
-        self.assertEqual(self.w.settings.combos["VICTORY_DSP_GAIN"].currentData(), "")
-        self.assertFalse(self.c.paths.victory_settings.read_text().strip())
+        self.assertEqual(self.w.settings.combos["LARP_DSP_GAIN"].currentData(), "")
+        self.assertNotIn("LARP_DSP_GAIN", self.c.store.own().values)
 
     def test_native_render_choice_follows_effective_upscaler_without_losing_selection(self):
         page = self.w.settings
@@ -188,11 +203,10 @@ class Window(TempHome):
             self.assertTrue(native.isEnabled())
 
     def test_an_outside_change_of_the_file_shows(self):
-        self.c.paths.victory_settings.parent.mkdir(parents=True, exist_ok=True)
-        self.c.paths.victory_settings.write_text("VICTORY_DSP_CONVOLVE=0\nVICTORY_DSP_GAIN=0.7\n")
+        self.c.store.set_many({"LARP_DSP_CONVOLVE": "0", "LARP_DSP_GAIN": "0.7"})
         self.w.settings._poll_files()
-        self.assertEqual(self.w.settings.combos["VICTORY_DSP_CONVOLVE"].currentData(), "0")
-        self.assertEqual(self.w.settings.combos["VICTORY_DSP_GAIN"].currentText(), "Other: 0.7")
+        self.assertEqual(self.w.settings.combos["LARP_DSP_CONVOLVE"].currentData(), "0")
+        self.assertEqual(self.w.settings.combos["LARP_DSP_GAIN"].currentText(), "Other: 0.7")
 
     def test_the_screen_is_typed_in(self):
         combo = self.w.settings.combos["NATIV64_OUTPUT"]
@@ -227,11 +241,13 @@ class Window(TempHome):
         self.assertEqual(combo.currentData(), "")
 
     def test_play_follow_stop(self):
+        self.w.tabs.setCurrentWidget(self.w.settings)
         self.c.store.set_many({}, extra="FAKE_MODE=hold")
         self.w.settings.refresh()
         self.w.play_btn.click()
         rec = self.w.rec
         self.assertIsNotNone(rec)
+        self.assertIs(self.w.tabs.currentWidget(), self.w.settings)
         self.assertTrue(pump(lambda: (self.w.tick() or True) and "12.5 fps" in self.w.run_page.fps.text()))
         self.assertTrue(self.w.stop_btn.isEnabled())
         self.assertFalse(self.w.play_btn.isEnabled())

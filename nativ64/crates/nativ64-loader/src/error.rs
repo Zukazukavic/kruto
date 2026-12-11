@@ -36,6 +36,11 @@ pub enum LoadError {
     DllInitFailed(String),
     /// A system call failed (errno).
     Os(&'static str, i32),
+    /// The file's own check refused it (`module::load_checked`): the reason.
+    Refused(String),
+    /// `NATIV64_D3D12=vkx` and the image was asked to load before vkx's memory manager started.
+    #[cfg(feature = "vkx")]
+    VkxMemoryNotStarted,
 }
 
 impl fmt::Display for LoadError {
@@ -58,6 +63,14 @@ impl fmt::Display for LoadError {
             Self::Dll(n, e) => write!(f, "{n}: {e}"),
             Self::DllInitFailed(n) => write!(f, "{n}: DllMain(DLL_PROCESS_ATTACH) returned FALSE"),
             Self::Os(w, e) => write!(f, "{w} failed (errno {e})"),
+            Self::Refused(why) => write!(f, "{why}"),
+            #[cfg(feature = "vkx")]
+            Self::VkxMemoryNotStarted => {
+                write!(
+                    f,
+                    "NATIV64_D3D12=vkx: the image would load before vkx's memory manager started"
+                )
+            }
         }
     }
 }

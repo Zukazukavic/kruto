@@ -1,4 +1,4 @@
-"""The window: Settings, Run, Prepare, History, Saves and Files pages over the core."""
+"""The launcher window and its pages."""
 
 from __future__ import annotations
 
@@ -13,19 +13,22 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, checksums, history, saves
+from . import WINDOW_TITLE, checksums, history, saves, theme, ziplogs
+from . import core as core_mod
 from . import prepare as prep
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .larp_saves import Importer
 from .save_import_dialog import ImportDialog
 from .paths import mask_user
 from .runs import RunError, RunRecord
+from .settings import ENGINE_LABELS, ENGINES
 
 README = Path(__file__).resolve().parents[3] / "README.md"
 
 TAIL_START = 512 << 10  # bytes of an existing log read when following it
 TAIL_MOST = 4 << 20  # most bytes read a tick; beyond, jump ahead
 TAIL_LINES = 40
+PLAYER_SIZE = (1200, 780)
 
 
 class Label(QtWidgets.QLabel):
@@ -36,6 +39,22 @@ class Label(QtWidgets.QLabel):
 
     def setText(self, text: str) -> None:
         super().setText(mask_user(text))
+
+
+class StatusLabel(Label):
+    """A small coloured pill: green for ok, red for missing, yellow for anything to look at."""
+
+    TINTS = {"ok": (theme.GREEN, "#163325"), "missing": (theme.RED, "#3a1422")}
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        key = "ok" if text in {"ok", "saved"} else text
+        color, bg = self.TINTS.get(key, (theme.YELLOW, "#33290c"))
+        if not text:
+            self.setStyleSheet("")
+            return
+        self.setStyleSheet(f"color: {color}; background: {bg}; border-radius: 9px; padding: 2px 10px;"
+                           " font-weight: bold")
 
 
 class TextView(QtWidgets.QPlainTextEdit):
@@ -88,62 +107,60 @@ class Bridge(QtCore.QObject):
 # Settings
 
 
+def fill_card_picker(combo, core):
+    switch = core.table.by_id("card")
+    with QtCore.QSignalBlocker(combo):
+        combo.clear()
+        combo.addItem(f"Automatic: {core.paths.card_name(switch.default)}", None)
+        for choice in switch.choices:
+            name = core.paths.card_name(choice.value)
+            combo.addItem(f"{choice.label}: {name}" if name != choice.label else name, choice.value)
+        pinned = core.store.own().values.get("card")
+        combo.setCurrentIndex(max(0, combo.findData(pinned)) if pinned else 0)
+
+
 class SettingsPage(QtWidgets.QWidget):
     changed = Signal()
+    preset_changed = Signal()
+    engine_changed = Signal()
 
     def __init__(self, core: Core):
         super().__init__()
         self.core = core
         self.combos: dict[str, QtWidgets.QComboBox] = {}
+        # Each switch's widgets and each section's box with its switches: shown under their engines.
+        self.rows: dict[str, list[QtWidgets.QWidget]] = {}
+        self.section_boxes: list[tuple[QtWidgets.QGroupBox, list]] = []
         self._stamp = None
         self.pad_inventory = ""
 
-        left = QtWidgets.QWidget()
-        lv = QtWidgets.QVBoxLayout(left)
-        for gid, glabel in core.table.groups:
-            box = QtWidgets.QGroupBox(glabel)
-            grid = QtWidgets.QGridLayout(box)
-            grid.setColumnStretch(1, 1)
-            row = 0
-            for s in [s for s in core.table.switches if s.group == gid]:
-                name = html.escape(s.label)
-                if s.experiment:
-                    name += ' <span style="color:#b25d00">experiment</span>'
-                title = Label(f"<b>{name}</b>")
-                title.setWordWrap(True)
-                text = s.description
-                if s.apply == "card":
-                    text += " On this computer: " + ", ".join(
-                        f"{c.label} is the card whose name holds \u201c{core.paths.card_name(c.value)}\u201d"
-                        for c in s.choices) + "."
-                desc = Label(text)
-                desc.setWordWrap(True)
-                desc.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
-                combo = QtWidgets.QComboBox()
-                combo.setMinimumWidth(200)
-                combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
-                where = "victory-settings.txt" if s.in_victory_file else "the launcher's settings"
-                for widget in (title, desc, combo):
-                    widget.setToolTip(f"{s.var or s.id}: stored in {where}")
-                combo.currentIndexChanged.connect(lambda _i, sid=s.id: self._picked(sid))
-                if s.free:
-                    # a value may be typed in; it is stored when the typing ends
-                    combo.setEditable(True)
-                    combo.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
-                    combo.lineEdit().editingFinished.connect(lambda sid=s.id: self._typed(sid))
-                self.combos[s.id] = combo
-                grid.addWidget(title, row, 0, 1, 2)
-                grid.addWidget(combo, row, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
-                grid.addWidget(desc, row + 1, 0, 1, 2)
-                row += 2
-                if s.id == PAD_PREFERENCE:
-                    self.detect_btn = QtWidgets.QPushButton("Detect controllers")
-                    self.show_devices = QtWidgets.QCheckBox("Show all devices")
-                    self.show_devices.toggled.connect(self.refresh)
-                    grid.addWidget(self.detect_btn, row, 0)
-                    grid.addWidget(self.show_devices, row, 1)
-                    row += 1
-            lv.addWidget(box)
+        self.tabs = QtWidgets.QTabWidget()
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.addWidget(self.tabs)
+        self.graphics_sections = {}
+        pages = {}
+        for pid, label in core.table.pages:
+            scroll = QtWidgets.QScrollArea(self)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            panel = QtWidgets.QWidget()
+            scroll.setWidget(panel)
+            layout = QtWidgets.QVBoxLayout(panel)
+            pages[pid] = layout
+            self.tabs.addTab(scroll, label)
+            switches = [s for s in core.table.switches if s.page == pid]
+            for section in dict.fromkeys(s.section for s in switches):
+                box = QtWidgets.QGroupBox(section or label)
+                if pid == "graphics":
+                    self.graphics_sections[section] = box
+                grid = QtWidgets.QGridLayout(box)
+                grid.setColumnStretch(1, 1)
+                layout.addWidget(box)
+                row = 0
+                for switch in switches:
+                    if switch.section == section:
+                        row = self._add_switch(grid, row, switch)
+                self.section_boxes.append((box, [s for s in switches if s.section == section]))
 
         extra_box = QtWidgets.QGroupBox("Extra variables")
         ev = QtWidgets.QVBoxLayout(extra_box)
@@ -155,77 +172,154 @@ class SettingsPage(QtWidgets.QWidget):
         note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
         ev.addWidget(self.extra)
         ev.addWidget(note)
-        lv.addWidget(extra_box)
-        lv.addStretch(1)
-
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidget(left)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-
-        right = QtWidgets.QWidget()
-        right.setMinimumWidth(360)
-        right.setMaximumWidth(460)
-        rv = QtWidgets.QVBoxLayout(right)
+        self.errors = Label()
+        self.errors.setWordWrap(True)
+        ev.addWidget(self.errors)
+        advanced = pages["advanced"]
+        advanced.insertWidget(0, extra_box)
+        self.tools = QtWidgets.QHBoxLayout()
+        advanced.addLayout(self.tools)
+        profiles = pages["profiles"]
         pbox = QtWidgets.QGroupBox("Presets")
         pg = QtWidgets.QGridLayout(pbox)
         self.preset = QtWidgets.QComboBox()
         self.load_btn = QtWidgets.QPushButton("Load")
         self.save_btn = QtWidgets.QPushButton("Save current as…")
         self.del_btn = QtWidgets.QPushButton("Delete")
+        self.rename_btn = QtWidgets.QPushButton("Rename…")
+        self.export_btn = QtWidgets.QPushButton("Export…")
+        self.import_btn = QtWidgets.QPushButton("Import…")
         self.load_btn.clicked.connect(self._load_preset)
         self.save_btn.clicked.connect(self._save_preset)
         self.del_btn.clicked.connect(self._delete_preset)
+        self.rename_btn.clicked.connect(self._rename_preset)
+        self.export_btn.clicked.connect(self._export_preset)
+        self.import_btn.clicked.connect(self._import_preset)
         self.preset.currentIndexChanged.connect(lambda _i: self._preset_buttons())
         pg.addWidget(self.preset, 0, 0, 1, 2)
         pg.addWidget(self.load_btn, 0, 2)
         pg.addWidget(self.save_btn, 1, 0, 1, 2)
         pg.addWidget(self.del_btn, 1, 2)
-        rv.addWidget(pbox)
+        pg.addWidget(self.rename_btn, 2, 0)
+        pg.addWidget(self.export_btn, 2, 1)
+        pg.addWidget(self.import_btn, 2, 2)
+        self.profile_list = Label()
+        self.profile_list.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
+        pg.addWidget(self.profile_list, 3, 0, 1, 3)
+        self.profile_about = Label()
+        self.profile_about.setWordWrap(True)
+        pg.addWidget(self.profile_about, 4, 0, 1, 3)
+        profiles.addWidget(pbox)
         self.defaults_btn = QtWidgets.QPushButton("Back to defaults")
         self.defaults_btn.clicked.connect(self._defaults)
-        rv.addWidget(self.defaults_btn)
-        rv.addWidget(Label("<b>Next run differs from the defaults in</b>"))
+        profiles.addWidget(self.defaults_btn)
+        diff_label = Label("<b>Next run differs from the defaults in</b>")
+        advanced.addWidget(diff_label)
         self.diff = TextView()
         self.diff.setReadOnly(True)
         self.diff.setFont(fixed_font())
         self.diff.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
-        rv.addWidget(self.diff, 1)
-        files = Label(
-            f"VICTORY_* choices: {core.paths.victory_settings}\n"
-            f"Other choices: {core.paths.own_settings}")
+        advanced.addWidget(self.diff, 1)
+        files = Label(f"Settings: {core.paths.own_settings}")
         files.setWordWrap(True)
         files.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
         files.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        rv.addWidget(files)
-
-        lay = QtWidgets.QHBoxLayout(self)
-        lay.addWidget(scroll, 1)
-        lay.addWidget(right)
+        advanced.addWidget(files)
+        for layout in pages.values():
+            layout.addStretch()
 
         self.refresh()
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._poll_files)
         self.timer.start(2000)
 
+    def _add_switch(self, grid, row, s):
+        name = html.escape(s.label)
+        if s.experiment:
+            name += f' <span style="color:{theme.ORANGE}">experiment</span>'
+        title = Label(f"<b>{name}</b>")
+        title.setWordWrap(True)
+        text = s.description
+        if s.apply == "card":
+            text += " On this computer: " + ", ".join(
+                f"{c.label} is the card whose name holds \u201c{self.core.paths.card_name(c.value)}\u201d"
+                for c in s.choices) + "."
+        desc = Label(text)
+        desc.setWordWrap(True)
+        desc.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
+        combo = QtWidgets.QComboBox()
+        combo.setMinimumWidth(200)
+        combo.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
+        for widget in (title, desc, combo):
+            widget.setToolTip(f"{s.var or s.id}: stored in settings.json")
+        # Choosing the already displayed card still pins the vendor.
+        picked = combo.activated if s.apply == "card" else combo.currentIndexChanged
+        picked.connect(lambda _i, sid=s.id: self._picked(sid))
+        if s.free:
+            # a value may be typed in; it is stored when the typing ends
+            combo.setEditable(True)
+            combo.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+            combo.lineEdit().editingFinished.connect(lambda sid=s.id: self._typed(sid))
+        self.combos[s.id] = combo
+        self.rows[s.id] = [title, desc, combo]
+        grid.addWidget(title, row, 0, 1, 2)
+        grid.addWidget(combo, row, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
+        grid.addWidget(desc, row + 1, 0, 1, 2)
+        row += 2
+        if s.id == PAD_PREFERENCE:
+            self.detect_btn = QtWidgets.QPushButton("Detect controllers")
+            self.show_devices = QtWidgets.QCheckBox("Show all devices")
+            self.show_devices.toggled.connect(self.refresh)
+            grid.addWidget(self.detect_btn, row, 0)
+            grid.addWidget(self.show_devices, row, 1)
+            self.rows[s.id] += [self.detect_btn, self.show_devices]
+            row += 1
+        return row
+
+    def show_engine(self) -> None:
+        """Only the switches of the engine in use are shown; the others keep their values."""
+        engine = self.core.engine
+        for s in self.core.table.switches:
+            for w in self.rows[s.id]:
+                w.setVisible(s.applies(engine))
+
+    def set_engine(self, engine: str) -> None:
+        """Switches the engine: its switches show and its profile list, at the profile last used
+        with it (its first, the first time). Raises ValueError when it cannot run here."""
+        old = self.core.engine
+        if engine == old:
+            return
+        self.core.store.set_picked_profile(old, self.preset.currentData())
+        self.core.set_engine(engine)
+        presets = self.core.presets
+        names = presets.names()
+        own = self.core.store.own()
+        chosen = self.core.store.picked_profile(engine) or own.loaded_profile or (names[0] if names else None)
+        self.preset.blockSignals(True)
+        self.preset.clear()
+        self.preset.blockSignals(False)
+        self.refresh(chosen)
+        self.engine_changed.emit()
+
     def _file_stamp(self):
-        out = []
-        for p in (self.core.paths.victory_settings, self.core.paths.own_settings):
-            try:
-                st = p.stat()
-                out.append((st.st_mtime_ns, st.st_size))
-            except FileNotFoundError:
-                out.append(None)
-        return tuple(out)
+        try:
+            st = self.core.paths.own_settings.stat()
+            return st.st_mtime_ns, st.st_size
+        except FileNotFoundError:
+            return None
 
     def _poll_files(self) -> None:
         if self._file_stamp() != self._stamp and not any(c.view().isVisible() for c in self.combos.values()):
             self.refresh()
 
-    def refresh(self) -> None:
+    def refresh(self, profile: str | None = None) -> None:
         values = self.core.store.values()
+        self.show_engine()
         for s in self.core.table.switches:
             combo = self.combos[s.id]
+            if s.apply == "card":
+                fill_card_picker(combo, self.core)
+                continue
             if s.free and combo.lineEdit().hasFocus():
                 continue  # being typed in
             combo.blockSignals(True)
@@ -252,6 +346,9 @@ class SettingsPage(QtWidgets.QWidget):
                 combo.setCurrentIndex(combo.findData(v))
                 combo.blockSignals(False)
                 continue
+            if s.var == core_mod.DLSSNR_VAR:
+                # "Not set" names the file the runner finds itself.
+                combo.setItemText(0, core_mod.dlssnr_label(self.core.vkx_dlssnr()))
             chosen = s.choice_for(v)
             if chosen is None and s.free:
                 combo.setCurrentIndex(-1)
@@ -264,7 +361,7 @@ class SettingsPage(QtWidgets.QWidget):
             combo.blockSignals(False)
         if not self.extra.hasFocus():
             self.extra.setText(self.core.store.extra())
-        self.fill_presets()
+        self.fill_presets(profile if isinstance(profile, str) else None)
         self._stamp = self._file_stamp()
         self.update_diff()
 
@@ -275,14 +372,16 @@ class SettingsPage(QtWidgets.QWidget):
         is its name."""
         presets = self.core.presets
         names = presets.names()
-        cur = self.preset.currentData() if chosen is None else chosen
+        cur = chosen or self.preset.currentData() or self.core.store.own().loaded_profile
         self.preset.blockSignals(True)
         self.preset.clear()
         for name in names:
             if presets.is_builtin(name):
                 p = presets.profiles()[name]
                 self.preset.addItem(name + self.BUILTIN, name)
-                tip = "Built-in profile: it cannot be deleted. " + ("Played." if p.played else "It has never run.")
+                tip = "Built-in profile: it cannot be deleted."
+                if p.played:
+                    tip += " Played."
                 if p.about:
                     tip = f"{p.about}\n{tip}"
             else:
@@ -293,19 +392,40 @@ class SettingsPage(QtWidgets.QWidget):
         if cur in names:
             self.preset.setCurrentIndex(names.index(cur))
         self.preset.blockSignals(False)
+        self.profile_list.setText(f"Profiles of the {ENGINE_LABELS[self.core.engine]} engine")
         self._preset_buttons()
 
     def _preset_buttons(self) -> None:
         name = self.preset.currentData()
+        builtin = self.core.presets.is_builtin(name)
+        self.profile_about.setText(self.core.presets.profiles()[name].about if builtin else "")
         self.load_btn.setEnabled(bool(name))
-        self.del_btn.setEnabled(bool(name) and not self.core.presets.is_builtin(name))
+        self.del_btn.setEnabled(bool(name) and not builtin)
+        self.rename_btn.setEnabled(bool(name) and not builtin)
+        self.export_btn.setEnabled(bool(name))
+        self.preset_changed.emit()
 
     def update_diff(self) -> None:
         c = self.core.compose()
         # Match the runner after inherited variables and the extra line. Keep the
         # stored scale choice so switching back to TAA2 restores it.
-        provider = c.environ(os.environ).get("LARP_UPSCALER", "off").strip().lower()
+        env = c.environ(os.environ)
+        provider = env.get("LARP_UPSCALER", "off").strip().lower()
         self.combos["LARP_NATIVE_RENDER"].setEnabled(provider in {"off", "0"})
+        for section, show in [("DLSS options", provider in {"dlss", "1"}),
+                              ("FSR options", provider in {"fsr", "fsr4", "2"}),
+                              ("Ultrawide", env.get("LARP_RESOLUTION") in
+                               {"2560x1080", "3440x1440", "5120x1440"})]:
+            self.graphics_sections[section].setVisible(show)
+        # A section with no switch of the engine in use is hidden too.
+        engine = self.core.engine
+        for box, switches in self.section_boxes:
+            if not any(s.applies(engine) for s in switches):
+                box.setVisible(False)
+            elif box not in self.graphics_sections.values():
+                box.setVisible(True)
+        self.errors.setText("\n".join(c.errors))
+        self.errors.setVisible(bool(c.errors))
         lines = [f"error: {e}" for e in c.errors] + [f"note: {n}" for n in c.notes]
         diffs = self.core.differences(c)
         lines += diffs or ["nothing: the next run uses the defaults"]
@@ -318,7 +438,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.refresh()
             return
         value = combo.currentData()
-        self.core.store.set(sid, value)
+        self.core.store.set_many({sid: value})
         self._stamp = self._file_stamp()
         self.update_diff()
 
@@ -356,7 +476,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.update_diff()
 
     def _defaults(self) -> None:
-        self.core.store.defaults()
+        self.core.store.defaults(self.core.engine)
         self.extra.setText("")
         self.refresh()
 
@@ -377,14 +497,14 @@ class SettingsPage(QtWidgets.QWidget):
             if question and QtWidgets.QMessageBox.question(self, "Save preset", question) \
                     != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
-            presets.save(name, self.core.store.snapshot())
+            presets.save(name, self.core.store.snapshot(self.core.engine))
             self.refresh()
             self.fill_presets(name)
 
     def _load_preset(self) -> None:
         name = self.preset.currentData()
         if name:
-            self.core.store.apply_snapshot(self.core.presets.get(name))
+            self.core.load_preset(name)
             self.extra.setText(self.core.store.extra())
             self.refresh()
 
@@ -396,7 +516,53 @@ class SettingsPage(QtWidgets.QWidget):
         if QtWidgets.QMessageBox.question(self, "Delete preset", f"Delete the preset '{name}'?{after}") \
                 == QtWidgets.QMessageBox.StandardButton.Yes:
             self.core.presets.delete(name)
+            self.core.store.forget_profile(name, self.core.engine)
             self.refresh()
+
+    def _rename_preset(self) -> None:
+        name = self.preset.currentData()
+        if not name or self.core.presets.is_builtin(name):
+            return
+        new, ok = QtWidgets.QInputDialog.getText(self, "Rename preset", "New name:", text=name)
+        if ok and new.strip() and new.strip() != name:
+            try:
+                self.core.presets.rename(name, new)
+            except ValueError as e:
+                QtWidgets.QMessageBox.warning(self, "Rename preset", str(e))
+                return
+            own = self.core.store.own()
+            if own.loaded_profile == name:
+                self.core.store.apply_snapshot(self.core.presets.get(new.strip()), profile=new.strip(),
+                                               engine=self.core.engine)
+            self.refresh(new.strip())
+
+    def _export_preset(self) -> None:
+        name = self.preset.currentData()
+        if not name:
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export profile", f"{name}.json",
+                                                        "Profiles (*.json)")
+        if path:
+            try:
+                self.core.presets.export_to(name, Path(path))
+            except (OSError, KeyError) as e:
+                QtWidgets.QMessageBox.warning(self, "Export profile", str(e))
+
+    def _import_preset(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Import profile", "", "Profiles (*.json)")
+        if path:
+            self.import_profile(Path(path))
+
+    def import_profile(self, path: Path) -> str | None:
+        """Adds an exported profile to the engine's list; another engine's is refused, said in a
+        message box. Returns the name it got."""
+        try:
+            name = self.core.presets.import_from(path)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, "Import profile", str(e))
+            return None
+        self.refresh(name)
+        return name
 
 
 # Run
@@ -446,8 +612,113 @@ class LogTail:
         return True
 
 
+class PlayProfileRow(QtWidgets.QGridLayout):
+    def __init__(self, settings: SettingsPage):
+        super().__init__()
+        self.settings = settings
+        self.preset = QtWidgets.QComboBox()
+        self.preset.setAccessibleName("Profile")
+        # User preset names have no length limit. Keep the player window compact.
+        self.preset.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preset.setMinimumContentsLength(24)
+        self.preset.setModel(settings.preset.model())
+        self.preset.currentIndexChanged.connect(settings.preset.setCurrentIndex)
+        self.load_btn = QtWidgets.QPushButton("Load")
+        self.load_btn.clicked.connect(settings._load_preset)
+        self.about = Label()
+        self.about.setWordWrap(True)
+        self.current = Label()
+        self.current.setTextFormat(Qt.TextFormat.PlainText)
+        self.warning = StatusLabel()
+        # The engine: larp, or vkx (experimental) where the runner has it and an NVIDIA card is in.
+        self.engine = QtWidgets.QComboBox()
+        self.engine.setAccessibleName("Engine")
+        for e in ENGINES:
+            self.engine.addItem(ENGINE_LABELS[e], e)
+        self.engine.activated.connect(self._engine_picked)
+        self.engine_note = Label()
+        self.engine_note.setWordWrap(True)
+        self.engine_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.engine_note.setForegroundRole(QtGui.QPalette.ColorRole.PlaceholderText)
+        self.run_up = False
+        self.addWidget(Label("Engine"), 0, 0)
+        self.addWidget(self.engine, 0, 1)
+        self.addWidget(self.engine_note, 0, 2, 1, 3)
+        self.addWidget(Label("Profile"), 1, 0)
+        self.addWidget(self.preset, 1, 1)
+        self.addWidget(self.load_btn, 1, 2)
+        self.addWidget(self.warning, 1, 3)
+        self.setColumnStretch(3, 1)
+        self.addWidget(self.current, 1, 4)
+        self.addWidget(self.about, 2, 0, 1, 5)
+        settings.preset_changed.connect(self.refresh)
+        settings.changed.connect(self.refresh)
+        settings.engine_changed.connect(self.refresh)
+        self.refresh()
+
+    def _engine_picked(self, _index: int) -> None:
+        engine = self.engine.currentData()
+        try:
+            self.settings.set_engine(engine)
+        except ValueError as e:
+            self.engine_note.setText(str(e))
+        self.refresh()
+
+    def set_run_up(self, up: bool) -> None:
+        """The engine stays as it is while a run is up."""
+        if up != self.run_up:
+            self.run_up = up
+            self.refresh()
+
+    def refresh_engine(self) -> None:
+        core = self.settings.core
+        notes = []
+        for i, e in enumerate(ENGINES):
+            ok, why = core.engine_available(e)
+            item = self.engine.model().item(i)
+            item.setEnabled(ok)
+            item.setToolTip("" if ok else f"{ENGINE_LABELS[e]}: {why}")
+            if not ok:
+                notes.append(f"{ENGINE_LABELS[e]}: {why}")
+        with QtCore.QSignalBlocker(self.engine):
+            self.engine.setCurrentIndex(ENGINES.index(core.engine))
+        self.engine.setEnabled(not self.run_up)
+        if self.run_up:
+            notes.insert(0, "The engine can change when the run has ended.")
+        note = core.engine_note()
+        if core.engine == "vkx" and (nr := core.vkx_dlssnr_note(core.store.values())):
+            notes.append(nr)
+        self.engine_note.setText(note or "\n".join(notes))
+
+    def refresh(self) -> None:
+        settings = self.settings
+        self.refresh_engine()
+        self.preset.setCurrentIndex(settings.preset.currentIndex())
+        name = self.preset.currentData()
+        self.load_btn.setEnabled(bool(name))
+        about = settings.profile_about.text() or ("Your saved settings." if name else "")
+        first, stop, _ = about.partition(". ")
+        self.about.setText(first + stop.rstrip())
+        own = settings.core.store.own()
+        active = f"Current: {own.loaded_profile or 'Custom'}"
+        self.current.setToolTip(active)
+        self.current.setText(self.current.fontMetrics().elidedText(active, Qt.TextElideMode.ElideRight,
+                                                                   self.preset.sizeHint().width()))
+        card = own.values.get("card", settings.core.table.by_id("card").default)
+        target = settings.core.presets.get(name).get("values", {}).get("card") if name else None
+        if settings.core.engine != "larp":
+            target = None  # the card is larp's setting
+        mismatch = target in ("amd", "nvidia") and target != card
+        self.warning.setText(f"Load switches {card.upper()} to {target.upper()}." if mismatch else "")
+
+
+# The Play page's first line before any run, by engine: vkx has no prepare.
+FIRST_RUN = {"larp": "First run? Prepare the shaders before you play to shorten startup.",
+             "vkx": "First run with vkx? Prepare builds the shaders before you play, so the game loads in about a minute."}
+
+
 class RunPage(QtWidgets.QWidget):
-    def __init__(self, core: Core):
+    def __init__(self, core: Core, settings: SettingsPage):
         super().__init__()
         self.core = core
         form = QtWidgets.QFormLayout()
@@ -465,7 +736,7 @@ class RunPage(QtWidgets.QWidget):
             form.addRow(f"<b>{name}</b>", w)
         self.hint = Label("")
         self.hint.setWordWrap(True)
-        self.hint.setStyleSheet("color: #b25d00")
+        self.hint.setStyleSheet(f"color: {theme.ORANGE}")
         self.hint.setVisible(False)
         self.log = TextView()
         self.log.setReadOnly(True)
@@ -476,38 +747,203 @@ class RunPage(QtWidgets.QWidget):
         self.open_btn.setEnabled(False)
         self.folder_path = ""  # the real path; the label shows it masked
         self.open_btn.clicked.connect(lambda: self.folder_path and open_path(Path(self.folder_path)))
-        lay = QtWidgets.QVBoxLayout(self)
+        self.badges = {}
+        self.game = Label()
+        self.card = QtWidgets.QComboBox()
+        self.card_note = Label()
+        self.use_auto = QtWidgets.QPushButton()
+        self.shaders = Label()
+        self.controller = Label()
+        for label in (self.game, self.card_note, self.shaders, self.controller):
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.TextFormat.PlainText)
+        self.recheck = QtWidgets.QPushButton("Check folder again")
+        self.shader_details = QtWidgets.QToolButton()
+        self.shader_details.setText("Shader details…")
+        self.shader_details.setToolTip(prep.SKIP_HINT)
+        self.shader_details.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        menu = QtWidgets.QMenu(self.shader_details)
+        self.open_prepare = menu.addAction("Open Prepare")
+        self.rebuild = menu.addAction("Delete shader cache and prepare again…")
+        self.shader_details.setMenu(menu)
+        self.detect = QtWidgets.QPushButton("Detect controllers")
+        for title in ("Game files", "Graphics card", "Shaders", "Controller"):
+            badge = StatusLabel()
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.badges[title] = badge
+        self.card.setMaximumWidth(360)
+        self.card.setMinimumWidth(220)
+        ready = theme.ListCard()
+        ready.add_row("Game files", self.game, self.badges["Game files"], self.recheck)
+        ready.add_row("Graphics card", self.card_note, self.badges["Graphics card"], self.card, self.use_auto)
+        ready.add_row("Shaders", self.shaders, self.badges["Shaders"], self.shader_details)
+        ready.add_row("Controller", self.controller, self.badges["Controller"], self.detect)
+
+        # The hero card: what happens next, with Play and Stop (MainWindow puts them in `actions`).
+        hero = theme.Card()
+        hero_lay = QtWidgets.QHBoxLayout(hero)
+        hero_lay.setContentsMargins(26, 20, 22, 20)
+        hero_lay.setSpacing(16)
+        words = QtWidgets.QVBoxLayout()
+        words.setSpacing(4)
+        self.headline = theme.label("Ready to play", "heroTitle")
+        self.summary = Label(FIRST_RUN["larp"])
+        self.summary.setObjectName("subtitle")
+        self.summary.setWordWrap(True)
+        words.addWidget(self.headline)
+        words.addWidget(self.summary)
+        hero_lay.addLayout(words, 1)
+        self.actions = QtWidgets.QHBoxLayout()
+        self.actions.setSpacing(10)
+        hero_lay.addLayout(self.actions)
+
+        profile_card = theme.Card()
+        self.profiles = PlayProfileRow(settings)
+        self.profiles.setContentsMargins(18, 14, 18, 14)
+        self.profiles.setHorizontalSpacing(10)
+        profile_card.setLayout(self.profiles)
+
+        # The report card: one zip with a run's logs for a bug report.
+        report = theme.Card("danger")
+        rl = QtWidgets.QHBoxLayout(report)
+        rl.setContentsMargins(22, 16, 22, 16)
+        rl.setSpacing(18)
+        rl.addWidget(theme.label("\u26a0", "dangerIcon"), 0, Qt.AlignmentFlag.AlignTop)
+        rtext = QtWidgets.QVBoxLayout()
+        rtext.setSpacing(4)
+        rtext.addWidget(theme.label("Game crashed or won't start?", "dangerTitle"))
+        rtext.addWidget(theme.label("Zip the logs of the latest run into one file, with your user name masked "
+                                    "and no saves, and attach it to an issue on the project page.", wrap=True))
+        self.zip_result = Label("")
+        self.zip_result.setObjectName("subtitle")
+        self.zip_result.setWordWrap(True)
+        self.zip_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.zip_result.setVisible(False)
+        rtext.addWidget(self.zip_result)
+        rl.addLayout(rtext, 1)
+        self.zip_btn = QtWidgets.QPushButton("Zip logs for a report")
+        self.zip_btn.setObjectName("dangerButton")
+        self.zip_btn.clicked.connect(self.zip_logs)
+        rl.addWidget(self.zip_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        panel = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(panel)
+        lay.setContentsMargins(28, 22, 28, 22)
+        lay.setSpacing(12)
+        lay.addWidget(hero)
         lay.addWidget(self.hint)
-        lay.addLayout(form)
-        lay.addWidget(Label("<b>Last log lines</b>"))
-        lay.addWidget(self.log, 1)
+        lay.addWidget(profile_card)
+        heading = QtWidgets.QHBoxLayout()
+        heading.addWidget(theme.label("Ready to play?", "heading"), 1)
+        self.more = QtWidgets.QPushButton("More settings…")
+        heading.addWidget(self.more)
+        lay.addLayout(heading)
+        lay.addWidget(ready)
+        details = QtWidgets.QGroupBox("Run")
+        details.setLayout(form)
+        lay.addWidget(details)
+        details.setVisible(False)  # paths and the command line: the log and Advanced carry them
+        lay.addWidget(report)
         row = QtWidgets.QHBoxLayout()
-        row.addStretch(1)
+        row.addWidget(theme.label("Log", "heading"), 1)
+        self.log_toggle = QtWidgets.QPushButton()
+        self.pending_log = None
+        self.log_toggle.setCheckable(True)
+        self.log_toggle.toggled.connect(self.show_log)
+        self.log.setMinimumHeight(240)
+        self.log_toggle.setChecked(False)
+        self.show_log(False)
+        row.addWidget(self.log_toggle)
         row.addWidget(self.open_btn)
         lay.addLayout(row)
+        lay.addWidget(self.log, 1)
+        lay.addStretch()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setWidget(panel)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll)
+        self.setProperty("ownMargins", True)
+
+    def zip_logs(self) -> None:
+        try:
+            dest, put = ziplogs.write(self.core.paths)
+        except ziplogs.ZipError:
+            self.zip_result.setText("No run yet, so there are no logs to zip. Press Play first.")
+        except OSError as e:
+            self.zip_result.setText(f"Could not write the zip: {e}")
+        else:
+            kb = (dest.stat().st_size + 1023) // 1024
+            self.zip_result.setText(f"Saved {dest} ({kb} KB, {len(put)} files).")
+            self.folder_path = str(dest.parent)
+            self.open_btn.setEnabled(True)
+        self.zip_result.setVisible(True)
+
+    def show_shaders(self, state: str, folder_ready: bool, progress: str | None, stamp: dict[str, str],
+                     cache_note: str = "") -> None:
+        """`cache_note`: under vkx, what its pipeline cache holds."""
+        if progress is not None:
+            badge, text = "busy", progress
+        elif not folder_ready:
+            badge, text = "later", "Needs the game folder first."
+        else:
+            badge, text = {
+                "ready": ("ok", "Prepared for this card."),
+                "never": ("to do", "Not prepared yet. Use Prepare before the first run."),
+                "earlier-build": ("update", "Prepared for an earlier version. Prepare again to update the cache."),
+                "other-card": ("check", prep.HINT_CARD),
+                "missing-binary": ("missing", "The runner is missing."),
+            }[state]
+            if state == "ready" and stamp.get("base") == "vkx":
+                text += f" {stamp.get('pipelines_failed', '0')} failed."
+                if prep.has_shader_failures(stamp):
+                    badge = "check"
+            elif state == "ready":
+                text += " " + prep.shader_outcomes(stamp) + "."
+                if prep.has_shader_failures(stamp):
+                    badge = "check"
+            if cache_note:
+                text += " " + cache_note
+        self.badges["Shaders"].setText(badge)
+        self.shaders.setText(text)
+
+    def show_log(self, show: bool) -> None:
+        self.log_toggle.setText("Hide log" if show else "Show log")
+        self.log.setVisible(show)
+        if show and self.pending_log is not None:
+            tail = LogTail(self.pending_log)
+            if tail.poll():
+                self.log.setPlainText("\n".join(tail.lines))
+            self.pending_log = None
+
 
 
 # Prepare
 
 
 class PreparePage(QtWidgets.QWidget):
-    ABOUT = "Prepare translates shaders without starting the game. Pipelines are built during play."
+    ABOUT = {"larp": "Prepare translates shaders without starting the game. Pipelines are built during play.",
+             "vkx": "Prepare builds the game's shaders into vkx's pipeline cache without starting the game, "
+                    "so the game loads without building them."}
 
     def __init__(self, core: Core):
         super().__init__()
         self.core = core
         self._seen = None
         self.progress_state = prep.Progress()
-        about = Label(self.ABOUT)
+        self.about = about = Label(self.ABOUT["larp"])
         about.setWordWrap(True)
         self.last = Label("")
         self.last.setWordWrap(True)
+        self.last.setToolTip(prep.SKIP_HINT)
         self.last.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         form = QtWidgets.QFormLayout()
         form.addRow("<b>Last prepare</b>", self.last)
         self.why = Label("")
         self.why.setWordWrap(True)
-        self.why.setStyleSheet("color: #b25d00")
+        self.why.setStyleSheet(f"color: {theme.ORANGE}")
         self.bar = QtWidgets.QProgressBar()
         self.bar.setRange(0, 1000)
         self.bar.setValue(0)
@@ -515,6 +951,7 @@ class PreparePage(QtWidgets.QWidget):
         self.status = Label("No prepare has run from here yet.")
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.status.setToolTip(prep.SKIP_HINT)
         self.log = TextView()
         self.log.setReadOnly(True)
         self.log.setFont(fixed_font())
@@ -525,9 +962,11 @@ class PreparePage(QtWidgets.QWidget):
         f.setBold(True)
         self.start_btn.setFont(f)
         self.start_btn.setMinimumWidth(120)
+        self.rebuild = QtWidgets.QPushButton("Delete shader cache and prepare again…")
         self.stop_btn = QtWidgets.QPushButton("Stop")
         bar = QtWidgets.QHBoxLayout()
         bar.addWidget(self.why, 1)
+        bar.addWidget(self.rebuild)
         bar.addWidget(self.stop_btn)
         bar.addWidget(self.start_btn)
         lay = QtWidgets.QVBoxLayout(self)
@@ -537,26 +976,31 @@ class PreparePage(QtWidgets.QWidget):
         lay.addWidget(self.status)
         lay.addWidget(Label("<b>Last lines</b>"))
         lay.addWidget(self.log, 1)
+        self.tip = tip = Label("Clear the shader cache only if a driver update or crash left it unusable. "
+                               "Normal updates rebuild what changed.")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
         lay.addLayout(bar)
         self.show_stamp()
 
     def show_stamp(self) -> None:
-        st = prep.read_stamp(self.core.preparer.stamp)
-        if not st:
-            self.last.setText("none finished yet")
-            return
+        self.stamp = st = prep.read_stamp(self.core.preparer.stamp)
+        self.last.setStyleSheet(f"color: {theme.ORANGE}" if prep.has_shader_failures(st) else "")
         try:
-            at = when(float(st.get("finished", "0")))
-        except ValueError:
-            at = "?"
+            finished = float(st.get("finished", "0"))
+            at = when(finished) if finished > 0 else None
+        except (ValueError, OverflowError, OSError):
+            at = None
+        if at is None:
+            self.last.setText("never")
+            return
         if self.core.preparer.other_card():
             stale = " (for another card than the chosen one)"
         elif self.core.preparer.unprepared():
             stale = " (for another build than the current one)"
         else:
             stale = ""
-        self.last.setText(f"{at}{stale}: {st.get('shaders_translated', '0')} shaders translated, "
-                          f"{st.get('shaders_there', '0')} already there, {st.get('seconds', '?')} s")
+        self.last.setText(f"{at}{stale}: {prep.stamp_outcome(st)}")
 
     def follow(self) -> bool:
         """Reads the prepare's log again if it changed; whether it did."""
@@ -577,6 +1021,9 @@ class PreparePage(QtWidgets.QWidget):
         p = self.progress_state
         self.bar.setValue(int(1000 * p.fraction()))
         self.bar.setFormat(f"{p.step} %p%" if p.step else "")
+        failed = (prep.has_shader_failures(p.summary) if p.end else
+                  p.step == "shaders" and prep.has_shader_failures(p.counts, ""))
+        self.status.setStyleSheet(f"color: {theme.ORANGE}" if failed else "")
         self.status.setText(p.status())
         return True
 
@@ -595,6 +1042,7 @@ class PreparePage(QtWidgets.QWidget):
 
 
 class HistoryPage(QtWidgets.QWidget):
+    latest = Signal(object)
     COLUMNS = ["Run", "Start", "Length", "Exit", "Front end fps", "World fps", "World min",
                "World p25", "World p75", "Save", "Differs from defaults"]
 
@@ -665,6 +1113,8 @@ class HistoryPage(QtWidgets.QWidget):
                  num(f, "median"), num(w, "median"), num(w, "min"), num(w, "p25"), num(w, "p75"),
                  "yes" if s.get("saves") else "no", diff]
         row = self.table.rowCount()
+        if row == 0:
+            self.latest.emit(r)
         self.table.insertRow(row)
         for col, text in enumerate(cells):
             item = QtWidgets.QTableWidgetItem(mask_user(text))
@@ -740,10 +1190,18 @@ class SavesPage(QtWidgets.QWidget):
             bl.addWidget(Label(f"<b>{title}</b>"))
             bl.addWidget(w)
             split.addWidget(box)
-        bar = QtWidgets.QHBoxLayout()
-        bar.addWidget(self.status, 1)
-        for b in (self.refresh_btn, self.open_btn, self.backup_btn, self.restore_btn, self.import_btn):
-            bar.addWidget(b)
+        # Two rows of buttons under the status line: one row for all five set the window's
+        # minimum width, and a window opened narrower than that (KDE at 140%) cut their text.
+        bar = QtWidgets.QGridLayout()
+        bar.setColumnStretch(0, 1)
+        bar.addWidget(self.status, 0, 0, 2, 1)
+        for row, buttons in enumerate(((self.refresh_btn, self.open_btn, self.import_btn),
+                                       (self.backup_btn, self.restore_btn))):
+            line = QtWidgets.QHBoxLayout()
+            line.addStretch(1)
+            for b in buttons:
+                line.addWidget(b)
+            bar.addLayout(line, row, 1)
         lay = QtWidgets.QVBoxLayout(self)
         lay.addWidget(self.where)
         lay.addWidget(split, 1)
@@ -971,13 +1429,21 @@ class HelpPage(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         layout = QtWidgets.QVBoxLayout(self)
-        layout.addWidget(QtWidgets.QLabel(WINDOW_TITLE))
-        layout.addWidget(QtWidgets.QLabel("Runs an Xbox Series title natively on Linux without Wine or Proton."))
-        layout.addWidget(QtWidgets.QLabel("Host library and loader: MIT or Apache-2.0; larp: GPL-3.0-or-later."))
+        layout.setContentsMargins(28, 22, 28, 22)
+        self.setProperty("ownMargins", True)
+        card = theme.Card()
+        inner = QtWidgets.QVBoxLayout(card)
+        inner.setContentsMargins(26, 20, 26, 20)
+        inner.setSpacing(6)
+        inner.addWidget(theme.label(WINDOW_TITLE, "heroTitle"))
+        inner.addWidget(theme.label("Runs an Xbox Series title natively on Linux without Wine or Proton.", "subtitle"))
+        inner.addWidget(theme.label("Host library and loader: MIT or Apache-2.0; larp: GPL-3.0-or-later.", "subtitle"))
         link = QtWidgets.QLabel('<a href="README.md">Read the guide</a>')
         link.setTextInteractionFlags(Qt.TextBrowserInteraction)
         link.linkActivated.connect(lambda url: QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(README))))
-        layout.addWidget(link)
+        inner.addSpacing(6)
+        inner.addWidget(link)
+        layout.addWidget(card)
         layout.addStretch()
 
 
@@ -993,53 +1459,113 @@ class MainWindow(QtWidgets.QMainWindow):
         self.checking = False
         self.message = ""
         self.setWindowTitle(WINDOW_TITLE)
-        self.resize(1180, 820)
+        theme.apply(QtWidgets.QApplication.instance())
+        self.resize(*PLAYER_SIZE)
 
         self.settings = SettingsPage(core)
         self.settings.detect_btn.clicked.connect(self.detect_controllers)
-        self.run_page = RunPage(core)
+        self.run_page = RunPage(core, self.settings)
+        self.run_page.card.activated.connect(self.pick_card)
+        self.run_page.use_auto.clicked.connect(lambda: self.pick_card(0))
+        self.run_page.recheck.clicked.connect(self.recheck_folder)
+        self.run_page.detect.clicked.connect(self.detect_controllers)
+        self.run_page.more.clicked.connect(lambda: self.tabs.setCurrentWidget(self.settings))
+        self.run_page.shader_details.clicked.connect(lambda: self.open_tool(self.prepare_page))
+        self.run_page.open_prepare.triggered.connect(lambda: self.open_tool(self.prepare_page))
+        self.run_page.rebuild.triggered.connect(self.rebuild_shaders)
+        self.files_ok = self.check_folder()
         self.prepare_page = PreparePage(core)
         self.preparing = core.preparer.running()
+        self.prepare_page.rebuild.clicked.connect(self.rebuild_shaders)
         self.prepare_page.start_btn.clicked.connect(self.prepare)
         self.prepare_page.stop_btn.clicked.connect(self.stop_prepare)
         self.history = HistoryPage(core, self.bridge, self.running_dir)
+        self.history.latest.connect(self.show_last_run)
         self.settings.changed.connect(self.settings_changed)
         self.settings_changed()
         self.saves = SavesPage(core, self.run_up)
         self.files = FilesPage(core, self.bridge)
-        self.tabs = QtWidgets.QTabWidget()
-        for page, name in ((self.settings, "Settings"), (self.run_page, "Run"), (self.prepare_page, "Prepare"),
-                           (self.history, "History"),
-                           (self.saves, "Saves"), (self.files, "Files"), (HelpPage(), "Help")):
-            self.tabs.addTab(page, name)
+        self.tabs = theme.SideNav()
+        groups = (("Game", ((self.run_page, "Play", "play", theme.PINK),
+                            (self.settings, "Settings", "gear", theme.ORANGE))),
+                  ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
+                                   (self.history, "History", "clock", theme.TEAL),
+                                   (self.saves, "Saves", "save", theme.PURPLE),
+                                   (self.files, "Files", "folder", theme.TEAL))),
+                  ("About", ((HelpPage(), "Help", "help", theme.SUBTEXT),)))
+        for group, pages in groups:
+            self.tabs.add_group(group)
+            for page, name, icon, color in pages:
+                if page is self.files and not core.paths.checksums.is_file():
+                    page.setParent(self)
+                    page.hide()
+                    continue
+                self.tabs.addTab(page, name, theme.icon(icon, color))
 
-        self.tabs.currentChanged.connect(lambda _: self.saves.refresh() if self.tabs.currentWidget() is self.saves else None)
+        self.tabs.currentChanged.connect(self._page_shown)
+        self.show_engine_tools()
         self.state = Label("")
+        self.state.setObjectName("footer")
         self.state.setWordWrap(True)
         self.pads_btn = QtWidgets.QPushButton("Controllers")
         self.pads_btn.clicked.connect(self.controllers)
         self.check_btn = QtWidgets.QPushButton("Check")
         self.check_btn.setToolTip("run-native.sh --check: the windowless import check, with the larp binary")
         self.play_btn = QtWidgets.QPushButton("Play")
+        self.play_btn.setObjectName("primary")
         self.stop_btn = QtWidgets.QPushButton("Stop")
-        f = self.play_btn.font()
-        f.setBold(True)
-        self.play_btn.setFont(f)
-        self.play_btn.setMinimumWidth(120)
+        self.stop_btn.setObjectName("stop")
+        self.play_btn.setMinimumWidth(150)
         self.check_btn.clicked.connect(self.check)
         self.play_btn.clicked.connect(self.play)
         self.stop_btn.clicked.connect(self.stop)
+        self.run_page.actions.addWidget(self.stop_btn)
+        self.run_page.actions.addWidget(self.play_btn)
         bar = QtWidgets.QHBoxLayout()
+        bar.setContentsMargins(28, 6, 28, 10)
         bar.addWidget(self.state, 1)
-        bar.addWidget(self.pads_btn)
-        bar.addWidget(self.check_btn)
-        bar.addWidget(self.stop_btn)
-        bar.addWidget(self.play_btn)
+        self.settings.tools.addWidget(self.pads_btn)
+        self.settings.tools.addWidget(self.check_btn)
+
+        sidebar = QtWidgets.QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(220)
+        side = QtWidgets.QVBoxLayout(sidebar)
+        side.setContentsMargins(12, 18, 12, 14)
+        side.setSpacing(2)
+        side.addWidget(theme.label("nativ64", "appName"))
+        side.addWidget(theme.label("LAUNCHER", "appTag"))
+        side.addSpacing(6)
+        side.addWidget(self.tabs.nav, 1)
+        version = theme.label(WINDOW_TITLE.rsplit(" ", 1)[-1], "subtitle")
+        side.addWidget(version)
+
+        header = QtWidgets.QFrame()
+        header.setObjectName("header")
+        head = QtWidgets.QHBoxLayout(header)
+        head.setContentsMargins(22, 12, 22, 12)
+        self.pill = theme.Pill()
+        self.page_title = theme.label(self.tabs.tabText(0), "pageTitle")
+        self.page_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(self.pill)
+        head.addWidget(self.page_title, 1)
+        head.addSpacing(self.pill.sizeHint().width())
+
+        content = QtWidgets.QWidget()
+        content.setObjectName("content")
+        right = QtWidgets.QVBoxLayout(content)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        right.addWidget(header)
+        right.addWidget(self.tabs, 1)
+        right.addLayout(bar)
 
         central = QtWidgets.QWidget()
-        lay = QtWidgets.QVBoxLayout(central)
-        lay.addWidget(self.tabs, 1)
-        lay.addLayout(bar)
+        lay = QtWidgets.QHBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(sidebar)
+        lay.addWidget(content, 1)
         self.setCentralWidget(central)
 
         self.bridge.check_done.connect(self._check_done)
@@ -1049,6 +1575,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer.start(1000)
         self.tick()
         self.history.reload()
+
+    def open_tool(self, page) -> None:
+        self.tabs.setCurrentWidget(page)
+
+    def _page_shown(self, index: int) -> None:
+        self.page_title.setText(self.tabs.tabText(index))
+        if self.tabs.currentWidget() is self.saves:
+            self.saves.refresh()
 
     def closeEvent(self, event):
         dialog = self.findChild(ImportDialog)
@@ -1063,8 +1597,85 @@ class MainWindow(QtWidgets.QMainWindow):
             super().closeEvent(event)
 
     def settings_changed(self) -> None:
-        self.run_warnings = self.core.compose().warnings
+        c = self.core.compose()
+        self.run_warnings = c.errors + c.warnings
+        self.prepare_binary = Path(c.set.get("NATIV64_RUN") or self.core.paths.larp_binary)
+        fill_card_picker(self.run_page.card, self.core)
+        vkx = c.engine == "vkx"
+        self.vkx = vkx
+        self.run_page.card.setVisible(not vkx)
+        self.show_engine_tools()
+        sole = self.core.paths.detected.sole_vendor()
+        mismatch = bool(sole and sole != c.card) and not vkx
+        if mismatch:
+            self.run_page.use_auto.setText(f"Use {sole.upper()}")
+        self.run_page.use_auto.setVisible(mismatch)
+        note = self.core.card_status(c)
+        if vkx:
+            note = f"vkx runs on the NVIDIA card: {self.core.paths.card_name('nvidia')}."
+        self.run_page.badges["Graphics card"].setText("check" if note and not vkx else "ok")
+        self.run_page.card_note.setText(note)
+        self.run_page.card_note.setVisible(bool(note))
+        pad = self.settings.combos[PAD_PREFERENCE]
+        if pad.currentData():
+            controller = pad.currentText()
+            if controller.startswith("Saved controller"):
+                controller += ": " + pad.currentData().split("/")[-1]
+        elif self.settings.pad_inventory and pad.currentText().startswith("Automatic:"):
+            controller = pad.currentText()
+        else:
+            controller = "Automatic. The game uses the first controller it finds."
+        self.run_page.badges["Controller"].setText("saved" if pad.currentData() else "auto")
+        self.run_page.controller.setText(controller)
         self.prepare_page.show_stamp()
+
+    def show_engine_tools(self) -> None:
+        """Prepare's wording, its cache-clearing buttons (larp's) and the first-run line follow the
+        engine; vkx's prepare fills its pipeline store."""
+        vkx = getattr(self, "vkx", False)
+        # Clearing the cache is larp's (its caches; vkx's store is one folder).
+        self.run_page.rebuild.setVisible(not vkx)
+        self.prepare_page.rebuild.setVisible(not vkx)
+        self.prepare_page.tip.setVisible(not vkx)
+        self.prepare_page.about.setText(PreparePage.ABOUT["vkx" if vkx else "larp"])
+        self.vkx_cache = self.core.vkx_pipeline_cache() if vkx else None
+        if self.run_page.summary.text() in FIRST_RUN.values():
+            self.run_page.summary.setText(FIRST_RUN["vkx" if vkx else "larp"])
+
+    def show_last_run(self, run: history.Run) -> None:
+        if self.rec or self.checking or self.message:
+            return
+        page = self.run_page
+        ended = ("closed" if run.exit == 0 else "no exit recorded" if run.exit is None
+                 else f"ended with exit {run.exit}")
+        page.summary.setText(self.last_run_text(run, ended))
+        page.folder_path = str(run.dir)
+        page.open_btn.setEnabled(True)
+        page.pending_log = run.dir / "title.log"
+        page.show_log(page.log_toggle.isChecked())
+
+    @staticmethod
+    def last_run_text(run: history.Run, ended: str) -> str:
+        text = f"Last run: {when(run.start)[:16]}, {ended}"
+        stats = run.summary.get("world") or run.summary.get("front") or {}
+        if "mean" in stats:
+            where = "world" if run.summary.get("world") else "front end"
+            text += f", {stats['mean']:.1f} fps average ({where})"
+        return text + "."
+
+    def pick_card(self, index: int) -> None:
+        self.core.store.set_many({"card": self.run_page.card.itemData(index)})
+        self.settings.refresh()
+
+    def check_folder(self) -> bool:
+        ok, text = self.core.title_files()
+        self.run_page.badges["Game files"].setText("ok" if ok else "missing")
+        self.run_page.game.setText(text)
+        return ok
+
+    def recheck_folder(self) -> None:
+        self.files_ok = self.check_folder()
+        self.tick()
 
     def running_dir(self) -> str | None:
         return self.rec.dir if self.rec and self.core.runner.running(self.rec) else None
@@ -1100,7 +1711,11 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.term_sent:
                 what += ", SIGTERM sent"
             self.run_page.state.setText(what)
-            self.state.setText(f"Run {what}, {el}: {self.tail.fps if self.tail and self.tail.fps else ''}")
+            fps = self.tail.fps if self.tail else None
+            if self.term_sent:
+                self.state.setText("Stop sent. Press Force stop if the game does not close.")
+            else:
+                self.state.setText(f"Running for {el}." + (f" {fps}" if fps else ""))
         elif self.was_running and self.rec:
             self.was_running = False
             self.run_page.state.setText("ended")
@@ -1116,54 +1731,117 @@ class MainWindow(QtWidgets.QMainWindow):
         elif preparing:
             self.state.setText(f"A prepare is running: Play is off until it ends. {self.prepare_page.progress_state.status()}")
         else:
-            self.state.setText(self.message or self.saves.recovery_notice or "No run up.")
+            idle = "Ready." if self.files_ok else "Choose the game folder to play."
+            self.state.setText(self.saves.recovery_notice or self.message or idle)
         run_up = running or bool(others)
         self.prepare_page.update_state(preparing, run_up)
+        self.run_page.profiles.set_run_up(bool(run_up or preparing))
+        if not self.files_ok:
+            self.prepare_page.start_btn.setEnabled(False)
+            self.prepare_page.why.setText("Choose the game folder before preparing shaders.")
+        state = self.core.preparer.readiness(self.prepare_binary)
+        progress = None
+        if preparing:
+            progress = self.prepare_page.progress_state.status() if self.core.preparer.ours() else "Preparing elsewhere."
+        cache_note = core_mod.vkx_cache_note(self.vkx_cache) if self.vkx and not preparing else ""
+        self.run_page.show_shaders(state, self.files_ok, progress, self.prepare_page.stamp, cache_note)
         lines = list(self.run_warnings)
-        if not preparing and self.core.preparer.unprepared():
-            lines.append(prep.HINT_CARD if self.core.preparer.other_card() else prep.HINT)
+        if not preparing and state not in {"ready", "missing-binary"}:
+            lines.append(prep.HINT_CARD if state == "other-card" else prep.HINT)
         hint = "\n".join(lines)
         self.run_page.hint.setText(hint)
         self.run_page.hint.setVisible(bool(hint))
-        self.play_btn.setEnabled(not running and not others and not self.checking and not preparing)
+        self.play_btn.setEnabled(self.files_ok and not run_up and not self.checking and not preparing)
+        if running:
+            self.run_page.summary.setText(self.state.text())
         self.stop_btn.setEnabled(running)
-        self.stop_btn.setText("Kill (SIGKILL)" if running and self.term_sent else "Stop")
+        self.stop_btn.setText("Force stop" if running and self.term_sent else "Stop")
         self.check_btn.setEnabled(not running and not others and not self.checking)
         self.pads_btn.setEnabled(self.check_btn.isEnabled())
         self.settings.detect_btn.setEnabled(self.check_btn.isEnabled())
+        self.run_page.detect.setEnabled(self.settings.detect_btn.isEnabled())
+        if running:
+            self.pill.show_state("Running", "running")
+            self.run_page.headline.setText("Running")
+        elif others:
+            self.pill.show_state("Running elsewhere", "busy")
+            self.run_page.headline.setText("Running elsewhere")
+        elif preparing:
+            self.pill.show_state("Preparing", "busy")
+            self.run_page.headline.setText("Preparing shaders")
+        else:
+            self.pill.show_state("Stopped", "stopped")
+            self.run_page.headline.setText("Ready to play" if self.play_btn.isEnabled() else "Not ready yet")
         self.saves._selection()
 
+    def folder_allows_start(self) -> bool:
+        self.files_ok = self.check_folder()
+        if self.files_ok:
+            return True
+        self.message = ""
+        self.tick()
+        return False
+
+    def not_started(self, reason: str) -> None:
+        self.message = f"Not started: {reason}"
+        self.state.setText(self.message)
+        QtWidgets.QMessageBox.warning(self, "Not started", mask_user(reason))
+
     def play(self) -> None:
+        if not self.folder_allows_start():
+            return
         self.settings._extra_done()
         try:
             self.rec = self.core.play()
         except RunError as e:
-            QtWidgets.QMessageBox.warning(self, "Not started", mask_user(str(e)))
+            self.not_started(str(e))
             return
         except OSError as e:
-            QtWidgets.QMessageBox.warning(self, "Not started", mask_user(f"Could not start the run: {e}"))
+            self.not_started(f"Could not start the run: {e}")
             return
+        self.run_page.pending_log = None
         self.tail = LogTail(self.rec.log)
         self.was_running = True
         self.term_sent = False
         self.run_page.result.setText("")
         self.run_page.log.clear()
-        self.tabs.setCurrentWidget(self.run_page)
         self.tick()
 
-    def prepare(self) -> None:
+    def rebuild_shaders(self) -> None:
+        if not self.folder_allows_start():
+            self.not_started("Choose the game folder before rebuilding shaders.")
+            return
         self.settings._extra_done()
         try:
-            self.core.prepare()
+            inventory = self.core.cache_inventory()
+        except (OSError, prep.PrepareError) as e:
+            self.not_started(str(e))
+            return
+        names = "\n".join(name for name, _ in inventory.entries) or "No cache files found."
+        prompt = (f"Delete these entries in {self.core.preparer.cache} ({human_size(inventory.size)} on disk)?"
+                  f"\n\n{names}\n\nPreparing again takes about 12 minutes or more. The first drive may stutter.")
+        buttons = QtWidgets.QMessageBox.StandardButton
+        if QtWidgets.QMessageBox.question(self, "Rebuild shader cache?", mask_user(prompt),
+                                          buttons.Yes | buttons.Cancel, buttons.Cancel) == buttons.Yes:
+            self._prepare(inventory)
+
+    def prepare(self) -> None:
+        self._prepare()
+
+    def _prepare(self, inventory=None) -> None:
+        if not self.folder_allows_start():
+            return
+        self.settings._extra_done()
+        try:
+            self.core.prepare(clear=inventory)
         except prep.PrepareError as e:
-            QtWidgets.QMessageBox.warning(self, "Not started", mask_user(str(e)))
+            self.not_started(str(e))
             return
         self.preparing = True
         self.prepare_page._seen = None
         self.prepare_page.log.clear()
         self.prepare_page.status.setText("Starting…")
         self.prepare_page.bar.setValue(0)
-        self.tabs.setCurrentWidget(self.prepare_page)
         self.tick()
 
     def stop_prepare(self) -> None:
@@ -1191,7 +1869,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def controllers(self) -> None:
         self.settings._extra_done()
-        self.tabs.setCurrentWidget(self.run_page)
         self._start_check("Controllers", self.core.list_pads)
 
     def check(self) -> None:
@@ -1216,26 +1893,40 @@ class MainWindow(QtWidgets.QMainWindow):
         last = [line for line in text.splitlines() if line.strip()][-12:]
         self.message = f"{self.check_label}: exit {code}" + (" (passed)" if code == 0 else " (failed)")
         self.run_page.result.setText(f"{self.check_label}: exit {code}")
+        self.run_page.pending_log = None
         self.run_page.log.setPlainText(text[-200000:])
-        if code != 0:
-            self.tabs.setCurrentWidget(self.run_page)
+        self.run_page.summary.setText(self.message)
         self.run_page.log.setToolTip(mask_user("\n".join(last)))
         self.tick()
 
     def _summary(self, run: history.Run) -> None:
         line = history.one_line(run)
         self.run_page.result.setText(line)
-        self.message = f"Run ended: {line}"
+        ended = ("You stopped the game" if self.term_sent else "The game closed" if run.exit == 0
+                 else "The game stopped unexpectedly")
+        self.message = f"{ended} after {history.fmt_length(run.length)}."
+        self.run_page.summary.setText(self.last_run_text(run, ended.lower()))
         self.state.setText(self.message)
         self.term_sent = False
         self.history.reload()
         self.saves.refresh()
 
 
+def save_window_icon(path: Path) -> None:
+    """The game window's icon as a picture: the theme's applications-games, the icon larp's window
+    names to the compositor. vkx's SDL window can only send a picture (NATIV64_WINDOW_ICON_PNG)."""
+    icon = QtGui.QIcon.fromTheme("applications-games")
+    if icon.isNull():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    icon.pixmap(256, 256).save(str(path), "PNG")
+
+
 def run_gui(core: Core) -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     app.setApplicationName("nativ64-launcher")
     app.setDesktopFileName("nativ64-launcher")
+    save_window_icon(core.paths.window_icon)
     w = MainWindow(core)
     w.show()
     return app.exec()

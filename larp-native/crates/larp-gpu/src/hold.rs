@@ -383,6 +383,8 @@ pub(crate) fn set_pressure(on: bool) {
     PRESSURE.store(on, Relaxed);
 }
 
+pub(crate) fn under_pressure() -> bool { PRESSURE.load(Relaxed) }
+
 fn mirror(queue: &Queue<Held>) {
     HELD[0].store(queue.len() as u64, Relaxed);
     HELD[1].store(queue.bytes(), Relaxed);

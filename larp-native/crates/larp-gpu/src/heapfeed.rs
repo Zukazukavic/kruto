@@ -337,21 +337,18 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
-        // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        let piece = self.staging.cut_from(len, made)?;
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
-            return Ok(());
+            piece.write_from(beside);
+        } else {
+            self.staging.fill_with(&piece, |dst| take(from, dst.as_mut_ptr(), dst.len()));
         }
-        take(from, data, to - from);
+        #[cfg(not(feature = "diagnostics"))]
+        self.staging.fill_with(&piece, |dst| take(from, dst.as_mut_ptr(), dst.len()));
+        let Piece { buffer, offset, arena, .. } = piece;
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())

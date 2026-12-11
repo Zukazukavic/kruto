@@ -749,10 +749,72 @@ pub fn def_window_proc(hwnd: usize, msg: u32, _w: usize, _l: isize) -> isize {
     }
 }
 
+/// How long the title has to end itself after its window's close button.
+pub const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The window's close button (the compositor's or the window manager's request). The backend
+/// posts the title's `WM_CLOSE`; a title still running [`CLOSE_GRACE`] later is ended, as
+/// `TerminateProcess(GetCurrentProcess(), 0)` ends it: a console title has no close of its own
+/// and ignores the message. Once per process; later requests change nothing.
+pub fn end_after_close() {
+    end_after(CLOSE_GRACE);
+}
+
+fn end_after(grace: std::time::Duration) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "nativ64: the window was closed: the title gets WM_CLOSE and {} s to end",
+            grace.as_secs_f32()
+        );
+        let spawned = std::thread::Builder::new()
+            .name("nativ64-close".into())
+            .spawn(move || {
+                std::thread::sleep(grace);
+                eprintln!("nativ64: the title kept running after its window was closed: ending it");
+                crate::gameinput::stop_before_exit();
+                // SAFETY: _exit only ends the process.
+                unsafe { libc::_exit(0) }
+            });
+        if let Err(e) = spawned {
+            eprintln!("nativ64: no thread to end the title after its window was closed: {e}");
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Run by `a_closed_window_ends_a_title_that_keeps_running` in a child process.
+    #[test]
+    #[ignore = "a helper: run in a child process with NATIV64_TEST_CLOSE_CHILD=1"]
+    fn close_child() {
+        if std::env::var_os("NATIV64_TEST_CLOSE_CHILD").is_none() {
+            return;
+        }
+        end_after(std::time::Duration::from_millis(100));
+        end_after(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        eprintln!("still running");
+    }
+
+    #[test]
+    fn a_closed_window_ends_a_title_that_keeps_running() {
+        let started = std::time::Instant::now();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "windowing::tests::close_child", "--nocapture", "--test-threads=1"])
+            .env("NATIV64_TEST_CLOSE_CHILD", "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(15), "{err}");
+        assert!(!err.contains("still running"), "{err}");
+        assert_eq!(err.matches("the window was closed: the title gets WM_CLOSE").count(), 1, "{err}");
+        assert!(err.contains("the title kept running after its window was closed: ending it"), "{err}");
+    }
 
     thread_local! {
         static LOG: RefCell<Vec<(u32, usize, isize)>> = const { RefCell::new(Vec::new()) };

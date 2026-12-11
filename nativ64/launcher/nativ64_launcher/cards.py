@@ -1,73 +1,132 @@
-"""Finding the AMD card for a run: its PCI address (for DRI_PRIME) and Mesa's radv manifest
-(for the Vulkan loader). Read from sysfs, pci.ids and the ICD folder; the folders are fields
-of Paths, so the tests give their own.
-
-A card is a render node under /sys/class/drm with AMD's PCI vendor whose pci.ids name holds
-the card's name, as the larp prepare matches it (crates/nativ64-larp/src/prepare.rs,
-`Host::of` and `pci_name`). The name matters: the integrated Radeon 610M is AMD's too.
-"""
+"""Identify DRM devices for the launcher, and find Mesa's radv manifest."""
 
 from __future__ import annotations
 
-import functools
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
-AMD_VENDOR = 0x1002
+VENDORS = {0x1002: "amd", 0x10DE: "nvidia"}
+LABELS = {"amd": "AMD", "nvidia": "NVIDIA"}
 # Mesa's radv manifests, the 64-bit one first.
 RADEON_ICDS = ("radeon_icd.x86_64.json", "radeon_icd.json")
 
 
-def pci_name(ids: str, vendor: int, device: int) -> str:
-    """`<vendor name> <device name>` from pci.ids text (empty parts when not listed)."""
-    v, d = f"{vendor:04x}  ", f"\t{device:04x}  "
+def _pci_names(ids: str, vendor: int, device: int | None) -> tuple[str, str]:
+    """Vendor and device fields separately: the AMD vendor field also contains brackets."""
+    v = f"{vendor:04x}  "
+    d = f"\t{device:04x}  " if device is not None else None
     lines = iter(ids.splitlines())
     for line in lines:
         if line.startswith(v):
             vendor_name = line[len(v):]
             break
     else:
-        return ""
+        return "", ""
     device_name = ""
     for line in lines:
         if not (line.startswith("\t") or line.startswith("#")):
             break
-        if line.startswith(d):
+        if d and line.startswith(d):
             device_name = line[len(d):]
             break
-    return f"{vendor_name} {device_name}".strip()
+    return vendor_name, device_name
 
 
-def _hex(path: Path) -> int | None:
+def _number(path: Path, base: int = 16) -> int | None:
     try:
-        return int(path.read_text().strip().removeprefix("0x"), 16)
+        return int(path.read_text().strip(), base)
     except (OSError, ValueError):
         return None
 
 
-@functools.lru_cache(maxsize=16)
-def _amd_cards(drm: str, ids_file: str, name: str) -> tuple[str, ...]:
+@dataclass(frozen=True)
+class Device:
+    vendor: str
+    address: str
+    render: bool
+    pci_name: str
+    model: str
+    integrated: bool
+    vram: int
+
+
+def _preferred(devices: list[Device]) -> list[Device]:
+    """Keep tied matches ambiguous; match an explicit name before applying this preference."""
+    if not devices:
+        return []
+
+    def rank(d: Device) -> tuple[bool, int]:
+        return not d.integrated, d.vram
+
+    best = max(map(rank, devices))
+    return [d for d in devices if rank(d) == best]
+
+
+@dataclass
+class DetectedCards:
+    devices: list[Device]
+
+    def sole_vendor(self) -> str | None:
+        vendors = {d.vendor for d in self.devices if not d.integrated}
+        if not vendors:  # an APU can itself be the only supported GPU
+            vendors = {d.vendor for d in self.devices}
+        return next(iter(vendors)) if len(vendors) == 1 else None
+
+    def names(self) -> dict[str, str]:
+        names = LABELS.copy()
+        for vendor in names:
+            candidates = [d for d in self.devices if d.vendor == vendor]
+            render = [d for d in candidates if d.render]
+            best = _preferred(render or candidates)
+            if best and best[0].model:
+                names[vendor] = best[0].model
+        return names
+
+    def amd_addresses(self, name: str) -> list[str]:
+        matches = [d for d in self.devices if d.vendor == "amd" and d.render
+                   and (name == LABELS["amd"] or name in d.pci_name)]
+        return [d.address for d in _preferred(matches)]
+
+
+def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
+    """One snapshot for the vendor default, Vulkan name filters and AMD PCI selection."""
     try:
-        ids = Path(ids_file).read_text(encoding="utf-8", errors="replace")
+        nodes = sorted(drm.iterdir(), key=lambda p: (not p.name.startswith("renderD"), p.name))
+    except OSError:
+        return DetectedCards([])
+    try:
+        ids = ids_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
         ids = ""
-    found = []
-    try:
-        nodes = sorted(Path(drm).glob("renderD*"))
-    except OSError:
-        nodes = []
+    devices = {}
     for node in nodes:
-        vendor, device = _hex(node / "device" / "vendor"), _hex(node / "device" / "device")
-        if vendor != AMD_VENDOR or device is None:
+        if not re.fullmatch(r"(?:card|renderD)[0-9]+", node.name):
             continue
-        if name in pci_name(ids, vendor, device):
-            found.append((node / "device").resolve().name)
-    return tuple(dict.fromkeys(found))
-
-
-def amd_cards(drm: Path, ids_file: Path, name: str) -> list[str]:
-    """The PCI addresses (0000:05:00.0) of the AMD render nodes whose pci.ids name holds `name`."""
-    return list(_amd_cards(str(drm), str(ids_file), name))
+        dev = (node / "device").resolve()
+        if dev in devices:  # card and render nodes can point to the same PCI function
+            continue
+        vid = _number(dev / "vendor")
+        if vid not in VENDORS:
+            continue
+        vendor = VENDORS[vid]
+        brand, description = _pci_names(ids, vid, _number(dev / "device"))
+        match = re.search(r"\[([^]]+)\]", description)
+        model = match[1].partition("/")[0].strip() if match else ""
+        # Use the PCI device's APU designation, not boot_vga (the firmware's display
+        # choice) or a VRAM cutoff (APUs can reserve several GiB of system memory).
+        integrated = False
+        if vendor == "amd":
+            try:
+                label = (dev / "label").read_text().strip()  # optional firmware PCI label
+            except (OSError, UnicodeError):
+                label = ""
+            integrated = bool(re.search(r"\b(?:APU|iGPU|IGP|integrated|Radeon (?:\d{3}M|Graphics|Vega Mobile Series))\b",
+                                        f"{description} {label}", re.IGNORECASE))
+        vram = _number(dev / "mem_info_vram_total", 10) if vendor == "amd" else None
+        devices[dev] = Device(vendor, dev.name, node.name.startswith("renderD"),
+                              f"{brand} {description}".strip(), model, integrated, vram or 0)
+    return DetectedCards(list(devices.values()))
 
 
 def dri_prime(address: str) -> str:

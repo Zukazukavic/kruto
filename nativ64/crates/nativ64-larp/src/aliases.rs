@@ -25,14 +25,14 @@
 //! nothing else tells a host copy of it that its bytes changed. A view that changes (a remap,
 //! an unmap, a release) leaves all of its page owed to the page's other views: a title thread
 //! may write through it after `remapping` asked its page table and before the new mapping
-//! throws that page table away (`NATIV64_VICTORY_REMAP_CREDIT=0`: only what `remapping` found).
+//! throws that page table away (`NATIV64_REMAP_CREDIT=0`: only what `remapping` found).
 //! A decommitted range is kept as zeros to come ([`fresh`]) and told written at the first
 //! question that finds it committed again. A question the kernel cannot answer goes to
 //! [`crate::armed`] ("written" for memory the glue watches, else refused).
 //!
-//! `NATIV64_VICTORY_ALIAS_WATCH=0` refuses such ranges, as before.
+//! `NATIV64_ALIAS_WATCH=0` refuses such ranges, as before.
 //!
-//! `NATIV64_VICTORY_ALIAS_SPLIT=1` (off by default) answers them from marks instead: every
+//! `NATIV64_ALIAS_SPLIT=1` (off by default) answers them from marks instead: every
 //! view of a page shown at two or more addresses is watched through a second userfaultfd whose
 //! faults mark the page at all its views ([`crate::split`]), so nothing asks the kernel about
 //! other views, and the questions take no lock here. The tables below still keep the views
@@ -52,12 +52,12 @@ pub(crate) const MANY_VIEWS: usize = 64;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
 
-/// Whether ranges shown elsewhere too are answered (`NATIV64_VICTORY_ALIAS_WATCH=0`: refused,
-/// as before). Read once. How they are answered: `NATIV64_VICTORY_ALIAS_SPLIT=1` from the
+/// Whether ranges shown elsewhere too are answered (`NATIV64_ALIAS_WATCH=0`: refused,
+/// as before). Read once. How they are answered: `NATIV64_ALIAS_SPLIT=1` from the
 /// split watch's marks ([`crate::split::on`]), else by asking every view here.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_ALIAS_WATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("ALIAS_WATCH").is_none_or(|v| v != "0"))
 }
 
 /// Whether the page observer has told of something: without it the views are not known here,
@@ -84,7 +84,7 @@ struct Views {
     /// page address: moved to `owed` by the first question that finds them committed
     /// ([`ripen`]). Counted in [`FRESH`].
     fresh: BTreeMap<usize, u16>,
-    /// With `VICTORY_REFRESH_CHECK=1` only ([`checking`]): what happened at each 64 KiB page
+    /// With `NATIV64_REFRESH_CHECK=1` only ([`checking`]): what happened at each 64 KiB page
     /// address, for the renderer's stale blocks ([`stale_facts`]).
     facts: Option<HashMap<usize, Facts>>,
     /// With them: the latest questions with reset, (start, end, when, path as in
@@ -97,7 +97,7 @@ struct Views {
 const ASKS_KEPT: usize = 4096;
 
 /// What happened last at a 64 KiB page address, in microseconds since the start plus one (0:
-/// never). Kept with `VICTORY_REFRESH_CHECK=1` only.
+/// never). Kept with `NATIV64_REFRESH_CHECK=1` only.
 #[derive(Default, Clone, Copy)]
 struct Facts {
     /// It became a view of a pool page (`viewed`).
@@ -127,10 +127,10 @@ struct Facts {
 pub(crate) const REMAPPED: u8 = 1;
 pub(crate) const FREED: u8 = 2;
 
-/// Whether [`Facts`] are kept: `VICTORY_REFRESH_CHECK=1`, the renderer's check. Read once.
+/// Whether [`Facts`] are kept: `NATIV64_REFRESH_CHECK=1`, the renderer's check. Read once.
 pub(crate) fn checking() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("NATIV64_REFRESH_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// Microseconds since the first call, plus one.
@@ -387,7 +387,7 @@ pub(crate) fn line() -> String {
         return crate::split::line(s(0), s(1), s(2));
     }
     format!(
-        "write-watch questions since the start (NATIV64_VICTORY_ALIAS_WATCH={}): {} answered for all the views of their \
+        "write-watch questions since the start (NATIV64_ALIAS_WATCH={}): {} answered for all the views of their \
          pages ({} runs of other views asked, {} pages of 4 KiB found written through another view, {:.1} ms), {} by the \
          kernel alone, {} refused",
         u8::from(on()),
@@ -405,8 +405,8 @@ pub(crate) fn changes_line() -> String {
     let r = |i: usize| REMAPS[i].load(Relaxed);
     format!(
         "write-watch changes since the start: {} pages of 4 KiB of other views credited written at a change of \
-         mappings (NATIV64_VICTORY_REMAP_CREDIT={}), {} runs of changing views the kernel could not be asked about \
-         (credited whole), {} decommits kept as zeros to come (NATIV64_VICTORY_DECOMMIT={}), {} pages of 4 KiB of \
+         mappings (NATIV64_REMAP_CREDIT={}), {} runs of changing views the kernel could not be asked about \
+         (credited whole), {} decommits kept as zeros to come (NATIV64_DECOMMIT={}), {} pages of 4 KiB of \
          them told written once committed again, {} pages of 64 KiB waiting",
         r(0),
         u8::from(remap_credit()),
@@ -457,7 +457,7 @@ pub(crate) fn changing(ranges: &[(usize, usize)]) {
 }
 
 /// Whether a view that changes leaves every 4 KiB of its pages shown elsewhere too as written
-/// to their other views ([`changed`]): `NATIV64_VICTORY_REMAP_CREDIT=0` leaves them only what
+/// to their other views ([`changed`]): `NATIV64_REMAP_CREDIT=0` leaves them only what
 /// [`changing`] found. Read once.
 ///
 /// [`changing`] asks the old view's page table before the change and the mapping is replaced
@@ -465,7 +465,7 @@ pub(crate) fn changing(ranges: &[(usize, usize)]) {
 /// table that the new mapping throws away, and the page's other views never hear of it.
 fn remap_credit() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_REMAP_CREDIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("REMAP_CREDIT").is_none_or(|v| v != "0"))
 }
 
 /// Since the start: 4 KiB parts of other views credited at a change ([`remap_credit`]); runs
@@ -479,7 +479,7 @@ static FRESH: AtomicU64 = AtomicU64::new(0);
 /// `[at, at + len)` was decommitted (a later commit reads zeros where the title's bytes were):
 /// kept, and told as written to the first question that finds a part committed again
 /// ([`ripen`]); before that nothing of it can be read. `false` where nothing is kept here
-/// (`NATIV64_VICTORY_ALIAS_WATCH=0`, or the split watch, whose questions do not look here).
+/// (`NATIV64_ALIAS_WATCH=0`, or the split watch, whose questions do not look here).
 pub(crate) fn fresh(at: usize, len: usize) -> bool {
     if !on() || crate::split::on() || len == 0 {
         return false;
@@ -595,7 +595,7 @@ pub(crate) fn changed(at: usize, len: usize, why: u8) {
 /// it written for the kernel (the zeros are new bytes to a host copy of the address, and the
 /// fresh mapping is registered with every page unwritten). Kept here, not touched: a touch of
 /// zero memory would give every unmapped tile a page of its own. `false` where nothing is
-/// kept here (`NATIV64_VICTORY_ALIAS_WATCH=0`, or the split watch, whose questions do not look
+/// kept here (`NATIV64_ALIAS_WATCH=0`, or the split watch, whose questions do not look
 /// here): the caller touches the range then.
 pub(crate) fn zeroed(at: usize, len: usize) -> bool {
     let kept = on() && !crate::split::on();
@@ -822,7 +822,7 @@ pub(crate) fn reset(start: usize, size: usize) -> Option<u32> {
     None
 }
 
-/// How a question is answered: by the kernel alone (`NATIV64_VICTORY_ALIAS_WATCH=0`, or before
+/// How a question is answered: by the kernel alone (`NATIV64_ALIAS_WATCH=0`, or before
 /// the observer's first call), for all the views of its pages, or from the split watch.
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -1045,7 +1045,7 @@ fn views_answer(start: usize, end: usize, reset: bool, max: usize, no_out: bool)
         v.asked(start, end, if failed.is_none() { 1 } else { 3 });
     }
     if let Some(why) = failed {
-        // (`NATIV64_VICTORY_FAILED_ASK=refuse`, as before: what was found stays owed.)
+        // (`NATIV64_FAILED_ASK=refuse`, as before: what was found stays owed.)
         return Err(why);
     }
     let told = v.take(start, end, if no_out { usize::MAX } else { max }, reset);
@@ -1082,7 +1082,7 @@ unsafe fn tell(
     Some(0)
 }
 
-/// [`ask`] with the split watch (`NATIV64_VICTORY_ALIAS_SPLIT=1`): a range showing pages on it
+/// [`ask`] with the split watch (`NATIV64_ALIAS_SPLIT=1`): a range showing pages on it
 /// is answered from their marks and the kernel's answer for the rest, no lock here; any other
 /// range is the kernel's answer, as before.
 fn split_answer(start: usize, end: usize, reset: bool, max: usize, no_out: bool) -> Result<Vec<usize>, Failure> {

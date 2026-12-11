@@ -187,7 +187,7 @@ fn a_view_that_goes_away_leaves_its_writes_to_the_others() {
     map(b, &[next]);
     // All of the page at A: what was written through B's old view, and whatever a title
     // thread may have written through it between the change's `remapping` and its mapping
-    // (`NATIV64_VICTORY_REMAP_CREDIT=0`: only the write found, `tests/ways_back.rs`).
+    // (`NATIV64_REMAP_CREDIT=0`: only the write found, `tests/ways_back.rs`).
     let all_a: Vec<usize> = (0..PAGE / KPAGE).map(|i| a + i * KPAGE).collect();
     assert_eq!(ask(a), all_a, "the write through the old view of B is lost");
     assert_eq!(
@@ -368,7 +368,7 @@ fn question_costs() {
 }
 
 /// What a small question costs while another thread asks about 512 MiB of scattered views and
-/// a third maps pages (ignored: a measurement). With `NATIV64_VICTORY_ALIAS_WATCH=0` the
+/// a third maps pages (ignored: a measurement). With `NATIV64_ALIAS_WATCH=0` the
 /// small question looks for other views in XMem's tables under the pool's lock, which a
 /// mapping holds while the kernel maps, and the kernel's mapping waits for the big question.
 #[test]
@@ -428,8 +428,8 @@ fn question_costs_beside_mapping_and_big_questions() {
     lat.sort_by(f64::total_cmp);
     let mean = lat.iter().sum::<f64>() / lat.len() as f64;
     println!(
-        "a small question beside mappings and 512 MiB questions (NATIV64_VICTORY_ALIAS_WATCH={}): mean {mean:.1} us, median {:.1}, 99th {:.1}, most {:.1}",
-        std::env::var("NATIV64_VICTORY_ALIAS_WATCH").unwrap_or_else(|_| "1".into()),
+        "a small question beside mappings and 512 MiB questions (NATIV64_ALIAS_WATCH={}): mean {mean:.1} us, median {:.1}, 99th {:.1}, most {:.1}",
+        std::env::var("NATIV64_ALIAS_WATCH").unwrap_or_else(|_| "1".into()),
         lat[lat.len() / 2],
         lat[lat.len() * 99 / 100],
         lat[lat.len() - 1]

@@ -599,6 +599,9 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+    /// With the pool check on, the entries that take a texture into use or
+    /// give it up (`crate::poolcheck`), by title texture.
+    pool: Vec<(usize, crate::poolcheck::Use)>,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -616,6 +619,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.pool.clear();
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -751,6 +755,12 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
+        if crate::poolcheck::enabled()
+            && r.resource != 0
+            && let Some(what) = crate::poolcheck::barrier_use(r.layout[0], r.layout[1], r.flags)
+        {
+            self.pool.push((r.resource, what));
+        }
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
@@ -1093,6 +1103,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
+        }
+        for &(object, what) in &read.pool {
+            list.pool_use(object, what, 0);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();

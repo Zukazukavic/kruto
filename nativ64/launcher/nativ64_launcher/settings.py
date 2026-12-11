@@ -1,9 +1,4 @@
-"""The switch table, the two settings files, named presets and the built-in profiles.
-
-VICTORY_* choices live in victory-settings.txt for compatibility with existing installs
-(KEY=value lines, an empty value unsets the switch). The launcher changes only the line
-of the switch that changed and leaves every other line as it was. Every other choice
-lives in the launcher's own settings.json.
+"""Switches, settings.json, named presets and built-in profiles.
 
 Presets are the user's, in presets.json. Built-in profiles come with the launcher
 (profiles.toml) and are listed with them; a preset of the same name takes a built-in's place.
@@ -12,8 +7,10 @@ Presets are the user's, in presets.json. Built-in profiles come with the launche
 from __future__ import annotations
 
 import json
+import shutil
 import os
 import re
+import shlex
 import tempfile
 import tomllib
 from dataclasses import dataclass, field
@@ -22,6 +19,11 @@ from pathlib import Path
 TABLE = Path(__file__).with_name("switches.toml")
 PROFILES = Path(__file__).with_name("profiles.toml")
 KEY = re.compile(r"^[A-Z0-9_]+$")
+# The engines a run can use: larp (Direct3D 12 over vkd3d-proton) and vkx (experimental).
+ENGINES = ("larp", "vkx")
+# The engine a new home (or one with none saved) starts with; a card that cannot run it falls back to larp.
+DEFAULT_ENGINE = "vkx"
+ENGINE_LABELS = {"larp": "larp", "vkx": "vkx (experimental)"}
 
 
 @dataclass
@@ -47,10 +49,13 @@ class Switch:
     apply: str = "env"
     # True: any value may also be typed in, besides the choices (a connector name, say).
     free: bool = False
+    page: str = "advanced"
+    section: str = ""
+    # The engines it applies to (switches.toml `engines`; default both).
+    engines: tuple[str, ...] = ENGINES
 
-    @property
-    def in_victory_file(self) -> bool:
-        return self.apply == "env" and bool(self.var) and self.var.startswith("VICTORY_")
+    def applies(self, engine: str) -> bool:
+        return engine in self.engines
 
     def choice_for(self, value: str) -> Choice | None:
         for c in self.choices:
@@ -67,12 +72,16 @@ class Switch:
 class Table:
     groups: list[tuple[str, str]]
     switches: list[Switch]
+    pages: list[tuple[str, str]] = field(default_factory=list)
 
     def by_id(self, sid: str) -> Switch:
         for s in self.switches:
             if s.id == sid:
                 return s
         raise KeyError(sid)
+
+    def for_engine(self, engine: str) -> list[Switch]:
+        return [s for s in self.switches if s.applies(engine)]
 
     def by_var(self, var: str) -> Switch | None:
         for s in self.switches:
@@ -86,13 +95,22 @@ def load_table(path: Path = TABLE) -> Table:
         data = tomllib.load(f)
     groups = [(g["id"], g["label"]) for g in data["group"]]
     known = {g for g, _ in groups}
+    pages = [(p["id"], p["label"]) for p in data["page"]]
+    known_pages = dict(pages)
+    if len(known_pages) != len(pages):
+        raise ValueError("two pages share an id")
     switches = []
     for e in data["switch"]:
         var = e.get("var")
         sid = e.get("id") or var
         choices = [Choice(c["value"], c["label"], tuple(c.get("aliases", ()))) for c in e["choices"]]
         s = Switch(sid, var, e["group"], e["label"], e["description"], e.get("default", ""), choices,
-                   bool(e.get("experiment", False)), e.get("apply", "env"), bool(e.get("free", False)))
+                   bool(e.get("experiment", False)), e.get("apply", "env"), bool(e.get("free", False)),
+                   e.get("page", "advanced"), e.get("section", ""), tuple(e.get("engines", ENGINES)))
+        if not s.engines or set(s.engines) - set(ENGINES):
+            raise ValueError(f"{sid}: engines must be some of {ENGINES}")
+        if s.page not in known_pages:
+            raise ValueError(f"{sid}: unknown page {s.page}")
         if s.group not in known:
             raise ValueError(f"{sid}: unknown group {s.group}")
         if s.choice_for(s.default) is None:
@@ -101,10 +119,37 @@ def load_table(path: Path = TABLE) -> Table:
     ids = [s.id for s in switches]
     if len(ids) != len(set(ids)):
         raise ValueError("two switches share an id")
-    return Table(groups, switches)
+    return Table(groups, switches, pages)
 
 
-# victory-settings.txt
+# Only these retired spellings had a reader in the larp runner. Never
+# forward arbitrary menu keys from an old settings file.
+LEGACY_NAMES = {
+    "VICTORY_DSP_CONVOLVE": "LARP_DSP_CONVOLVE",
+    "VICTORY_DSP_GAIN": "LARP_DSP_GAIN",
+    "VICTORY_REFRESH_CHECK": "NATIV64_REFRESH_CHECK",
+    "VICTORY_XG_CONSOLE_DEFAULTS": "NATIV64_XG_CONSOLE_DEFAULTS",
+    "VICTORY_DXCOMPILER": "LARP_DXCOMPILER",
+    "VICTORY_DXGI_LIBRARY": "LARP_DXGI_LIBRARY",
+    "NATIV64_VICTORY_ALIAS_SPLIT": "NATIV64_ALIAS_SPLIT",
+    "NATIV64_VICTORY_ALIAS_WATCH": "NATIV64_ALIAS_WATCH",
+    "NATIV64_VICTORY_ALIAS_SPLIT_CHECK": "NATIV64_ALIAS_SPLIT_CHECK",
+    "NATIV64_VICTORY_REMAP_CREDIT": "NATIV64_REMAP_CREDIT",
+    "NATIV64_VICTORY_FAILED_ASK": "NATIV64_FAILED_ASK",
+    "NATIV64_VICTORY_DECOMMIT": "NATIV64_DECOMMIT",
+    "NATIV64_VICTORY_KEEP_MARKS": "NATIV64_KEEP_MARKS",
+    "NATIV64_VICTORY_TOUCH_KEEP": "NATIV64_TOUCH_KEEP",
+    "NATIV64_VICTORY_TOUCH_VIEWS": "NATIV64_TOUCH_VIEWS",
+}
+
+
+def canonical(values: dict) -> dict:
+    out = dict(values)
+    for old, new in LEGACY_NAMES.items():
+        if old in out:
+            out.setdefault(new, out.pop(old))
+    return out
+
 
 
 def parse_line(line: str) -> tuple[str, str] | None:
@@ -119,21 +164,6 @@ def parse_line(line: str) -> tuple[str, str] | None:
     return k, v
 
 
-def read_victory_file(path: Path) -> dict[str, str]:
-    """Every VICTORY_* line of the file, in order (the last of a key wins), menu keys included."""
-    out: dict[str, str] = {}
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return out
-    for line in text.splitlines():
-        kv = parse_line(line)
-        if kv and kv[0].startswith("VICTORY_"):
-            out.pop(kv[0], None)
-            out[kv[0]] = kv[1]
-    return out
-
-
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
@@ -146,40 +176,6 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def update_victory_file(path: Path, changes: dict[str, str | None]) -> None:
-    """Sets (str) or removes (None) the given keys' lines; every other line stays as it is.
-
-    A removed key means "back to the default" (no line at all), which is not the same as
-    an empty value (unset)."""
-    try:
-        text = path.read_bytes().decode("utf-8", errors="surrogateescape")
-    except FileNotFoundError:
-        text = ""
-    eol = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines(keepends=True)
-    done: set[str] = set()
-    out: list[str] = []
-    for line in lines:
-        kv = parse_line(line)
-        if kv and kv[0] in changes:
-            k = kv[0]
-            if k in done or changes[k] is None:
-                continue  # an earlier line already holds it, or it is removed
-            ending = line[len(line.rstrip("\r\n")):] or eol
-            out.append(f"{k}={changes[k]}{ending}")
-            done.add(k)
-        else:
-            out.append(line)
-    if out and not out[-1].endswith(("\n", "\r")):
-        out[-1] += eol
-    for k, v in changes.items():
-        if v is not None and k not in done:
-            out.append(f"{k}={v}{eol}")
-    if not out and not path.exists():
-        return
-    _atomic_write(path, "".join(out))
-
-
 # The launcher's own settings
 
 
@@ -187,6 +183,26 @@ def update_victory_file(path: Path, changes: dict[str, str | None]) -> None:
 class OwnSettings:
     values: dict[str, str] = field(default_factory=dict)  # switch id -> value
     extra: str = ""
+    ui: dict[str, bool] = field(default_factory=dict)
+    # The profile last loaded with each engine, while its values are still the profile's.
+    loaded_profiles: dict[str, str] = field(default_factory=dict)
+    # The engine chosen (outside the profiles); the one a run uses unless it is not available. Empty: none chosen,
+    # DEFAULT_ENGINE applies.
+    engine: str = ""
+    # The profile last picked with each engine (the list shows it when the engine comes back).
+    picked_profiles: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def loaded_profile(self) -> str | None:
+        """The profile loaded with the chosen engine."""
+        return self.loaded_profiles.get(self.engine)
+
+    @loaded_profile.setter
+    def loaded_profile(self, name: str | None) -> None:
+        if name:
+            self.loaded_profiles[self.engine] = name
+        else:
+            self.loaded_profiles.pop(self.engine, None)
 
 
 def read_own(path: Path) -> OwnSettings:
@@ -195,85 +211,185 @@ def read_own(path: Path) -> OwnSettings:
     except (FileNotFoundError, ValueError):
         return OwnSettings()
     values = {str(k): str(v) for k, v in dict(data.get("values", {})).items()}
-    return OwnSettings(values, str(data.get("extra", "")))
+    ui = data.get("ui", {})
+    loaded = {str(k): str(v) for k, v in dict(data.get("loaded_profiles", {})).items() if k in ENGINES and v}
+    # Before the engines (one list): the loaded profile was larp's.
+    profile = data.get("loaded_profile")
+    if isinstance(profile, str) and profile and "loaded_profiles" not in data:
+        loaded["larp"] = profile
+    engine = data.get("engine")
+    picked = {str(k): str(v) for k, v in dict(data.get("picked_profiles", {})).items() if k in ENGINES and v}
+    return OwnSettings(values, str(data.get("extra", "")), ui if isinstance(ui, dict) else {}, loaded,
+                       engine if engine in ENGINES else "", picked)
 
 
 def write_own(path: Path, own: OwnSettings) -> None:
-    _atomic_write(path, json.dumps({"values": own.values, "extra": own.extra}, indent=2, sort_keys=True) + "\n")
+    data = {"values": own.values, "extra": own.extra}
+    if own.loaded_profiles:
+        data["loaded_profiles"] = own.loaded_profiles
+        if own.loaded_profiles.get("larp"):
+            data["loaded_profile"] = own.loaded_profiles["larp"]  # what a launcher before the engines reads
+    if own.engine:
+        data["engine"] = own.engine
+    if own.picked_profiles:
+        data["picked_profiles"] = own.picked_profiles
+    if own.ui:
+        data["ui"] = own.ui
+    _atomic_write(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 class Store:
-    """The choices of every switch, read from and written to the two files."""
+    """Store settings in JSON; archive the old line-based file on first use."""
 
     def __init__(self, table: Table, victory_file: Path, own_file: Path):
         self.table = table
-        self.victory_file = victory_file
         self.own_file = own_file
-
-    def file_lines(self) -> dict[str, str]:
-        return read_victory_file(self.victory_file)
+        archive = victory_file.with_suffix(".txt.imported")
+        importing = victory_file.is_file() and not victory_file.is_symlink() and not os.path.lexists(archive)
+        own = self.own()
+        migrated = canonical(own.values)
+        if importing:
+            # Refuse to overwrite malformed JSON with defaults during import.
+            if own_file.exists():
+                json.loads(own_file.read_text(encoding="utf-8"))
+            lines = dict(kv for line in victory_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                         if (kv := parse_line(line)) and kv[0] in LEGACY_NAMES)
+            overrides = []
+            for old, value in lines.items():
+                key = LEGACY_NAMES[old]
+                if table.by_var(key):
+                    migrated.setdefault(key, value)
+                else:
+                    overrides.extend([f"{key}={value}"] if value else ["-u", key])
+            # Existing explicit overrides win over imported ones.
+            own.extra = " ".join(filter(None, (shlex.join(overrides), own.extra)))
+        if importing or migrated != own.values:
+            own.loaded_profile = None
+            own.values = migrated
+            write_own(own_file, own)
+        if importing:
+            victory_file.rename(archive)
 
     def own(self) -> OwnSettings:
         return read_own(self.own_file)
 
+    def set_ui(self, key: str, value: bool) -> None:
+        own = self.own()
+        own.ui[key] = value
+        write_own(self.own_file, own)
+
     def values(self) -> dict[str, str]:
-        """Each switch's value now: its line or setting, else its default."""
-        file = self.file_lines()
+        """Each switch's saved value, or its default."""
         own = self.own().values
-        out = {}
-        for s in self.table.switches:
-            if s.in_victory_file:
-                out[s.id] = file.get(s.var, s.default)
-            else:
-                out[s.id] = own.get(s.id, s.default)
-        return out
+        return {s.id: own.get(s.id, s.default) for s in self.table.switches}
 
     def extra(self) -> str:
         return self.own().extra
 
-    def set_many(self, values: dict[str, str], extra: str | None = None) -> None:
-        """Stores the given choices. A default is stored as no line / no entry."""
-        file_changes: dict[str, str | None] = {}
+    def set_many(self, values: dict[str, str | None], extra: str | None = None) -> None:
+        """Stores the given choices. None resets a switch to its default."""
         own = self.own()
-        current = self.values()
+        if self._update_choices(own, values, extra):
+            # The profiles loaded with the engines these switches apply to are no longer what runs.
+            touched = {e for sid in values for e in self.table.by_id(sid).engines} or set(ENGINES)
+            if extra is not None:
+                touched = set(ENGINES)
+            for e in touched:
+                own.loaded_profiles.pop(e, None)
+            write_own(self.own_file, own)
+
+    def _update_choices(self, own: OwnSettings, values: dict[str, str | None], extra: str | None) -> bool:
         own_changed = False
-        for sid, value in values.items():
+        for sid, choice in values.items():
             s = self.table.by_id(sid)
-            if s.in_victory_file:
-                if current[sid] == value:
-                    continue  # unchanged: its line (if any) stays as it is
-                file_changes[s.var] = None if s.is_default(value) else value
-            else:
-                if s.is_default(value):
-                    own_changed |= own.values.pop(sid, None) is not None
-                elif own.values.get(sid) != value:
-                    own.values[sid] = value
-                    own_changed = True
+            value = s.default if choice is None else choice
+            # A chosen card stays chosen even if the detected vendor changes.
+            if choice is None or (s.apply != "card" and s.is_default(value)):
+                own_changed |= own.values.pop(sid, None) is not None
+            elif own.values.get(sid) != value:
+                own.values[sid] = value
+                own_changed = True
         if extra is not None and extra != own.extra:
             own.extra = extra
             own_changed = True
-        if file_changes:
-            update_victory_file(self.victory_file, file_changes)
-        if own_changed:
-            write_own(self.own_file, own)
+        return own_changed
 
     def set(self, sid: str, value: str) -> None:
         self.set_many({sid: value})
 
-    def defaults(self) -> None:
-        """Every known switch back to its default and the extra line emptied.
-        Lines of switches the launcher does not know stay in the file."""
-        self.set_many({s.id: s.default for s in self.table.switches}, extra="")
+    @property
+    def engine(self) -> str:
+        """The engine chosen, or DEFAULT_ENGINE when none is (Core.engine says which one a run uses)."""
+        return self.own().engine or DEFAULT_ENGINE
 
-    def snapshot(self) -> dict:
-        return {"values": self.values(), "extra": self.extra()}
+    @property
+    def engine_chosen(self) -> bool:
+        """Whether an engine was chosen, not just the default."""
+        return bool(self.own().engine)
 
-    def apply_snapshot(self, snap: dict) -> None:
-        vals = {s.id: s.default for s in self.table.switches}
-        for k, v in dict(snap.get("values", {})).items():
+    def set_engine(self, engine: str) -> None:
+        if engine not in ENGINES:
+            raise ValueError(f"no engine {engine!r}")
+        own = self.own()
+        if own.engine != engine:
+            own.engine = engine
+            write_own(self.own_file, own)
+
+    def picked_profile(self, engine: str) -> str | None:
+        return self.own().picked_profiles.get(engine)
+
+    def set_picked_profile(self, engine: str, name: str | None) -> None:
+        own = self.own()
+        if own.picked_profiles.get(engine) != name:
+            if name:
+                own.picked_profiles[engine] = name
+            else:
+                own.picked_profiles.pop(engine, None)
+            write_own(self.own_file, own)
+
+    def defaults(self, engine: str | None = None) -> None:
+        """Reset the engine's switches (all of them without one) and clear the extra line."""
+        self.apply_snapshot({}, engine=engine)
+
+    def snapshot(self, engine: str | None = None) -> dict:
+        """The values of the engine's switches (all without one) and the extra line."""
+        values = self.values()
+        if engine is not None:
+            values = {s.id: values[s.id] for s in self.table.for_engine(engine)}
+        if "card" not in self.own().values:
+            values.pop("card", None)  # Keep automatic selection when loading this preset.
+        return {"values": values, "extra": self.extra()}
+
+    def apply_snapshot(self, snap: dict, *, profile: str | None = None, engine: str | None = None) -> None:
+        """Sets the engine's switches (all without one) to the snapshot's values, the others it does
+        not name to their defaults; the other engine's switches keep their values."""
+        switches = self.table.switches if engine is None else self.table.for_engine(engine)
+        vals: dict[str, str | None] = {s.id: None for s in switches}
+        for k, v in canonical(snap.get("values", {})).items():
             if k in vals:
                 vals[k] = str(v)
-        self.set_many(vals, extra=str(snap.get("extra", "")))
+        own = self.own()
+        changed = self._update_choices(own, vals, str(snap.get("extra", "")))
+        target = engine or own.engine or DEFAULT_ENGINE
+        if changed:
+            for e in {e for sid in vals for e in self.table.by_id(sid).engines} - {target}:
+                own.loaded_profiles.pop(e, None)
+        if changed or own.loaded_profiles.get(target) != profile:
+            if profile:
+                own.loaded_profiles[target] = profile
+            else:
+                own.loaded_profiles.pop(target, None)
+            write_own(self.own_file, own)
+
+    def forget_profile(self, name: str, engine: str | None = None) -> None:
+        own = self.own()
+        engine = engine or own.engine or DEFAULT_ENGINE
+        changed = own.loaded_profiles.get(engine) == name and own.loaded_profiles.pop(engine, None) is not None
+        if own.picked_profiles.get(engine) == name:
+            own.picked_profiles.pop(engine)
+            changed = True
+        if changed:
+            write_own(self.own_file, own)
 
 
 # Built-in profiles
@@ -288,6 +404,7 @@ class Profile:
     about: str = ""
     base_profile: str | None = None  # another built-in profile
     base_preset: str | None = None  # the user's preset of this name, if there is one
+    engine: str = "larp"  # the engine whose list it is in
 
 
 def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
@@ -308,9 +425,12 @@ def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
         base = dict(e.get("base", {}))
         if set(base) - {"profile", "preset"} or len(base) > 1:
             raise ValueError(f"{path.name}: {name}: base is {{ profile = ... }} or {{ preset = ... }}")
+        engine = str(e.get("engine", "larp"))
+        if engine not in ENGINES:
+            raise ValueError(f"{path.name}: {name}: engine is one of {ENGINES}")
         out[name] = Profile(name, {str(k): str(v) for k, v in dict(e.get("values", {})).items()}, str(extra),
                             bool(e.get("played", False)), str(e.get("about", "")),
-                            base.get("profile"), base.get("preset"))
+                            base.get("profile"), base.get("preset"), engine)
     return out
 
 
@@ -329,8 +449,12 @@ def check_profiles(table: Table, profiles: dict[str, Profile]) -> list[str]:
                 continue
             if s.choice_for(value) is None and not (s.free and value):
                 errors.append(f"{p.name}: {sid}={value!r} is not one of the switch's values")
+            if not s.applies(p.engine):
+                errors.append(f"{p.name}: {sid} is not a setting of the {p.engine} engine")
         if p.base_profile is not None and p.base_profile not in profiles:
             errors.append(f"{p.name}: no built-in profile {p.base_profile!r} to start from")
+        elif p.base_profile is not None and profiles[p.base_profile].engine != p.engine:
+            errors.append(f"{p.name}: its base {p.base_profile!r} is another engine's")
         errors += [f"{p.name}: {e}" for e in parse_extra(p.extra)[1]]
         seen, at = {p.name}, p
         while at.base_profile in profiles:
@@ -342,13 +466,52 @@ def check_profiles(table: Table, profiles: dict[str, Profile]) -> list[str]:
     return errors
 
 
-class Presets:
-    """The user's presets (presets.json) and the built-in profiles (profiles.toml), one list.
-    A preset of the user's with a built-in's name takes its place."""
+# A profile exported to a file of its own (Presets.export_to / import_from).
+EXPORT_FORMAT = "nativ64-launcher profile"
 
-    def __init__(self, path: Path, profiles: Path = PROFILES):
+
+def presets_file(config: Path, engine: str) -> Path:
+    """The user's presets of an engine: larp's are presets.json (as before the engines)."""
+    return config / ("presets.json" if engine == "larp" else f"presets-{engine}.json")
+
+
+ENGINE_LAYOUT = "profiles-by-engine"
+
+
+def separate_engine_profiles(config: Path) -> Path | None:
+    """Once, before the engines' separate profile lists are used: copies today's settings.json and
+    presets.json to a backup folder (nothing is moved: presets.json stays the larp list as it is),
+    then marks the layout. Returns the backup folder, or None when there was nothing to do."""
+    marker = config / ENGINE_LAYOUT
+    if marker.exists():
+        return None
+    found = [config / n for n in ("settings.json", "presets.json") if (config / n).is_file()]
+    backup = None
+    if found:
+        backup = config / "backup-before-engines"
+        n = 1
+        while backup.exists():
+            n += 1
+            backup = config / f"backup-before-engines-{n}"
+        backup.mkdir(parents=True)
+        for f in found:
+            shutil.copy2(f, backup / f.name)
+            if (backup / f.name).read_bytes() != f.read_bytes():
+                raise OSError(f"the backup copy of {f} differs from it")
+    config.mkdir(parents=True, exist_ok=True)
+    _atomic_write(marker, "Each engine has its own profile list: presets.json is larp's, presets-vkx.json vkx's.\n")
+    return backup
+
+
+class Presets:
+    """An engine's profile list: the user's presets (presets.json for larp, presets-<engine>.json
+    for another) and the engine's built-in profiles (profiles.toml), one list. A preset of the
+    user's with a built-in's name takes its place."""
+
+    def __init__(self, path: Path, profiles: Path = PROFILES, engine: str = "larp"):
         self.path = path
         self.profiles_path = profiles
+        self.engine = engine
         self._profiles: dict[str, Profile] | None = None
 
     def user(self) -> dict[str, dict]:
@@ -361,7 +524,8 @@ class Presets:
 
     def profiles(self) -> dict[str, Profile]:
         if self._profiles is None:
-            self._profiles = load_profiles(self.profiles_path) if self.profiles_path.is_file() else {}
+            every = load_profiles(self.profiles_path) if self.profiles_path.is_file() else {}
+            self._profiles = {n: p for n, p in every.items() if p.engine == self.engine}
         return self._profiles
 
     def is_builtin(self, name: str) -> bool:
@@ -411,6 +575,50 @@ class Presets:
         if name in self.profiles():
             return self.profile(name, user)
         raise KeyError(name)
+
+    def rename(self, old: str, new: str) -> None:
+        """Renames a preset of the user's (a built-in profile keeps its name)."""
+        new = new.strip()
+        data = self.user()
+        if old not in data:
+            raise ValueError(f"{old!r} is a built-in profile; it cannot be renamed" if old in self.profiles()
+                             else f"no preset {old!r}")
+        if not new:
+            raise ValueError("a preset needs a name")
+        if new in data and new != old:
+            raise ValueError(f"there is already a preset {new!r}")
+        data[new] = data.pop(old)
+        _atomic_write(self.path, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+    def export_to(self, name: str, file: Path) -> None:
+        """Writes the profile to a file of its own, which says its engine."""
+        snap = self.get(name)
+        data = {"format": EXPORT_FORMAT, "engine": self.engine, "name": name,
+                "values": dict(snap.get("values", {})), "extra": str(snap.get("extra", ""))}
+        _atomic_write(file, json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+    def import_from(self, file: Path) -> str:
+        """Adds the profile of an exported file to this engine's list; returns its name. A file of
+        another engine's profile is refused."""
+        try:
+            data = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{file.name} is not a profile file: {e}") from e
+        if not isinstance(data, dict) or data.get("format") != EXPORT_FORMAT:
+            raise ValueError(f"{file.name} is not a profile exported by the launcher")
+        engine = data.get("engine")
+        if engine != self.engine:
+            label = ENGINE_LABELS.get(engine, str(engine))
+            raise ValueError(f"{file.name} is a profile of the {label} engine. Switch the engine to "
+                             f"{label} to import it.")
+        name = str(data.get("name", "")).strip() or file.stem
+        base, n = name, 1
+        while name in self.user() or name in self.profiles():
+            n += 1
+            name = f"{base} ({n})"
+        self.save(name, {"values": {str(k): str(v) for k, v in dict(data.get("values", {})).items()},
+                         "extra": str(data.get("extra", ""))})
+        return name
 
     def delete(self, name: str) -> None:
         """Deletes the user's preset of that name. A built-in profile cannot be deleted."""

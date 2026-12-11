@@ -301,6 +301,30 @@ pub fn set_mouse_captured(captured: bool, why: &str) {
     }
 }
 
+/// What a window backend left in gameinput for the host keyboard and mouse: the buttons held, the
+/// keys' sticks and triggers, the mouse capture, the mouse stick's speed (device units per second,
+/// before decay) and the wheel notches not tapped yet. Read-only, for tests and diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct KeyboardMouse {
+    pub buttons: u32,
+    pub axes: KeyAxes,
+    pub mouse_captured: bool,
+    pub mouse_speed: (f64, f64),
+    pub wheel_pending: i32,
+}
+
+/// The host keyboard and mouse state now ([`KeyboardMouse`]).
+pub fn keyboard_mouse() -> KeyboardMouse {
+    let kbm = KBM.lock().unwrap_or_else(|e| e.into_inner());
+    KeyboardMouse {
+        buttons: KEYBOARD_BUTTONS.load(Ordering::Relaxed),
+        axes: kbm.keys,
+        mouse_captured: kbm.motion.captured,
+        mouse_speed: (kbm.mouse.vx, kbm.mouse.vy),
+        wheel_pending: kbm.wheel.pending,
+    }
+}
+
 /// Seconds over which a mouse movement's share of the right stick decays (time constant).
 const MOUSE_DECAY: f64 = 0.06;
 /// Mouse speed in device units per second that gives full deflection at sensitivity 1.

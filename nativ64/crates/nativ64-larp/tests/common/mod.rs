@@ -26,7 +26,7 @@ pub const DATA: u32 = 0x067e_2000;
 /// The write-combined heap's size the capacities set writes (`hooks::WC_HEAP`, private there).
 pub const WC_HEAP: u64 = 0xF000_0000;
 /// The alias pool's page count the capacities set writes (`hooks::ALIAS_PAGES`).
-pub const ALIAS_PAGES: u32 = 0x8000;
+pub const ALIAS_PAGES: u32 = 0xFFFF;
 
 pub const CAMERA_RVA: u32 = 0xe4_e3d0;
 pub const CAMERA_ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
@@ -697,7 +697,7 @@ pub fn in_child(test: &str, scenario: &str, env: &[(&str, &str)]) -> std::proces
             command.env_remove(&name);
         }
     }
-    command.env(CHILD, scenario).env("NATIV64_D3D12", "larp").env("HOME", &home);
+    command.env(CHILD, scenario).env("NATIV64_D3D12", "larp").env("HOME", &home).env_remove("XDG_STATE_HOME");
     for (name, value) in env {
         command.env(name, value);
     }

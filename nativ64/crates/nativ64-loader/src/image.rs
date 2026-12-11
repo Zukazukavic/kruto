@@ -29,7 +29,24 @@ pub struct LoadOptions {
     /// Asked about every resolved import of every image before it is bound, and may give
     /// another address to bind ([`crate::import_hook`]). None: imports bind as resolved.
     pub imports: Option<crate::import_hook::Hook>,
+    /// Asked first for every import (module, name): an address binds the import to it ahead of
+    /// a package DLL or nativ64's own export ([`crate::module`]: a renderer's library with its
+    /// own thunks). None: as before.
+    pub resolve: Option<Resolve>,
 }
+
+/// An import resolver ([`LoadOptions::resolve`]).
+#[derive(Clone)]
+pub struct Resolve(pub Arc<dyn Fn(&str, &str) -> Option<u64> + Send + Sync>);
+
+impl std::fmt::Debug for Resolve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resolve")
+    }
+}
+
+/// The next static TLS index for a DLL (after the last load's).
+pub(crate) static NEXT_TLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 #[derive(Clone, Debug)]
 pub struct ImportEntry {
@@ -73,8 +90,18 @@ pub struct Image {
 
 impl Image {
     pub fn load(data: &[u8], opts: &LoadOptions) -> Result<Image, LoadError> {
+        // With vkx asked for, its memory manager owns the address windows the title's memory
+        // goes to: nothing of the image may be mapped before it has claimed them.
+        #[cfg(feature = "vkx")]
+        if crate::vkx::requested() {
+            if !nativ64_vkx::memory::started() {
+                return Err(LoadError::VkxMemoryNotStarted);
+            }
+            nativ64_vkx::note("image");
+        }
         let mut ctx = Ctx::new(opts);
         let mut img = Image::load_one(data, &mut ctx, opts.base_hint, None)?;
+        NEXT_TLS.fetch_max(ctx.next_tls, std::sync::atomic::Ordering::AcqRel);
         img.dlls = std::mem::take(&mut ctx.dlls);
         if let Some(provider) = &opts.patches {
             let mut patcher = crate::patch::Patcher::new(img.base, img.size, &img.prots).with_source(data);
@@ -82,6 +109,33 @@ impl Image {
             img.patched = patcher.finish().map_err(|e| LoadError::Os("mprotect(room)", e))?;
         }
         Ok(img)
+    }
+
+    /// Maps and binds a DLL while the title runs ([`crate::module`]): as a package DLL, its
+    /// imports offered to `resolve` first, its static TLS given the next free index. No code of
+    /// it runs here.
+    pub(crate) fn load_late(data: &[u8], name: &str, path: &std::path::Path, resolve: Resolve) -> Result<Image, LoadError> {
+        let opts = LoadOptions { resolve: Some(resolve), ..LoadOptions::default() };
+        let mut ctx = Ctx::new(&opts);
+        ctx.next_tls = NEXT_TLS.load(std::sync::atomic::Ordering::Acquire);
+        let img = Image::load_one(data, &mut ctx, None, Some((name.to_ascii_lowercase(), path.to_path_buf())))?;
+        NEXT_TLS.fetch_max(ctx.next_tls, std::sync::atomic::Ordering::AcqRel);
+        if !ctx.dlls.is_empty() {
+            // Its imports named a package DLL file: none is searched for a late module.
+            return Err(LoadError::BadTls("a late module may not load other DLLs"));
+        }
+        Ok(img)
+    }
+
+    /// The TLS directory (index, info) and the DllMain address of a mapped DLL.
+    pub(crate) fn tls_info(&self) -> Option<(usize, TlsInfo)> {
+        self.tls.clone()
+    }
+    pub(crate) fn dll_main(&self) -> Option<u64> {
+        (self.entry_rva != 0).then(|| self.entry_point())
+    }
+    pub(crate) fn exports_arc(&self) -> Arc<Exports> {
+        self.exports.clone()
     }
 
     /// Maps one image (the main one, or a DLL given as `(name, path)`).
@@ -292,7 +346,8 @@ impl Image {
                         };
                         ctx.dlls[d].exports.get(r)
                     });
-                    let found = from_dll.or_else(|| {
+                    let first = ctx.opts.resolve.as_ref().and_then(|r| (r.0)(&module, &name));
+                    let found = first.or_else(|| from_dll).or_else(|| {
                         if by_ordinal {
                             nativ64::lookup_ordinal(&module, (thunk & 0xffff) as u16)
                         } else {
@@ -444,7 +499,16 @@ impl Image {
         self.register_dlls();
         self.patched.start_holds(self.base());
         if let Some(hooks) = self.export(ExportRef::Name("__XMemAllocationHooks__")) {
-            nativ64_gpu::xmem::set_allocation_hooks(hooks as usize);
+            #[cfg(feature = "vkx")]
+            let vkx = nativ64_vkx::memory::started();
+            #[cfg(not(feature = "vkx"))]
+            let vkx = false;
+            if vkx {
+                #[cfg(feature = "vkx")]
+                nativ64_vkx::memory::set_allocation_hooks(hooks as usize);
+            } else {
+                nativ64_gpu::xmem::set_allocation_hooks(hooks as usize);
+            }
         }
         let (base, entry) = (self.base(), self.entry_point());
         // (name, base, DllMain, TLS) per DLL
@@ -602,8 +666,14 @@ fn larp_module(module: &str) -> bool {
     nativ64_larp::MODULES.contains(&nativ64::normalize_module(module).as_str())
 }
 
-/// Larp owns the graphics modules; other imports use the host registries.
+/// Larp owns the graphics modules; other imports use the host registries. With the `vkx`
+/// feature and vkx selected (its memory manager started), vkx owns `xmem.dll`, `d3d12_xs.dll`
+/// and `xg_xs.dll`: their imports come from vkx or stay unresolved.
 fn host_export(module: &str, name: &str) -> Option<&'static nativ64::Export> {
+    #[cfg(feature = "vkx")]
+    if nativ64_vkx::memory::started() && nativ64_vkx::graphics_module(module) {
+        return nativ64_vkx::lookup(module, name);
+    }
     #[cfg(feature = "larp")]
     if larp_module(module) {
         return nativ64_larp::lookup(module, name);
@@ -762,6 +832,99 @@ impl<'a> Ctx<'a> {
             ExportRef::Name(n) => host_export(&m, n),
         }
         .map(|e| e.addr as u64))
+    }
+}
+
+#[cfg(all(test, feature = "vkx"))]
+mod vkx_tests {
+    use super::*;
+
+    const CHILD: &str = "image::vkx_tests::child_selection";
+
+    /// In a child process (selecting vkx is for the life of a process): before selection the
+    /// graphics and XMem imports are as without vkx, a load asked for vkx is refused, and after
+    /// selection vkx owns `xmem`, `d3d12_xs` and `xg_xs` while every other module is unchanged.
+    #[test]
+    fn selection_moves_exactly_the_graphics_modules_to_vkx() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                CHILD,
+                "--exact",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("NATIV64_VKX_CHILD", CHILD)
+            .env_remove("NATIV64_D3D12")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr).into_owned()
+            + &String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("child ran"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "runs in a child process"]
+    fn child_selection() {
+        if std::env::var("NATIV64_VKX_CHILD").as_deref() != Ok(CHILD) {
+            return;
+        }
+        assert!(std::ptr::eq(
+            host_export("xmem.dll", "XMemVirtualAlloc").unwrap(),
+            nativ64_gpu::lookup("xmem.dll", "XMemVirtualAlloc").unwrap()
+        ));
+        // SAFETY: this child process is single-threaded here (--test-threads=1).
+        unsafe { std::env::set_var("NATIV64_D3D12", "vkx") };
+        let refused = Image::load(b"MZ", &LoadOptions::default());
+        assert!(
+            matches!(refused, Err(LoadError::VkxMemoryNotStarted)),
+            "{:?}",
+            refused.err()
+        );
+        crate::vkx::select(&nativ64_vkx::memory::Config {
+            title_budget: "stock".into(),
+            trace_vm: false,
+        })
+        .unwrap();
+        for (module, name) in [
+            ("XMEM.dll", "XMemVirtualAlloc"),
+            ("xmem", "XMemAlloc"),
+            ("D3D12_XS.dll", "D3D12ConfigureVirtualMemoryX"),
+            ("D3D12_XS.dll", "D3D12XboxCreateDevice"),
+            ("d3d12_xs", "D3D12SerializeVersionedRootSignature"),
+            ("XG_XS.dll", "XGCreateTextureComputer"),
+        ] {
+            assert!(std::ptr::eq(
+                host_export(module, name).unwrap(),
+                nativ64_vkx::lookup(module, name).unwrap()
+            ));
+        }
+        // A graphics name vkx does not answer stays unresolved: no other renderer fills it in.
+        assert!(host_export("d3d12_xs.dll", "D3D12XboxNoSuchExport").is_none());
+        // Every other module is as before.
+        assert!(std::ptr::eq(
+            host_export("kernel32.dll", "VirtualFree").unwrap(),
+            nativ64::lookup("kernel32.dll", "VirtualFree").unwrap()
+        ));
+        assert!(std::ptr::eq(
+            host_export("xcrdapi.dll", "DStorageGetFactory").unwrap(),
+            nativ64_gpu::lookup("xcrdapi.dll", "DStorageGetFactory").unwrap()
+        ));
+        // A load now passes the check (and fails later on the bytes) after noting its place.
+        assert!(matches!(
+            Image::load(b"MZ", &LoadOptions::default()),
+            Err(LoadError::Truncated(_))
+        ));
+        assert_eq!(nativ64_vkx::startup(), ["memory", "image"]);
+        // Adopting a thread works before run_main too (a renderer's library loaded at its start,
+        // vkx's DLSS-NR): a TEB and the modules known so far.
+        let mut teb = 0u64;
+        assert!(crate::threads::adopt(&mut || {
+            // SAFETY: reads the TEB's self pointer through %gs, which adoption sets.
+            unsafe { std::arch::asm!("mov {}, gs:[0x30]", out(reg) teb) };
+        }));
+        assert_ne!(teb, 0, "the adopted thread has a TEB");
+        eprintln!("child ran");
     }
 }
 

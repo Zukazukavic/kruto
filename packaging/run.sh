@@ -164,7 +164,10 @@ self_check() {
             fail "the launcher does not start: $(tail -n 3 "$tmp/presets.txt")"
         fi
         rm -rf "$tmp"
-        python3 -c 'import PySide6' 2>/dev/null && pass "PySide6 (the launcher's window)" || note "no PySide6: the launcher's window needs it; its command line works without it"
+        python3 -c 'import PySide6' 2>/dev/null && pass "PySide6 (the launcher's window)" ||
+            note "no PySide6: the launcher's window needs it; its command line works without it." \
+                 "Arch/CachyOS: sudo pacman -S pyside6; Fedora: sudo dnf install python3-pyside6;" \
+                 "Debian/Ubuntu: sudo apt install python3-pyside6.qtwidgets; other distributions: python3 -m pip install --user PySide6"
     else
         fail "python3 3.11 or later is needed for the launcher"
     fi
@@ -176,4 +179,12 @@ case ${1:-} in
     --self-check) self_check; exit ;;
     -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; echo; exec python3 "$launcher" --help ;;
 esac
+# The edition's add-on ids ship beside this script. Seed the launcher's config with them once
+# so the offline store reports them owned; an existing file is never touched. "Base game only"
+# under Settings > Advanced > Add-ons turns them off.
+config=${XDG_CONFIG_HOME:-$HOME/.config}/nativ64-launcher
+if [[ ! -e $config/owned-addons.txt && -f $here/owned-addons.txt ]]; then
+    mkdir -p "$config"
+    cp "$here/owned-addons.txt" "$config/owned-addons.txt"
+fi
 exec python3 "$launcher" "$@"

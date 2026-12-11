@@ -88,7 +88,22 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+fn gpu_upload_supported(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+}
+
 pub(crate) struct Host {
+    gpu_upload_supported: bool,
+    pub(crate) rebar_staging: bool,
     pub(crate) bindless_arena: OnceLock<crate::descriptor::bindless::Result<std::sync::Arc<crate::descriptor::bindless::Arena>>>,
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -3067,7 +3082,10 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
-        Ok(Host {
+        let gpu_upload_supported = gpu_upload_supported(&device);
+        let mut host = Host {
+            rebar_staging: false,
+            gpu_upload_supported,
             bindless_arena: OnceLock::new(),
             device,
             queues: [queue, compute],
@@ -3092,7 +3110,9 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             creation: Mutex::default(),
             adapter,
-        })
+        };
+        host.rebar_staging = crate::staging::startup(&host, gpu_upload_supported, desc.map(|d| d.VendorId));
+        Ok(host)
     }
 }
 
@@ -3264,6 +3284,9 @@ pub(crate) struct RecordingList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// With the pool check on (`crate::poolcheck`), the list's uses of the
+    /// alias pool's textures, applied when it is submitted.
+    pool: Mutex<crate::poolcheck::ListEvents>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -8082,6 +8105,7 @@ impl Host {
                 images: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                pool: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
@@ -12296,6 +12320,9 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         drop(images);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if crate::poolcheck::enabled() {
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
@@ -12345,6 +12372,10 @@ impl HostList {
         &self, _resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32, destination: HudWrite,
     ) -> bool {
+        if crate::poolcheck::enabled() {
+            let what = if wanted & WRITE_STATES != 0 { crate::poolcheck::Use::Write } else { crate::poolcheck::Use::Read };
+            self.pool_use(_resource as usize, what, wanted);
+        }
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
@@ -12469,6 +12500,25 @@ impl HostList {
     fn layouts_submitted(&self) {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
+        }
+        if crate::poolcheck::enabled() {
+            crate::poolcheck::submitted(&self.pool.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+
+    /// With the pool check on: a use of title texture `object` (noted if it
+    /// is a member of the alias pool, `crate::poolcheck`), `state` the
+    /// legacy state a command asks (0 for a barrier).
+    pub(crate) fn pool_use(&self, object: usize, what: crate::poolcheck::Use, state: u32) {
+        if !crate::poolcheck::is_member(object) {
+            return;
+        }
+        let kept = self.pool.lock().unwrap_or_else(|e| e.into_inner()).note(object, what, state);
+        // A view read before and after a take or give-up in one list is
+        // asked again (`crate::draw` `Steady::Texture`), so the read after
+        // is seen.
+        if kept && matches!(what, crate::poolcheck::Use::Take | crate::poolcheck::Use::GiveUp) {
+            self.texture_writes.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -12809,6 +12859,9 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if crate::poolcheck::enabled() {
+            self.pool.lock().unwrap_or_else(|e| e.into_inner()).pipeline = Some(name.into());
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -17647,6 +17700,14 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_buffer(pool, size, uav, false)
+    }
+
+    pub(crate) fn write_only_upload_arena(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.mapped_buffer(Pool::Upload, size, false, true)
+    }
+
+    fn mapped_buffer(&self, pool: Pool, size: u64, uav: bool, write_only: bool) -> Option<(ID3D12Resource, *mut u8)> {
         #[derive(Clone, Copy)]
         enum Kind {
             GpuUpload,
@@ -17654,16 +17715,7 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+            if self.gpu_upload_supported {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
@@ -17750,7 +17802,8 @@ impl Host {
                         windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
                     b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
                 }
-                b.Map(0, None, Some(&mut data))
+                let no_reads = D3D12_RANGE::default();
+                b.Map(0, write_only.then_some(&no_reads), Some(&mut data))
             })
         };
         match made {

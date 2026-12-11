@@ -3,7 +3,8 @@
 //!
 //! `Image::run_main` calls [`install`] with the images it ran; nativ64 then calls [`attach`] on
 //! each new thread before its start routine and [`detach`] after it (also after
-//! `_endthreadex`).
+//! `_endthreadex`). A module loaded while the title runs ([`crate::module`]) joins them
+//! ([`add_late`]): threads attached after it get its TLS and its thread notifications.
 
 use crate::teb::{self, Teb};
 use crate::tls::{self, ThreadTls, TlsInfo};
@@ -28,6 +29,42 @@ pub(crate) struct ThreadImages {
 }
 
 static IMAGES: Mutex<Option<Arc<ThreadImages>>> = Mutex::new(None);
+/// Modules loaded after the start (their TLS, if any, and the module), in load order.
+static LATE: Mutex<Vec<(Option<(usize, TlsInfo)>, Module)>> = Mutex::new(Vec::new());
+
+/// A module loaded while the title runs, once its `DllMain(DLL_PROCESS_ATTACH)` returned: the
+/// threads attached after this get its TLS and its thread notifications.
+pub(crate) fn add_late(tls: Option<(usize, TlsInfo)>, module: Module) {
+    LATE.lock().unwrap_or_else(|e| e.into_inner()).push((tls, module));
+}
+
+/// What a thread attached now gets: the installed images (none before `run_main`), the late
+/// modules, and `extra`'s TLS (a module being initialised, without its notifications).
+fn current(extra: Option<&(usize, TlsInfo)>) -> Arc<ThreadImages> {
+    let installed = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
+    if late.is_empty() && extra.is_none() {
+        if let Some(i) = installed {
+            return i;
+        }
+    }
+    let (mut tls_images, mut modules) = match &installed {
+        Some(i) => (
+            i.tls_images.clone(),
+            i.modules
+                .iter()
+                .map(|m| Module { base: m.base, dll_main: m.dll_main, tls: m.tls.clone() })
+                .collect::<Vec<_>>(),
+        ),
+        None => (Vec::new(), Vec::new()),
+    };
+    for (t, m) in late.iter() {
+        tls_images.extend(t.clone());
+        modules.push(Module { base: m.base, dll_main: m.dll_main, tls: m.tls.clone() });
+    }
+    tls_images.extend(extra.cloned());
+    Arc::new(ThreadImages { tls_images, modules })
+}
 
 /// Makes `images` the set new threads attach to, and registers the hooks with nativ64.
 pub(crate) fn install(images: ThreadImages) {
@@ -60,9 +97,11 @@ fn notify(m: &Module, reason: u32) {
 /// Runs on a new thread: TEB, TLS, then each image's thread-attach notification in load order.
 /// Returns an opaque guard for [`detach`], or null when nothing could be set up.
 pub(crate) fn attach() -> *mut c_void {
-    let Some(images) = IMAGES.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-        return std::ptr::null_mut();
-    };
+    attach_with(None)
+}
+
+fn attach_with(extra: Option<&(usize, TlsInfo)>) -> *mut c_void {
+    let images = current(extra);
     crate::fault::setup_thread();
     let Ok((lo, hi)) = crate::image::current_stack() else {
         return std::ptr::null_mut();
@@ -98,4 +137,24 @@ pub(crate) fn detach(guard: *mut c_void) {
         notify(m, DLL_THREAD_DETACH);
     }
     drop(g);
+}
+
+/// Runs `f` on the calling host thread as a title thread: a TEB, static TLS and the thread
+/// notifications for its time, taken back after. Also before `run_main` (a TEB and the modules
+/// loaded so far: a renderer's library loaded at its start). False, without running `f`, when the
+/// thread could not be set up.
+#[cfg(feature = "vkx")]
+pub(crate) fn adopt(f: &mut dyn FnMut()) -> bool {
+    adopt_with(None, f)
+}
+
+/// [`adopt`], with `extra`'s static TLS too (a module whose `DllMain` runs in `f`).
+pub(crate) fn adopt_with(extra: Option<&(usize, TlsInfo)>, f: &mut dyn FnMut()) -> bool {
+    let guard = attach_with(extra);
+    if guard.is_null() {
+        return false;
+    }
+    f();
+    detach(guard);
+    true
 }

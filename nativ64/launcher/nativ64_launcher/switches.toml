@@ -4,6 +4,8 @@
 #   var          the environment variable the title reads
 #   id           the key the launcher stores the choice under (default: var)
 #   group        one of the [[group]] ids below
+#   page         the Settings sub-tab (default: advanced)
+#   section      optional group within that sub-tab
 #   label        the name shown in the window
 #   description  one plain line shown under the name
 #   default      the value of a run started with no choice made ("" = not set)
@@ -16,8 +18,11 @@
 #                driver's shader cache variables (compose.py)
 #   choices      the values offered; aliases are other values that mean the same
 #   free         true: any value may also be typed in; the choices are the list offered
+#   engines      the engines the switch applies to, ["larp"] or ["vkx"] (default: both). The window
+#                shows a switch only under its engines; a run of the other engine does not get its
+#                variable; its saved value stays.
 #
-# A VICTORY_* choice stays in victory-settings.txt. Other choices use settings.json.
+# Choices are stored in settings.json.
 
 [[group]]
 id = "engine"
@@ -43,11 +48,41 @@ label = "Speed experiments"
 id = "diagnostics"
 label = "Diagnostics"
 
+[[page]]
+id = "graphics"
+label = "Graphics"
+
+[[page]]
+id = "display"
+label = "Display"
+
+[[page]]
+id = "controls"
+label = "Controls"
+
+[[page]]
+id = "sound"
+label = "Sound and game"
+
+[[page]]
+id = "profiles"
+label = "Profiles"
+
+[[page]]
+id = "advanced"
+label = "Advanced"
+
+[[page]]
+id = "developer"
+label = "Developer"
+
 [[switch]]
 id = "card"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
 label = "Graphics card"
-description = "Which card runs the title, for the run and the prepare. NVIDIA is the default. Both cards have been used with larp. With AMD the run sees only that card's Vulkan driver. Each card's driver keeps its shader cache in a folder of the title's own, and each card needs its own prepare. The part of the card's name the launcher looks for is set in config.toml (card_nvidia, card_amd)."
+description = "Which graphics card runs the game. Each card needs its own Prepare."
 default = "nvidia"
 apply = "card"
 choices = [
@@ -58,6 +93,7 @@ choices = [
 [[switch]]
 var = "LARP_UPSCALER"
 group = "engine"
+page = "graphics"
 label = "Upscaler"
 description = "Off uses the game's upscaler. DLSS needs an NVIDIA card. FSR 4 (experimental) falls back to FSR 3.1 if its files are missing or it cannot run on your card. Choose FSR 3.1 to use it directly."
 default = "off"
@@ -70,9 +106,11 @@ choices = [
 
 [[switch]]
 var = "LARP_NATIVE_RENDER"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
 label = "Render scale (upscaler off)"
-description = "With Upscaler off, draw at output resolution and keep the game's TAA2 for anti-aliasing. The stock 16:9 scale is two thirds on each axis. Ultrawide already renders at native scale. External upscalers choose their own scale. Restart to change it."
+description = "With Upscaler off, draws at full output resolution. Up to 2560x1440; use DLSS or FSR at 4K. Restart to change it."
 default = ""
 choices = [
   { value = "", label = "Use environment (normally off)" },
@@ -83,6 +121,7 @@ choices = [
 [[switch]]
 var = "LARP_RESOLUTION"
 group = "engine"
+page = "graphics"
 label = "Resolution"
 description = "The game's output size, separate from Window size. A wide choice sets the native SDR mode and keeps a 3840x2160 menu and HUD surface. Restart to change it."
 default = ""
@@ -98,7 +137,10 @@ choices = [
 
 [[switch]]
 var = "LARP_HUD_PLACEMENT"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
+section = "Ultrawide"
 label = "Radar placement"
 description = "Only affects native ultrawide output. Keep the radar within the centered 16:9 area or move it to the screen edge. Screen edge is experimental: a HUD piece can come out stretched for a frame."
 experiment = true
@@ -111,7 +153,10 @@ choices = [
 
 [[switch]]
 var = "LARP_HUD_SCALE"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
+section = "Ultrawide"
 label = "Radar scale"
 description = "Only affects native ultrawide output. Change the radar size relative to its bottom left corner. Normal size is 100%."
 experiment = true
@@ -126,8 +171,9 @@ choices = [
 [[switch]]
 var = "LARP_FRAME_RATE"
 group = "engine"
+page = "graphics"
 label = "Frame-rate cap"
-description = "Limits how many frames the game draws per second. The game defaults to 30. The play profiles use 60. The 120 and 240 fps caps also shorten the game clock's smallest step. Neither has been tried."
+description = "The most frames the game draws per second. The game's own cap is 30."
 default = ""
 choices = [
   { value = "", label = "Game default (30)" },
@@ -141,6 +187,7 @@ choices = [
 [[switch]]
 var = "LARP_UPSCALER_SCALE"
 group = "engine"
+page = "graphics"
 label = "Upscaler render scale"
 description = "With DLSS or FSR, this sets the fraction of each output dimension to render. Choose a mode or type a number from 0.33 to 1. Larp rounds each dimension to its 16-pixel grid."
 default = ""
@@ -157,7 +204,9 @@ choices = [
 
 [[switch]]
 var = "LARP_SHARPENING"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
 label = "Upscaler sharpening"
 description = "With DLSS or FSR 3.1, choose a sharpening strength from 0 to 1. Zero turns sharpening off. Leave sharpening off for FSR 4 (experimental)."
 default = ""
@@ -180,6 +229,8 @@ choices = [
 [[switch]]
 var = "LARP_DLSS_PRESET"
 group = "engine"
+page = "graphics"
+section = "DLSS options"
 label = "DLSS model preset"
 description = "DLSS only. Larp asks for M by default. Choose NGX default to let the driver pick the model."
 default = ""
@@ -205,7 +256,10 @@ choices = [
 
 [[switch]]
 var = "LARP_DLSS_JITTER"
+engines = ["larp"]
 group = "engine"
+page = "developer"
+section = "Engine"
 label = "DLSS jitter"
 description = "DLSS only. Use the sampling offsets from the game or reverse their sign before DLSS reconstructs the picture."
 default = ""
@@ -218,6 +272,8 @@ choices = [
 [[switch]]
 var = "LARP_DLSS_PATH"
 group = "engine"
+page = "graphics"
+section = "DLSS options"
 label = "DLSS model search path"
 description = "DLSS only. Type the folders NGX should search for models, separated by colons. Default uses the system model folders."
 default = ""
@@ -228,7 +284,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FSR_AUTO_EXPOSURE"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
+section = "FSR options"
 label = "FSR automatic exposure"
 description = "FSR only. Follow the game's automatic exposure setting or turn it off."
 default = ""
@@ -240,7 +299,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FSR_PRE_EXPOSURE"
+engines = ["larp"]
 group = "engine"
+page = "developer"
+section = "Engine"
 label = "FSR pre-exposure"
 description = "FSR only. Override the game's pre-exposure value for each frame. Choose a value or type a positive number."
 default = ""
@@ -253,8 +315,26 @@ choices = [
 ]
 
 [[switch]]
-var = "LARP_DLSS_VK_TRACE"
+var = "LARP_UPLOAD_REBAR"
+engines = ["larp"]
 group = "engine"
+page = "advanced"
+section = "Memory"
+label = "Fast upload memory (ReBAR)"
+description = "Experimental. Uses up to 32 MB of video memory. It was slower in our game-free test; leave it off unless you're testing."
+default = ""
+choices = [
+  { value = "", label = "Off (default)" },
+  { value = "auto", label = "Auto (NVIDIA with spare video memory)" },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "LARP_DLSS_VK_TRACE"
+engines = ["larp"]
+group = "engine"
+page = "advanced"
+section = "Diagnostics"
 label = "Upscaler Vulkan log"
 description = "With DLSS or FSR, write Vulkan resource and command details to the run log. With DLSS this also enables the NGX log."
 default = ""
@@ -266,7 +346,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FRAME_GENERATOR"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
+section = "Frame generation"
 label = "Frame generator"
 description = "With DLSS or FSR upscaling, MVFG uses the game's motion vectors to generate extra frames. Choose MVFG and a frame multiplier to enable it. This is separate from NVIDIA Smooth Motion."
 default = ""
@@ -278,7 +361,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FRAME_GENERATION"
+engines = ["larp"]
 group = "engine"
+page = "graphics"
+section = "Frame generation"
 label = "Frame multiplier"
 description = "With DLSS or FSR upscaling and MVFG selected, 2x adds one frame per game frame and 6x adds five. The game itself runs at the same rate."
 default = ""
@@ -294,7 +380,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FG_HUDLESS"
+engines = ["larp"]
 group = "engine"
+page = "developer"
+section = "Engine"
 label = "Frame generator HUD capture"
 description = "While frame generation runs with DLSS or FSR upscaling, larp can copy the picture before the HUD is drawn. Turn this off to skip that copy. MVFG does not use it to remove the HUD."
 default = ""
@@ -306,7 +395,10 @@ choices = [
 
 [[switch]]
 var = "LARP_FG_PACE_MADE"
+engines = ["larp"]
 group = "engine"
+page = "developer"
+section = "Engine"
 label = "Generated frame timing"
 description = "With DLSS or FSR upscaling and MVFG active, choose when larp starts spacing out the frames it shows."
 default = ""
@@ -318,7 +410,10 @@ choices = [
 
 [[switch]]
 var = "LARP_MVFG_OFF"
+engines = ["larp"]
 group = "engine"
+page = "developer"
+section = "Engine"
 label = "MVFG rule overrides"
 description = "With DLSS or FSR upscaling and MVFG active, disable individual interpolation rules or flip motion vectors. Pick one flag or type several names separated by commas."
 default = ""
@@ -337,6 +432,7 @@ choices = [
 [[switch]]
 var = "NATIV64_WINDOW"
 group = "window"
+page = "display"
 label = "Window"
 description = "How the title window opens. Windowed opens a floating window smaller than the screen. On a 3440x1440 screen the automatic size is 1920x1080. You can still maximize it."
 default = ""
@@ -352,9 +448,11 @@ choices = [
 
 [[switch]]
 var = "NATIV64_OUTPUT"
+engines = ["larp", "vkx"]
 group = "window"
+page = "display"
 label = "Screen"
-description = "The screen the title opens on, by its connector name, for example HDMI-A-3. kscreen-doctor -o lists the names. Type the name in the box. A named screen means full screen on it, whatever Window says."
+description = "Full screen on this screen. Type its connector name, such as HDMI-A-1 (kscreen-doctor -o lists them)."
 default = ""
 free = true
 choices = [
@@ -364,8 +462,9 @@ choices = [
 [[switch]]
 var = "NATIV64_WINDOW_SIZE"
 group = "window"
+page = "display"
 label = "Window size"
-description = "A size of your own for the game's window. Type it in the box as WIDTHxHEIGHT, for example 1920x1080. The window then opens floating at that size, whatever Window says. A size larger than the screen's work area becomes the largest 16:9 size that fits. At 1920x1080 the game's 3840x2160 picture is shown at exactly half size. A named Screen still means full screen on it."
+description = "Opens the window floating at this size. Type it as WIDTHxHEIGHT, for example 1920x1080."
 default = ""
 free = true
 choices = [
@@ -373,10 +472,56 @@ choices = [
 ]
 
 [[switch]]
-var = "NATIV64_WINDOW_TOLD"
+var = "NATIV64_VKX_HUD"
+engines = ["vkx"]
 group = "window"
+page = "display"
+label = "Performance overlay"
+description = "vkx's statistics drawn over the game: the frame rate, frame timing, or everything (card memory, draw calls, shaders). F9 in the game steps through Off, FPS, Frame timing and Full. This picks the one a run starts with."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "fps", label = "FPS" },
+  { value = "frame", label = "Frame timing" },
+  { value = "full", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HUD_CORNER"
+engines = ["vkx"]
+group = "window"
+page = "display"
+label = "Overlay corner"
+description = "The corner of the picture the performance overlay and the shader-building line sit in."
+default = "top-left"
+choices = [
+  { value = "top-left", label = "Top left" },
+  { value = "top-right", label = "Top right" },
+  { value = "bottom-left", label = "Bottom left" },
+  { value = "bottom-right", label = "Bottom right" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BUILD_NOTICE"
+engines = ["vkx"]
+group = "window"
+page = "display"
+label = "Shader building line"
+description = "Shows how many shaders vkx is building, even with the overlay off."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_WINDOW_TOLD"
+engines = ["larp"]
+group = "window"
+page = "developer"
+section = "Window"
 label = "Window size told to the game"
-description = "Whether the game hears what size its window has on your screen. A maximized window on a 3440x1440 screen is 3440x1412, which is not the 16:9 the game draws. With Not set the game keeps the size it made its window at (3840x2160), as on the console, and the picture is fitted into the window as before. In two runs of 2026-11-30 the picture was the same whichever size the game was told."
+description = "Tells the game its window's real size. Not set keeps the console's 3840x2160."
 default = ""
 experiment = true
 choices = [
@@ -387,8 +532,10 @@ choices = [
 [[switch]]
 var = "NVPRESENT_ENABLE_SMOOTH_MOTION"
 group = "window"
+page = "graphics"
+section = "Frame generation"
 label = "Frame generation (NVIDIA Smooth Motion)"
-description = "The NVIDIA driver puts one made-up frame between every two the game draws, so the screen gets twice the frames. The game itself runs no faster and input feels the same. RTX 40 series and newer. From a low frame rate the made-up frames smear on fast motion. This driver setting does not use the frame generator in the Engine group. The driver's log of a run of 2026-11-30 says it is on for the title; if nothing changes, add NVPRESENT_LOG_LEVEL=4 and NVPRESENT_LOG_FILE=<a file> to the extra line and that file says why."
+description = "The NVIDIA driver adds a generated frame between every two the game draws. RTX 40 series and newer."
 default = ""
 choices = [
   { value = "", label = "Off" },
@@ -396,8 +543,11 @@ choices = [
 ]
 
 [[switch]]
-var = "NATIV64_VICTORY_ALIAS_SPLIT"
+var = "NATIV64_ALIAS_SPLIT"
+engines = ["larp"]
 group = "speed"
+page = "developer"
+section = "Speed"
 label = "Split write watch"
 description = "Pages seen at two or more addresses are watched through a second userfaultfd instead of asking every view."
 default = ""
@@ -408,8 +558,11 @@ choices = [
 ]
 
 [[switch]]
-var = "NATIV64_VICTORY_REMAP_CREDIT"
+var = "NATIV64_REMAP_CREDIT"
+engines = ["larp"]
 group = "speed"
+page = "developer"
+section = "Speed"
 label = "Credit shared views on remap"
 description = "When a shared view changes, its pages count as written at the other views too. Off: the old behaviour."
 default = ""
@@ -420,8 +573,11 @@ choices = [
 ]
 
 [[switch]]
-var = "NATIV64_VICTORY_FAILED_ASK"
+var = "NATIV64_FAILED_ASK"
+engines = ["larp"]
 group = "speed"
+page = "developer"
+section = "Speed"
 label = "Failed write-watch question"
 description = "A question about watched memory that fails is answered as written. Refuse: the old behaviour."
 default = ""
@@ -433,9 +589,12 @@ choices = [
 
 [[switch]]
 var = "VKD3D_PREFIX"
+engines = ["larp"]
 group = "speed"
+page = "developer"
+section = "Engine"
 label = "vkd3d-proton build"
-description = "Which local vkd3d-proton build the larp base loads (LD_PRELOAD). Picks a folder, not passed to the title. prefix-player is prefix-diag2 built without trace logging or assertions, for play; the diagnostics profiles pick prefix-diag2. prefix-bigheap is prefix-diag2 whose older descriptor path takes 2^22 views. The larp base asks for 1,000,000 views, which the stock builds serve. The v32 builds carry the same patches on vkd3d-proton 3.2 (16ff748b, 2026-12-04) and are built by nativ64-amd-target's scripts/build-vkd3d-prefix.sh."
+description = "Which local vkd3d-proton build larp loads."
 default = "prefix-player"
 experiment = true
 apply = "vkd3d-prefix"
@@ -451,8 +610,10 @@ choices = [
 [[switch]]
 var = "NATIV64_CONSOLE_MODE"
 group = "console"
+page = "developer"
+section = "Console"
 label = "Console"
-description = "The console the title is told it runs on. It sets the device type, the title's memory and the renderer's model together. Series S gets less memory and can pick the title's FidelityFX path instead of TAA2. Series S crashed in its one run here (run 28: a divide by zero in the title as it made its 1280x720 targets, 34 seconds in). The same crash at the same place is reported on Windows with this profile and is not fixed there, so it is the title's own."
+description = "The console the game thinks it runs on. Series S crashes in the game's own code."
 default = ""
 choices = [
   { value = "", label = "Series X (as before)" },
@@ -463,6 +624,8 @@ choices = [
 [[switch]]
 var = "NATIV64_PAD"
 group = "console"
+page = "controls"
+section = "Controller"
 label = "Gamepad"
 description = "Whether the gamepad is read. Turn it off when a controller reports a stick pushed while nobody touches it and the character walks by itself. Keyboard and mouse still play."
 default = ""
@@ -476,6 +639,8 @@ choices = [
 [[switch]]
 var = "NATIV64_PAD_PREFERRED"
 group = "console"
+page = "controls"
+section = "Controller"
 label = "Controller for Play"
 description = "Detect connected controllers, then choose one. Automatic uses the first matching pad."
 default = ""
@@ -485,7 +650,10 @@ choices = [{ value = "", label = "Automatic" }]
 
 [[switch]]
 var = "LARP_MNK"
+engines = ["larp"]
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Direct mouse camera"
 description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F10 releases the pointer. Restart to change modes."
 default = ""
@@ -496,7 +664,10 @@ choices = [
 
 [[switch]]
 var = "LARP_PROMPTS"
+engines = ["larp"]
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Button prompts"
 description = "Keyboard shows keys for pad buttons using the active bindings at startup. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
 default = ""
@@ -508,8 +679,10 @@ choices = [
 [[switch]]
 var = "NATIV64_CONTROLS"
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Keyboard map"
-description = "Which keys press which pad buttons. Classic is the map used so far. PC is the larp fork's map: Shift sprint, Space jump, R reload, F vehicle, E interact, Tab weapon wheel, Q cover, Ctrl crouch, Z and X the triggers, I J K L the camera, 1 to 4 the d-pad. With the mouse captured its side buttons are LB and RB and the wheel taps the d-pad left and right. A bindings file also turns it on."
+description = "Which keys press which pad buttons. PC uses the usual PC keys (Shift sprint, Space jump, F vehicle)."
 default = ""
 choices = [
   { value = "", label = "Classic" },
@@ -519,8 +692,10 @@ choices = [
 [[switch]]
 var = "NATIV64_CONTROLS_INI"
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Keyboard bindings file"
-description = "A controls.ini in larp's format that rebinds the PC map (jump = SPACE, aim_key = Z, sensitivity = 1, invert_y = 0, wheel_invert = 0). A file turns the PC map on. With Direct mouse camera, set Sprint to a key and SprintMode to Click, HoldLs, TapA or HoldA."
+description = "A controls.ini that rebinds the PC keyboard map. Setting one turns the PC map on."
 default = ""
 free = true
 choices = [
@@ -530,6 +705,8 @@ choices = [
 [[switch]]
 var = "NATIV64_MOUSE_DEADZONE"
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Mouse look deadzone lift"
 description = "Lifts slow mouse motion over the stick deadzone of the game, so a slow sweep still turns the camera. 0.24 is the game's deadzone, as larp uses it. The camera stops 40 ms after the mouse does."
 default = ""
@@ -541,6 +718,8 @@ choices = [
 [[switch]]
 var = "NATIV64_MOUSE_INVERT_Y"
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Mouse look upside down"
 description = "Moving the mouse up looks down."
 default = ""
@@ -552,6 +731,8 @@ choices = [
 [[switch]]
 var = "NATIV64_WHEEL_INVERT"
 group = "console"
+page = "controls"
+section = "Keyboard and mouse"
 label = "Mouse wheel turned around"
 description = "With the PC map: the wheel away from you taps d-pad right instead of left."
 default = ""
@@ -562,9 +743,11 @@ choices = [
 
 [[switch]]
 var = "NATIV64_CHEATS"
+engines = ["larp"]
 group = "gameplay"
+page = "sound"
 label = "Cheats"
-description = "Adds a Cheats page to the larp base's F10 menu. The page runs the game's own cheats and helpers, once per pick: restore health, wanted level up or down, the next weather, the clock forward, five vehicles, and +$10,000 or +$1,000,000. The menu never marks the save as cheated, but the money rows put real cash in the player's inventory, and a save keeps it. Off: no Cheats page, and the game's code is left as it is."
+description = "Adds a Cheats page to the F10 menu. Money from it stays in your save."
 default = ""
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
@@ -573,7 +756,9 @@ choices = [
 
 [[switch]]
 var = "NATIV64_SPEEDOMETER"
+engines = ["larp"]
 group = "gameplay"
+page = "sound"
 label = "Vehicle speed"
 description = "Show speed in larp's F9 panel with Cheats on. A dash means no checked reading for the current vehicle."
 default = ""
@@ -586,6 +771,8 @@ choices = [
 [[switch]]
 var = "NATIV64_RUMBLE"
 group = "console"
+page = "controls"
+section = "Controller"
 label = "Gamepad rumble"
 description = "Send rumble to the selected controller. SDL drives pads it opens. Linux joystick and event input use kernel force feedback."
 default = ""
@@ -597,6 +784,8 @@ choices = [
 [[switch]]
 var = "NATIV64_DS_LIGHTBAR"
 group = "console"
+page = "controls"
+section = "Controller"
 label = "DualSense light bar"
 description = "A colour for a DualSense's light bar, as RRGGBB or a name. Type a colour in the box. Needs write access to the pad's hidraw node, which Steam's udev rules give."
 default = ""
@@ -615,8 +804,9 @@ choices = [
 [[switch]]
 var = "NATIV64_DSP"
 group = "console"
-label = "Sound through the console's DSP (TVs, phone calls, radios in the world, reverb)"
-description = "The game sends some sound through the console's sound processor and mixes what comes back. On: those calls are answered as the console answers them and the sound is computed. Off: the calls do nothing, as before 2026-11-29, and that sound is missing. Turn it off if sound or the game misbehaves since that date. The log lines that start with 'nativ64: audio: dsp:' say what the game asked for."
+page = "sound"
+label = "DSP sound (TVs, phone calls, radios, reverb)"
+description = "Plays the sound the game sends through the console's sound processor. Off mutes it."
 default = ""
 experiment = true
 choices = [
@@ -625,10 +815,12 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_DSP_CONVOLVE"
+var = "LARP_DSP_CONVOLVE"
 group = "console"
+page = "developer"
+section = "Console"
 label = "DSP sound computed"
-description = "Only with the switch above on. On: the sound sent through the DSP is computed. Off: the calls are still answered as the console answers them, but with silence. It separates a fault of the calls from a fault of the computed sound."
+description = "Off answers the DSP calls with silence, to tell a call fault from a sound fault."
 default = ""
 experiment = true
 choices = [
@@ -637,10 +829,11 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_DSP_GAIN"
+var = "LARP_DSP_GAIN"
 group = "console"
+page = "sound"
 label = "DSP sound level"
-description = "How loud the sound computed by the DSP is next to the rest. The console's own level is not known; 2 sounded right to the people who wrote the computation. Lower it if TVs, phone calls or reverb are too loud, raise it if they are too quiet."
+description = "Volume of the DSP sound next to the rest."
 default = ""
 experiment = true
 choices = [
@@ -654,7 +847,10 @@ choices = [
 
 [[switch]]
 id = "captures"
+engines = ["larp"]
 group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
 label = "Frame captures"
 description = "Saves PNG frames into the run's frames folder: every 64th world frame and frames 150, 300, 600, 1200."
 default = "off"
@@ -665,8 +861,11 @@ choices = [
 ]
 
 [[switch]]
-var = "VICTORY_REFRESH_CHECK"
+var = "NATIV64_REFRESH_CHECK"
+engines = ["larp"]
 group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
 label = "Refresh check"
 description = "Keeps extra write-watch history for each memory page to help diagnose stale GPU data."
 default = "0"
@@ -676,21 +875,40 @@ choices = [
 ]
 
 [[switch]]
-var = "VKD3D_CONFIG"
+var = "LARP_POOL_CHECK"
+engines = ["larp"]
 group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Pool check"
+description = "Logs when the game reads a shared render target that nothing wrote this frame, or that another target on the same memory overwrote. Meant for the smear at 4K native render. Costs CPU time while on."
+default = ""
+choices = [
+  { value = "1", label = "On" },
+  { value = "", label = "Off", aliases = ["0"] },
+]
+
+[[switch]]
+var = "VKD3D_CONFIG"
+engines = ["larp"]
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
 label = "vkd3d-proton diagnostics"
-description = "Choose standard logging, add command-list breadcrumbs, or use the older descriptor path."
+description = "Choose standard logging or add command-list breadcrumbs. The older descriptor path is the default even when diagnostics are off."
 default = ""
 choices = [
   { value = "fault", label = "Standard" },
   { value = "fault,breadcrumbs", label = "Command-list breadcrumbs" },
-  { value = "fault,no_descriptor_heap", label = "Older descriptor path" },
+  { value = "fault,no_descriptor_heap", label = "Standard, force older descriptor path" },
   { value = "", label = "Off" },
 ]
 
 [[switch]]
 id = "hang-watch"
 group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
 label = "Hang watcher"
 description = "After 20 seconds without progress in the log, writes every thread's stack to the run folder, twice at most."
 default = "off"
@@ -700,12 +918,30 @@ choices = [
   { value = "off", label = "Off" },
 ]
 
+[[switch]]
+var = "NATIV64_VKD3D_DESCRIPTOR_HEAP"
+engines = ["larp"]
+group = "diagnostics"
+page = "developer"
+section = "Diagnostics"
+label = "Allow Vulkan descriptor heap"
+description = "Let vkd3d-proton choose the descriptor path for this experiment. An explicit no_descriptor_heap flag still takes precedence."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "Off" },
+  { value = "1", label = "On" },
+]
+
 # Settings named by the review of upstream's pull requests (2026-11-28). All default to what
 # the renderer does when the variable is not set.
 
 [[switch]]
 var = "VKD3D_DISABLE_EXTENSIONS"
+engines = ["larp"]
 group = "diagnostics"
+page = "developer"
+section = "Diagnostics"
 label = "vkd3d-proton without NVIDIA raw access chains"
 description = "Disable NVIDIA raw access chains in shaders. Pipelines are rebuilt on the next run."
 default = ""
@@ -717,7 +953,10 @@ choices = [
 
 [[switch]]
 var = "NATIV64_XMEM_OWN_LARGE"
+engines = ["larp"]
 group = "speed"
+page = "developer"
+section = "Speed"
 label = "Large game allocations watched"
 description = "Allocations of 1 MiB or more are watched for writes, so the renderer copies only what changed. Before, it copied them whole at each refresh. Off is the old behaviour."
 default = ""
@@ -730,8 +969,10 @@ choices = [
 [[switch]]
 var = "NATIV64_APU_MAP_ONE_ARG"
 group = "console"
+page = "developer"
+section = "Console"
 label = "Sound: XMA voices (music and most effects)"
-description = "The game asks the sound hardware for the device address of its buffers. Ours answered that call wrongly and the game then played no XMA voice at all. On: the call takes its one argument and returns the address. In a run of 2026-11-30 up to 26 XMA voices played, with no bad frame and no gap, where there were none before."
+description = "Fixes the address call that the game's music and most sound effects need."
 default = ""
 experiment = true
 choices = [
@@ -742,8 +983,10 @@ choices = [
 [[switch]]
 var = "NATIV64_XAPU_WORKER"
 group = "console"
+page = "developer"
+section = "Console"
 label = "Sound: Opus decoding on its own thread"
-description = "The game hands Opus packets over for decoding and collects the results later. Off: ours decodes inside that call, on the game's thread. On: the call only queues and a thread of ours decodes, as on the console. Longest wait for a result in a run of 2026-11-30: 4.2 ms."
+description = "Decodes Opus sound on a thread of its own, as the console does."
 default = ""
 experiment = true
 choices = [
@@ -754,6 +997,7 @@ choices = [
 [[switch]]
 var = "NATIV64_THREAD_AFFINITY"
 group = "console"
+page = "sound"
 label = "Apply the title's thread affinity"
 description = "Off by default because pinning threads hurt performance for some players. Off lets Linux choose the CPUs; the title can still read back the masks it requested. On pins threads to those CPUs."
 default = ""
@@ -763,13 +1007,658 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_CPU_LIMIT"
+group = "console"
+page = "sound"
+label = "Processors the game sees"
+description = "How many processors the game is told about, from 1 to 31. Default: all but one."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Automatic (all but one)", aliases = ["auto"] },
+  { value = "8", label = "8" },
+  { value = "12", label = "12" },
+  { value = "16", label = "16" },
+  { value = "20", label = "20" },
+  { value = "24", label = "24" },
+  { value = "31", label = "31 (most)" },
+]
+
+[[switch]]
+var = "NATIV64_FRAMERATE_FIXES"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Frame-rate fixes"
+description = "Fixes for things that run too fast or too short above 30 fps: swimming, ropes, the game timer, loading deadlines and step floors. Off: the game's code as shipped."
+default = ""
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_WATER_STEP"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Water steps at 30 Hz"
+description = "Above 30 fps, steps the water at the game's 30 Hz so waves keep their speed. Turn it off if water freezes."
+default = ""
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_GI_CADENCE"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "GI probe budgets follow frame time"
+description = "Above 36 fps the global illumination probes refresh by real time instead of per frame, which saves GPU time at 60 fps and more. At 36 fps or less the game's own budgets stay."
+default = ""
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_FENCE_WAIT"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Render thread wakes on GPU signal"
+description = "The render thread's wait for the GPU wakes as soon as the GPU signals, instead of yielding or sleeping a whole millisecond."
+default = ""
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_CLWB"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Per-frame cache flush"
+description = "The console flushes CPU cache lines to memory every frame. A PC does not need it. Skip saves the time; Time keeps it and logs what it costs."
+default = ""
+choices = [
+  { value = "", label = "Skip", aliases = ["skip"] },
+  { value = "keep", label = "Keep" },
+  { value = "time", label = "Keep and time it" },
+]
+
+[[switch]]
+var = "NATIV64_TITLE_FIXES"
+engines = ["larp"]
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Game bug fixes"
+description = "17 fixes for bugs the console version also has: animals, AI stalls, weather, GPS and turrets. The play profiles turn them on."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
 var = "NATIV64_THREAD_PRIORITY"
 group = "console"
+page = "developer"
+section = "Console"
 label = "Thread priorities the game asks for"
-description = "The game gives its threads Windows priorities. Off: they are ignored and every thread runs alike. On: they become nice values as far as the system lets this user go, and the sound output thread gets a real-time priority if allowed. In a run of 2026-11-30 nine threads were raised and none refused."
+description = "Gives the game's threads the priorities it asks for."
 default = ""
 experiment = true
 choices = [
   { value = "", label = "Off", aliases = ["0"] },
   { value = "1", label = "On" },
+]
+
+[[switch]]
+id = "owner-durables"
+group = "gameplay"
+page = "advanced"
+section = "Add-ons"
+label = "Offline add-ons"
+description = "Shown once owned-addons.txt exists in the launcher's config folder. Owned add-ons (the default) reads comma-separated store IDs from it. Base game only shows what other players see."
+apply = "local-file"
+default = "owned"
+choices = [{value = "owned", label = "Owned add-ons"}, {value = "base", label = "Base game only"}]
+
+[[switch]]
+var = "NATIV64_VKX_HDR"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "HDR"
+description = "Auto uses HDR when the screen has it turned on in the system settings."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PRESET"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Graphics preset"
+description = "The game's graphics preset under vkx. Medium is the game's own and changes nothing."
+default = "medium"
+choices = [
+  { value = "medium", label = "Medium (the game's)" },
+  { value = "low", label = "Low" },
+  { value = "series_s", label = "Series S" },
+  { value = "high", label = "High" },
+  { value = "very_high", label = "Very high" },
+  { value = "ultra", label = "Ultra" },
+  { value = "ps5_pro", label = "PS5 Pro" },
+  { value = "safe_mode", label = "Safe mode" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_FG"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "DLSS frame generation"
+description = "DLSS frame generation under vkx. 2x adds one frame for each game frame, 6x adds five."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "2x", label = "2x" },
+  { value = "3x", label = "3x" },
+  { value = "4x", label = "4x" },
+  { value = "5x", label = "5x" },
+  { value = "6x", label = "6x" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_RR"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "DLSS ray reconstruction"
+description = "Lets DLSS denoise the game's ray-traced lighting. Needs Upscaler set to DLSS."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_RR_PRETRANSP"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "DLSS sees smoke and glass separately"
+description = "Gives DLSS the picture from before smoke, dust and glass are drawn, so it treats them apart. Needs Upscaler set to DLSS."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_NR"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "DLSS neural rendering"
+description = "DLSS 5 neural rendering under vkx. It needs the file below."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_NR_DLL"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Neural rendering file"
+description = "The DLSS 5 file nvngx_dlssnr.dll, from a game you own. Not set: the runner finds it."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Not set" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHADERS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Shaders"
+description = "Custom uses the pre-built shaders, Translated has vkx translate every shader itself. Or type a folder's full path."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Custom" },
+  { value = "off", label = "Translated" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FOV"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Field of view"
+description = "The camera's vertical field of view in degrees, from 30 to 120. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "Game's" },
+{ value = "60", label = "60" },
+{ value = "70", label = "70" },
+{ value = "75", label = "75" },
+{ value = "80", label = "80" },
+{ value = "90", label = "90" },
+{ value = "100", label = "100" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FOV_SCALE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Field of view scale"
+description = "Widens or narrows the game's own field of view, from 50% to 180%. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "100% (game's)" },
+{ value = "90", label = "90%" },
+{ value = "110", label = "110%" },
+{ value = "115", label = "115%" },
+{ value = "125", label = "125%" },
+{ value = "150", label = "150%" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_GI_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Global illumination"
+description = "Global illumination on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHADOW_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Shadows"
+description = "Shadows on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_RT_SHADOWS"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Ray-traced shadows"
+description = "Ray-traced shadows on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REFLECTION_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Reflections"
+description = "Reflections on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HAIR_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Hair"
+description = "Hair on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TESSELLATION"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Tessellation"
+description = "Tessellation on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_VOLUMETRICS_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Volumetric lighting"
+description = "Volumetric lighting on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BVH_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Ray-tracing detail"
+description = "Ray-tracing detail on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TEXTURE_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Texture streaming"
+description = "Texture streaming on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TERRAIN_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Terrain"
+description = "Terrain on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TREE_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Trees"
+description = "Trees on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_GRASS_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Grass"
+description = "Grass on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_WATER_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Water"
+description = "Water on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PARTICLE_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Particles"
+description = "Particles on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_POPULATION_DENSITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Population density"
+description = "Population density on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_AI_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Pedestrian and driver AI"
+description = "Pedestrian and driver AI on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PHYSICS_QUALITY"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Physics"
+description = "Physics on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_MOTION_BLUR"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Motion blur"
+description = "The game's motion blur, on top of the graphics preset."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHARPEN"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Sharpening"
+description = "The game's own sharpening pass, on top of the graphics preset. DLSS has no sharpening of its own."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_LOD_SCALE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Level of detail"
+description = "How far away objects keep their detail, from 25% to 300%. Higher costs more. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "75", label = "75%" },
+{ value = "100", label = "100%" },
+{ value = "125", label = "125%" },
+{ value = "150", label = "150%" },
+{ value = "200", label = "200%" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CHECKING"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "GPU memory checking"
+description = "Turns on vkx's GPU memory write guards and extra checks. Runs are slow with it."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CAPTURE"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "Frame capture (F7)"
+description = "F7 records the draws under the centre of the screen to a folder the log names. Needs a native render scale."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
 ]

@@ -24,24 +24,24 @@ from nativ64_launcher.runs import Runner  # noqa: E402
 FAKE = r'''#!{python}
 import os, signal, sys, time
 mode = os.environ.get("FAKE_MODE", "exit")
-print("2026-01-01T10:00:00.000001Z  INFO nativ64_victory: fake start", flush=True)
+print("2026-01-01T10:00:00.000001Z  INFO nativ64_larp: fake start", flush=True)
 for v in ("FAKE_SHOW", ):
     if os.environ.get(v):
         print("env " + os.environ[v] + "=" + os.environ.get(os.environ[v], "<unset>"), flush=True)
 for i in range(3):
-    print(f"2026-01-01T10:00:0{{i+1}}.000001Z  INFO victory_gpu::host: 30.0 fps, 33.3 ms/frame (x), 12 draws/frame, y", flush=True)
+    print(f"2026-01-01T10:00:0{{i+1}}.000001Z  INFO larp_gpu::host: 30.0 fps, 33.3 ms/frame (x), 12 draws/frame, y", flush=True)
 if mode == "hang":
-    print("2026-01-01T10:00:05.000001Z  INFO victory_gpu: decoration bake 1", flush=True)
+    print("2026-01-01T10:00:05.000001Z  INFO larp_gpu: decoration bake 1", flush=True)
     while True:
         time.sleep(0.05)
 for i in range(4):
-    print(f"2026-01-01T10:01:0{{i}}.000001Z  INFO victory_gpu::host: {{9.0 + i}} fps, 100.0 ms/frame (x), 4000 draws/frame, y", flush=True)
+    print(f"2026-01-01T10:01:0{{i}}.000001Z  INFO larp_gpu::host: {{9.0 + i}} fps, 100.0 ms/frame (x), 4000 draws/frame, y", flush=True)
 print("nativ64: XGameSave saved SARC0001 (2 blobs, 100 bytes, 100 new)", flush=True)
 if mode == "hold":
     n = 0
     while True:
         n += 1
-        print(f"2026-01-01T10:02:00.000001Z  INFO victory_gpu::host: 12.5 fps, 80.0 ms/frame (x), 3000 draws/frame, n {{n}}", flush=True)
+        print(f"2026-01-01T10:02:00.000001Z  INFO larp_gpu::host: 12.5 fps, 80.0 ms/frame (x), 3000 draws/frame, n {{n}}", flush=True)
         time.sleep(0.05)
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
 '''
@@ -60,7 +60,7 @@ class TempHome(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir()
         self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-        self.paths = paths_mod.load(self.env)
+        self.paths = paths_mod.load(self.env, drm=self.root / "drm", pci_ids=self.root / "pci.ids")
         self.started: list[int] = []
         self.runners: list[Runner] = []
 
@@ -81,11 +81,16 @@ class TempHome(unittest.TestCase):
         self.env.update({"XDG_STATE_HOME": str(self.root / "state"), "XDG_DATA_HOME": str(self.root / "data"),
                          "XDG_CONFIG_HOME": str(self.root / "config")})
         self.enterContext(patch.dict(os.environ, self.env))
-        self.paths = paths_mod.load(self.env)
+        self.paths = paths_mod.load(self.env, drm=self.root / "drm", pci_ids=self.root / "pci.ids")
 
-    def fake_game(self) -> Path:
+    def fake_game(self, installed: bool = False) -> Path:
         game = self.root / "game"
         game.mkdir(exist_ok=True)
+        if installed:
+            # What the launcher checks before Play: a config that names a readable executable.
+            (game / "MicrosoftGame.config").write_text(
+                '<Game><ExecutableList><Executable Name="game.exe"/></ExecutableList></Game>')
+            (game / "game.exe").write_bytes(b"MZ")
         self.paths.game = game
         return game
 
@@ -112,7 +117,9 @@ class TempHome(unittest.TestCase):
         p.chmod(0o755)
         return [str(p)], name
 
-    def core(self, mode_env: dict | None = None, **runner_kw) -> tuple[Core, str]:
+    def core(self, mode_env: dict | None = None, engine: str | None = "larp", **runner_kw) -> tuple[Core, str]:
+        """A Core with a fake game and runner. `engine`: the engine saved as chosen (larp, so the larp tests do not
+        follow the default and the computer's cards); None leaves none chosen."""
         self.fake_game()
         self.fake_larp_binary()
         command, name = self.fake_command()
@@ -120,7 +127,10 @@ class TempHome(unittest.TestCase):
                         **runner_kw)
         self.runners.append(runner)
         # (A prepare of a name of its own: a real prepare on this computer is not the test's.)
-        return Core(self.paths, runner=runner, preparer=Preparer(self.paths, process_name="fkp-" + name[6:])), name
+        core = Core(self.paths, runner=runner, preparer=Preparer(self.paths, process_name="fkp-" + name[6:]))
+        if engine:
+            core.store.set_engine(engine)
+        return core, name
 
 
 def close_window(window) -> None:

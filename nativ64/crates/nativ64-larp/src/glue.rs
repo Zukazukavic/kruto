@@ -63,8 +63,7 @@
 //!   (its mapping gap, write guards, the write-combined heap's commits); whatever they decline
 //!   goes to nativ64's, which dispatches guest faults to the title's SEH and reports the rest.
 //!
-//! The write-watch switches are the victory base's names, read by the modules this crate
-//! shares with it: `NATIV64_VICTORY_DECOMMIT`, `_TOUCH_VIEWS`, `_KEEP_MARKS`, `_TOUCH_KEEP`,
+//! The write-watch switches include `NATIV64_DECOMMIT`, `_TOUCH_VIEWS`, `_KEEP_MARKS`, `_TOUCH_KEEP`,
 //! `_ALIAS_WATCH`, `_ALIAS_SPLIT`, `_FAILED_ASK`.
 
 use std::any::Any;
@@ -179,7 +178,7 @@ pub fn write_watch_failures_line() -> String {
 }
 
 /// What the glue knows of the 64 KiB page at `address` (`crate::aliases::stale_facts`; its
-/// times only with `VICTORY_REFRESH_CHECK=1`): for a diagnostics line. Public for tests.
+/// times only with `NATIV64_REFRESH_CHECK=1`): for a diagnostics line. Public for tests.
 pub fn stale_facts(address: usize) -> String {
     crate::aliases::stale_facts(address)
 }
@@ -710,11 +709,11 @@ fn title_virtual_free(at: usize, size: usize, kind: u32) {
 }
 
 /// Whether a decommit of watched memory is told ([`decommitted`]), and the title's release of a
-/// whole allocation ([`title_virtual_free`]): on unless `NATIV64_VICTORY_DECOMMIT=0` (the name
+/// whole allocation ([`title_virtual_free`]): on unless `NATIV64_DECOMMIT=0` (the name
 /// `crate::aliases` reads). Read once.
 pub(crate) fn decommit_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_DECOMMIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("DECOMMIT").is_none_or(|v| v != "0"))
 }
 
 thread_local! {
@@ -770,19 +769,19 @@ fn watch(at: usize, len: usize) {
 }
 
 /// Whether a new view of physical pages, and a storage write into mapped physical pages, are
-/// made writes the kernel's watch sees ([`touch`]); `NATIV64_VICTORY_TOUCH_VIEWS=0` turns it
+/// made writes the kernel's watch sees ([`touch`]); `NATIV64_TOUCH_VIEWS=0` turns it
 /// off. Read once.
 fn touch_views() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_TOUCH_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("TOUCH_VIEWS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a commit of a range that is watched already leaves it be (`allocated`): registering
 /// it again write-protects every page, which takes the marks of writes nobody asked about yet.
-/// `NATIV64_VICTORY_KEEP_MARKS=0` registers again. Read once.
+/// `NATIV64_KEEP_MARKS=0` registers again. Read once.
 fn keep_marks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_KEEP_MARKS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("KEEP_MARKS").is_none_or(|v| v != "0"))
 }
 
 /// Since the start ([`stats`]): 4 KiB pages touched after a view, after a storage write; pages
@@ -801,10 +800,10 @@ const ZEROS_UNKEPT: usize = 6;
 const KEPT_UNTOUCHED: usize = 7;
 
 /// Whether a page [`touch`] cannot touch is kept as written by `crate::aliases` (on unless
-/// `NATIV64_VICTORY_TOUCH_KEEP=0`). Read once.
+/// `NATIV64_TOUCH_KEEP=0`). Read once.
 fn touch_keep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIV64_VICTORY_TOUCH_KEEP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::legacy_env::setting("TOUCH_KEEP").is_none_or(|v| v != "0"))
 }
 
 /// The pages of `[at, at + len)` count as written for the kernel's write watch from now on,
@@ -905,7 +904,7 @@ pub fn lines() -> Vec<String> {
             "write-watch touches since the start: {} pages after views, {} after page writes, {} pages of zeros \
              kept as written, {} left alone (not committed writable), {} failed; {} commits kept their write marks, \
              {} bytes committed again; alias pool: {} pages of new views and {} of zeros left alone \
-             (NATIV64_VICTORY_TOUCH_VIEWS={}, NATIV64_VICTORY_KEEP_MARKS={})",
+             (NATIV64_TOUCH_VIEWS={}, NATIV64_KEEP_MARKS={})",
             t(AFTER_VIEW),
             t(AFTER_WRITE),
             t(ZEROS_KEPT),
@@ -922,7 +921,7 @@ pub fn lines() -> Vec<String> {
         crate::armed::line(),
         format!(
             "{}; {} decommitted pages of 4 KiB whose zeros nothing keeps; {} pages that could not be touched kept as \
-             written (NATIV64_VICTORY_TOUCH_KEEP={})",
+             written (NATIV64_TOUCH_KEEP={})",
             crate::aliases::changes_line(),
             t(ZEROS_UNKEPT),
             t(KEPT_UNTOUCHED),

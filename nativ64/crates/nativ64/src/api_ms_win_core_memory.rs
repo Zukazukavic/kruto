@@ -790,6 +790,12 @@ pub fn query_until(addr: usize, end: usize) -> Result<Info, u32> {
     if addr > MAX_ADDRESS {
         return Err(ERROR_INVALID_PARAMETER);
     }
+    #[cfg(feature = "foreign-memory")]
+    if let Some(mut i) = FOREIGN.get().and_then(|m| (m.query)(addr)) {
+        let limit = end.saturating_sub(i.base).div_ceil(PAGE).max(1) * PAGE;
+        i.size = i.size.min(limit);
+        return Ok(i);
+    }
     let page = addr & !(PAGE - 1);
     let t = table();
     if let Some(b) = find(&t, page) {
@@ -922,7 +928,34 @@ fn free_hook() -> Option<FreeHook> {
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), FreeHook>(p) })
 }
 
+/// Another memory manager's answers for the title's `VirtualFree` and `VirtualProtect` on the
+/// addresses it owns (the `foreign-memory` feature): `None` is "not mine", and the call goes on
+/// as usual. A refusal (`Some(Err(()))`) has set the last error itself.
+#[cfg(feature = "foreign-memory")]
+pub struct ForeignMemory {
+    /// `(address, size, kind)` of `VirtualFree`.
+    pub free: fn(usize, usize, u32) -> Option<Result<(), ()>>,
+    /// `(address, size, protection)` of `VirtualProtect`: the old protection.
+    pub protect: fn(usize, usize, u32) -> Option<Result<u32, ()>>,
+    /// The address of `VirtualQuery` (and of every host [`query`]): what is there.
+    pub query: fn(usize) -> Option<Info>,
+}
+
+#[cfg(feature = "foreign-memory")]
+static FOREIGN: std::sync::OnceLock<&'static ForeignMemory> = std::sync::OnceLock::new();
+
+/// Makes `VirtualFree` and `VirtualProtect` ask `m` first, for good (the manager's memory lives as
+/// long as the process). False when another one is already set.
+#[cfg(feature = "foreign-memory")]
+pub fn set_foreign_memory(m: &'static ForeignMemory) -> bool {
+    FOREIGN.set(m).is_ok()
+}
+
 unsafe fn virtual_free(addr: usize, size: usize, kind: u32) -> i32 {
+    #[cfg(feature = "foreign-memory")]
+    if let Some(r) = FOREIGN.get().and_then(|m| (m.free)(addr, size, kind)) {
+        return r.is_ok() as i32;
+    }
     if let Some(h) = free_hook() {
         h(addr, size, kind);
     }
@@ -935,6 +968,16 @@ unsafe fn virtual_free(addr: usize, size: usize, kind: u32) -> i32 {
 unsafe fn virtual_protect(addr: usize, size: usize, new: u32, old: *mut u32) -> i32 {
     if old.is_null() {
         return fail(ERROR_NOACCESS);
+    }
+    #[cfg(feature = "foreign-memory")]
+    if let Some(r) = FOREIGN.get().and_then(|m| (m.protect)(addr, size, new)) {
+        return match r {
+            Ok(o) => {
+                old.write_unaligned(o);
+                1
+            }
+            Err(()) => 0,
+        };
     }
     protected(addr, size, new, false);
     match protect(addr, size, new) {

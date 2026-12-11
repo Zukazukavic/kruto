@@ -102,6 +102,10 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+pub(crate) fn effective_budget(system: u64) -> u64 {
+    match ASKED.load(Relaxed) { 0 => system, asked => system.min(asked) }
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -162,9 +166,8 @@ fn look() -> MutexGuard<'static, Look> {
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return l;
     }
-    let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system),
         system,
         used,
     });
@@ -294,12 +297,19 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-fn may_place(bytes: u64) -> Option<Placement> {
+fn may_place(bytes: u64, upload: bool) -> Option<Placement> {
     let mut l = look();
-    let Some(f) = l.figures else { return Some(Placement(None, bytes)) };
+    let Some(f) = l.figures else { return (!upload).then_some(Placement(None, bytes)) };
+    let limit = placement_limit(f, upload, l.pressure)?;
     let epoch = l.placed.get_or_insert_with(Default::default);
-    reserve_placement(epoch, f.used, f.budget / 10 * 8, bytes)
+    reserve_placement(epoch, f.used, limit, bytes)
         .then(|| Placement(Some(epoch.clone()), bytes))
+}
+
+fn placement_limit(f: Figures, upload: bool, pressure: bool) -> Option<u64> {
+    let limit = f.budget / 10 * 8;
+    if !upload { return Some(limit); }
+    (!pressure).then_some(limit.min(f.target().saturating_sub(f.reserve())))
 }
 
 /// The counter belongs to one sample. A failure after a new sample can
@@ -321,8 +331,15 @@ impl Placement {
 }
 
 pub(crate) fn place<T>(bytes: u64, local: &AtomicU64, cap: u64, refused: impl FnOnce(), make: impl FnOnce() -> Option<T>) -> Option<T> {
-    let Some(reservation) = may_place(bytes) else { refused(); return None; };
+    let Some(reservation) = may_place(bytes, false) else { refused(); return None; };
     reservation.allocate(local, cap, refused, make)
+}
+
+/// Optional staging shares the placement epoch with shadow copies, but never
+/// spends the streaming reserve or allocates during hold's pressure hysteresis.
+/// `full` counts only the staging cap, not a budget refusal or a driver failure.
+pub(crate) fn place_upload<T>(bytes: u64, local: &AtomicU64, cap: u64, full: impl FnOnce(), make: impl FnOnce() -> Option<T>) -> Option<T> {
+    may_place(bytes, true)?.allocate(local, cap, full, make)
 }
 
 fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
@@ -536,6 +553,14 @@ mod tests {
 #[cfg(test)]
 mod placement_budget_tests {
     use super::*;
+
+    #[test]
+    fn staging_keeps_the_texture_reserve_and_refuses_during_pressure_relief() {
+        let f = Figures { budget: 1 << 30, system: 1 << 30, used: 0 };
+        assert_eq!(placement_limit(f, true, false), Some(512 << 20));
+        assert_eq!(placement_limit(f, true, true), None);
+        assert_eq!(placement_limit(f, false, true), Some(f.budget / 10 * 8));
+    }
 
     #[test]
     fn failed_placements_refund_both_limits_in_the_original_epoch() {

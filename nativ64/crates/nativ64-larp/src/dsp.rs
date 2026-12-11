@@ -14,7 +14,7 @@
 //!
 //! Mono convolutions of 1024-frame blocks, the only kind the title has been
 //! seen to use, are computed: reverb, and the speakers in the world (TVs, phone calls),
-//! whose sound goes through the DSP alone. `VICTORY_DSP_CONVOLVE=0` turns that off.
+//! whose sound goes through the DSP alone. `LARP_DSP_CONVOLVE=0` turns that off.
 // shortcut: stereo and 512-frame convolutions and the other block transforms
 // are not computed; nativ64 answers them with zeros.
 
@@ -27,13 +27,13 @@ const BLOCK_SIZE: usize = 1024;
 
 pub use convolve::layout;
 
-/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
+/// Whether mono convolutions are computed (`LARP_DSP_CONVOLVE=0`: not).
 fn convolve_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("LARP_DSP_CONVOLVE").is_none_or(|v| v != "0"))
 }
 
-/// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
+/// What the computed convolutions are scaled by: `LARP_DSP_GAIN`, else 2.
 /// The hardware's own scaling is not known. With the textbook 1/2048 of the
 /// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
 /// mix; twice that sounded right by ear.
@@ -42,7 +42,7 @@ const GAIN: f32 = 2.0;
 pub fn gain() -> f32 {
     static GAIN_SET: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *GAIN_SET.get_or_init(|| {
-        std::env::var("VICTORY_DSP_GAIN")
+        std::env::var("LARP_DSP_GAIN")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(GAIN)
@@ -113,7 +113,7 @@ pub fn install() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             eprintln!(
-                "nativ64: audio: dsp: VICTORY_DSP_CONVOLVE=0: convolutions are not computed, \
+                "nativ64: audio: dsp: LARP_DSP_CONVOLVE=0: convolutions are not computed, \
                  DSP streams answer with silence"
             )
         });

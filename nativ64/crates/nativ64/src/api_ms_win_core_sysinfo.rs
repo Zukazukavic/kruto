@@ -111,15 +111,58 @@ fn console_cores(host: u64, smt: bool) -> Vec<u64> {
         .collect()
 }
 
-/// The cores reported: one per logical processor (no SMT siblings), or the console's layout
-/// with `NATIV64_CONSOLE_CPUS=1`.
+/// The most host processors the title can be told about. It builds its all-processors mask
+/// as `~(0xffffffff << n)` in 32 bits, which is 0 at n = 32.
+const TITLE_CPU_MAX: usize = 31;
+
+/// The count reported by default for a host with `host` usable processors: all but one,
+/// which stays free for the desktop and the host's own threads, at most [`TITLE_CPU_MAX`].
+/// A cap of 16 (the console's 14 to 16 hardware threads) cost about a fifth of the frame
+/// rate at 1440p on a 32-thread host (runs DPezJv and CiEOlC, 25.6 vs 31.7 fps median).
+fn default_cpu_limit(host: usize) -> usize {
+    host.saturating_sub(1).clamp(1, TITLE_CPU_MAX)
+}
+
+/// `NATIV64_CPU_LIMIT=n` overrides [`default_cpu_limit`] (clamped to 1..=31; read once).
+fn host_cpu_limit(host: usize) -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NATIV64_CPU_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_cpu_limit(host), |n| n.clamp(1, TITLE_CPU_MAX))
+    })
+}
+
+/// One single-processor core per host processor in `host`, the lowest `limit` of them.
+fn host_cores(host: u64, limit: usize) -> Vec<u64> {
+    (0..64)
+        .filter(|b| host >> b & 1 != 0)
+        .take(limit)
+        .map(|b| 1u64 << b)
+        .collect()
+}
+
+/// The cores reported: one per logical processor (no SMT siblings), at most
+/// [`host_cpu_limit`], or the console's layout with `NATIV64_CONSOLE_CPUS=1`.
 fn reported_cores() -> Vec<u64> {
     let mask = processor_mask();
     match console_cpus() {
-        None => (0..64)
-            .filter(|b| mask >> b & 1 != 0)
-            .map(|b| 1u64 << b)
-            .collect(),
+        None => {
+            let cores = host_cores(mask, host_cpu_limit(mask.count_ones() as usize));
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if mask.count_ones() as usize > cores.len()
+                && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                eprintln!(
+                    "nativ64: GetLogicalProcessorInformation reports {} of the host's {} \
+                     processors (NATIV64_CPU_LIMIT changes it)",
+                    cores.len(),
+                    mask.count_ones()
+                );
+            }
+            cores
+        }
         Some(smt) => {
             let cores = console_cores(mask, smt);
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -222,6 +265,21 @@ win32! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_cores_never_reach_32() {
+        for n in [1u32, 8, 16, 24, 32, 64] {
+            let host = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+            let cores = host_cores(host, default_cpu_limit(n as usize));
+            assert_eq!(cores.len(), (n as usize - 1).clamp(1, 31), "{n} host processors");
+            assert!(cores.iter().all(|c| c.count_ones() == 1 && host & c == *c));
+            // The title's mask over the reported count is never 0.
+            assert_ne!(!(0xffff_ffffu32.checked_shl(cores.len() as u32).unwrap_or(0)), 0);
+        }
+        // A sparse affinity keeps the lowest allowed processors.
+        assert_eq!(host_cores(0b1010_1010, 2), vec![0b10, 0b1000]);
+        assert_eq!(host_cores(u64::MAX, 31).len(), 31);
+    }
 
     #[test]
     fn global_memory_status() {

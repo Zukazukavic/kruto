@@ -65,5 +65,6 @@ miniz_oxide = "0.9"
 nativ64-loader = { path = "../nativ64-loader" }
 
 [features]
+owner-durables = ["nativ64/owner-durables"]
 # larp-gpu's diagnostics (frame capture, the host debug layer, per-draw data).
 diagnostics = ["larp-gpu/diagnostics"]

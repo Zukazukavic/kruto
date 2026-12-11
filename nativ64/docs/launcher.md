@@ -14,7 +14,7 @@ It needs Python 3.11 or later and PySide6 (Qt 6). It takes the folder that holds
 `--game-dir DIR`, or write it in `~/.config/nativ64-launcher/config.toml`:
 
 ```toml
-game_dir = "/path/to/game"
+game_dir = "/games/title"
 # vkd3d_root = "~/.local/state/nativ64-launcher/vkd3d-native"
 # card_nvidia = "RTX 5090"    # part of each card's name (see "Graphics card")
 # card_amd = "RX 9070"
@@ -23,12 +23,16 @@ game_dir = "/path/to/game"
 
 To add it to the desktop menu, run it once with `--install-desktop-entry`. That writes
 `nativ64-launcher.desktop` into `~/.local/share/applications` (or
-`$XDG_DATA_HOME/applications`).
+`$XDG_DATA_HOME/applications`). In a packaged installation, use
+`./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.3.5`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.0`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
-The Help tab after Files shows the launcher version, licences and project link.
+The window has a sidebar on the left. Under Game are Play and Settings. Under
+Maintenance are Prepare, History, Saves, and Files when a checksum list is installed.
+Help, under About, shows the launcher version, licences and project link. The header
+shows the page name and a pill with the run state: Stopped, Running, or Preparing.
 
 The same actions work without the window:
 
@@ -40,7 +44,7 @@ The same actions work without the window:
 | `--prepare` | Runs a prepare with the current settings, prints its lines and returns its exit code |
 | `--stop` | Sends SIGTERM to a prepare if one is up, else to the title of the run the launcher started (`--stop --kill`: SIGKILL) |
 | `--history` | Lists past runs |
-| `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, and `victory-settings.txt` into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
+| `--zip-logs [RUN]` | Zips the logs of the newest run, or of the run folder you name, and `settings.json` into `<run>-logs.zip` in the state folder. Your home folder becomes `~` and your user name `user`. Pictures and saves stay out. It lists each file it added |
 | `--list-pads` | Lists input devices and shows which controller matches the current settings |
 | `--check` | Runs `run-native.sh --check`, the import check, with the larp binary. It opens no window |
 | `--card nvidia\|amd` | Saves the card for runs and prepares |
@@ -49,28 +53,33 @@ The same actions work without the window:
 
 ## Settings page
 
-Each setting has a description and a list of values. The default value is marked
-"(default)". Settings marked "experiment" have not been tried in the world yet, or are
+Settings has seven sub-pages, picked from the row of buttons at the top: Graphics,
+Display, Controls, Sound and game, Profiles, Advanced and Developer. Graphics shows the DLSS, FSR and ultrawide sections when they apply.
+Each list marks its default with "(default)". Settings marked "experiment" have not been tried in the world yet, or are
 being measured one run at a time. You can also type into "Screen" the connector name of a
 screen. The launcher saves it when you press Enter or leave the box.
 
-A change is saved as soon as you make it:
+The launcher saves changes in `~/.config/nativ64-launcher/settings.json`. On first use it
+imports known keys from the state folder's `victory-settings.txt` and renames the original to
+`victory-settings.txt.imported`. Unknown lines stay in that archive. DSP now uses
+`LARP_DSP_GAIN` and `LARP_DSP_CONVOLVE`; refresh checking uses `NATIV64_REFRESH_CHECK`.
+The Win32 library overrides are `LARP_DXGI_LIBRARY` and `LARP_DXCOMPILER`.
 
-- The launcher keeps the DSP and refresh-check settings in
-  `~/.local/state/nativ64-launcher/victory-settings.txt`. It reads those settings and
-  the Win32 shim's library overrides. It leaves retired keys on disk without applying them.
-- Other settings (window mode, the glue's `NATIV64_*` switches, the vkd3d-proton build,
-  captures, the hang watcher, the extra line) go into
-  `~/.config/nativ64-launcher/settings.json`.
+Play opens first. Its top card holds **Play** and **Stop**. Below it come the profile
+row and "Ready to play?", one line each for game files, graphics card, shaders and
+controller. **Shader details** goes to Prepare. Under vkx the shaders line also says how
+much its pipeline cache holds. The red card under them is for bug
+reports. **Zip logs for a report** does what `--zip-logs` does for the latest run and
+shows where it put the zip. Settings > Advanced also has the experimental ReBAR upload
+switch. Leave it off unless you're testing.
 
 "Extra variables" takes any `VAR=value` words, and `-u VAR` to unset one. The launcher applies
 them last. It always unsets `NATIV64_INPUT_SCRIPT` and `NATIV64_INPUT_SOCKET`, so a run
 takes manual input only.
 
-The box on the right lists what the next run will do differently from the defaults, and
-where each difference comes from. "Back to defaults" resets every setting the launcher
-knows and empties the extra line. It leaves lines it does not know in
-`victory-settings.txt`.
+Settings > Advanced lists what the next run will do differently from the defaults, and
+where each difference comes from. "Back to defaults" on Profiles resets every setting the launcher
+knows and empties the extra line.
 
 Presets save the current settings under a name. "Load" puts them back. "Delete" removes
 the preset. The launcher keeps presets in `~/.config/nativ64-launcher/presets.json`. The
@@ -103,8 +112,8 @@ the camera. The labels do not change with the action or the last device used.
 
 ## Controllers
 
-In Settings, click **Detect controllers**. The list shows each pad's name, vendor and product IDs,
-and input backend. It marks the pad Automatic would try first. Choose a pad to save it for Play.
+Click **Detect controllers** on Play or under Settings > Controls. The list shows each
+pad's name, vendor and product IDs, and input backend. It marks the pad Automatic would try first. Choose a pad to save it for Play.
 If that pad is asleep or unplugged, Play tries other pads that match your filters. It keeps your
 saved choice. Choose Automatic to clear it.
 
@@ -144,11 +153,110 @@ gamepad layout. To use SDL directly with a physical Steam Controller instead, se
 
 ## Graphics engine
 
-The launcher sets `NATIV64_D3D12=larp`. Saved settings and presets still load: the launcher
-uses the settings it recognizes and ignores the rest. The runner accepts `larp` or an
-unset `NATIV64_D3D12`. The launcher warns and ignores other assignments in the extra line,
-including an empty value. Passing one directly to the runner exits with status 64. History
-shows old runs as recorded.
+Choose the engine on the Play page, above the profile list. It can't change while a run is up.
+
+- **larp** draws Direct3D 12 through vkd3d-proton.
+- **vkx (experimental)** is the shared port's Vulkan renderer, and the default. It needs an NVIDIA card and a
+  runner built with vkx. Without either, the launcher greys the choice out and shows why next
+  to it, for example "needs an NVIDIA graphics card". It asks the runner with
+  `nativ64-run --check --engines` once at start. For the card it uses the same detection as
+  Graphics card, and a `card_nvidia` name in `config.toml` counts too.
+
+The launcher remembers the engine you pick across launches. It is not part of any profile. Until
+you pick one, vkx is used where it can run and larp everywhere else, with no note. Launchers
+before 1.5.0 saved no choice for larp, so an upgrade on an NVIDIA card starts on vkx. If you
+picked vkx and it can't run, for example after the NVIDIA card was removed, that session uses
+larp. A line on the Play page says so, and the saved choice stays.
+
+Closing the game's window ends the game. The game gets two seconds to quit by itself, then
+nativ64 ends it.
+
+Each setting applies to larp, to vkx or to both. Settings shows only the current engine's
+settings. A value of the other engine stays saved and comes back when you switch back. A run
+gets only its engine's variables. The launcher sets `NATIV64_D3D12` from the choice and ignores
+an assignment of it in the extra line, with a warning. History shows old runs as recorded.
+
+Each engine has its own profile list. The list shows the current engine's profiles, and
+switching the engine selects the profile you last used with it, or its first profile the first
+time. Save, Load, Rename, Delete, Export and Import all work within the current engine's list.
+An exported profile file names its engine, and the launcher refuses to import another engine's
+profile.
+The first launcher that knows engines copies `settings.json` and `presets.json` to
+`backup-before-engines/` in the config folder, then keeps `presets.json` as larp's list. vkx's
+list is `presets-vkx.json`.
+
+### vkx (experimental)
+
+The launcher owns a vkx run's settings. vkx reads none of its own `GFX_*` variables. The runner
+turns the launcher's settings into vkx's device setup and its rule switches.
+
+| Setting | Under vkx |
+| --- | --- |
+| Upscaler: DLSS, with Upscaler scale | DLSS super resolution. Scale 1 is DLAA, 2/3 quality, 0.58 balanced, 0.5 performance, 1/3 ultra performance; another scale takes the nearest mode; no scale is quality |
+| Upscaler: FSR 4 (experimental), FSR 3.1 | None. The game's own upscaler runs |
+| DLSS preset | The same render preset |
+| DLSS model folders | The same NGX model folders |
+| Output resolution | vkx's display size. A wide size also turns on its ultrawide layout, with the HUD centred in 16:9 |
+| Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
+| Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
+| DSP sound level, DSP sound computed | The same. vkx runs use larp's XMA decoder and DSP convolutions for nativ64's sound, as larp runs do |
+| Processors | The same, since nativ64 applies them |
+
+vkx always runs on the NVIDIA card. The launcher passes its name in `NATIV64_GPU`, and vkx
+takes the Vulkan device of that name. Graphics card is larp's setting and is hidden under vkx.
+Native render, Upscaler sharpening, Radar placement, Radar scale, larp's frame generation, larp's
+title hooks (cheats, speedometer, frame-rate fixes, water steps, GI cadence, fence wake, cache
+flush, title fixes, mouse camera, button prompts), the vkd3d-proton settings, captures and larp's
+diagnostics are larp's only. The launcher has no Reflex setting; vkx keeps Reflex on.
+
+Graphics > vkx (experimental) holds vkx's own settings: the game's graphics preset, DLSS frame
+generation, DLSS ray reconstruction (it needs Upscaler set to DLSS), and DLSS neural rendering
+with its file. "DLSS sees smoke and glass separately" hands DLSS the picture from before the
+game draws smoke, dust and glass, with a mask of what they changed. It is off by default while
+it is being compared; it needs Upscaler set to DLSS. Graphics > vkx game settings holds the camera's field of view and its scale, and
+the game's own settings on top of the preset: global illumination, shadows, ray-traced shadows,
+reflections, hair, tessellation, volumetric lighting, ray-tracing detail, texture streaming,
+terrain, trees, grass, water, particles, population density, AI, physics, motion blur,
+sharpening and level of detail. Developer > vkx (experimental) holds vkx's GPU memory checking.
+
+HDR (Graphics > vkx) is Auto by default: the game draws HDR when the system has HDR turned on for its screen.
+On asks for HDR whenever the driver offers it, Off keeps SDR. The game's own HDR option still applies.
+Each defaults to what vkx does without it.
+
+The camera hook that applies the field of view also turns on with an ultrawide output size,
+DLSS ray reconstruction or DLSS frame generation, as the shared port does.
+
+Display > Window and overlays has vkx's performance overlay, drawn over the game in the corner
+set by Overlay corner. F9 in the game steps it through Off, FPS, Frame timing and Full, the same
+key as larp's performance panel. Performance overlay picks the level a run starts at. Full shows
+card memory by use, draw calls, dispatches and the shaders built. Its game, render and GPU time
+split and its streaming rate stay blank under vkx, which keeps no frame ledger and does not do
+the package reads. While vkx builds shaders, a line in that corner reads "Building shaders: N in
+progress, M done" and goes 2 seconds after the last build finishes. It shows even with the
+overlay off; Shader building line turns it off. Both are drawn on the game's own frames, so
+neither shows during the black screen at the start, when the game draws nothing yet. The run log
+says which level and corner a run started with.
+
+At the start of a vkx run with DLSS on, the run log has one `nativ64-vkx: DLSS started [...],
+created at WxH [...]` line: the features the card started, each created once before the game
+runs, with NGX's error for any that failed.
+
+Neural rendering needs NVIDIA's Windows DLSS 5 file `nvngx_dlssnr.dll`, from a game you own that
+includes DLSS 5. With no path set, the runner looks in `lib/dlss-nr/` of its package, then in
+`~/.local/share/nativ64/dlss-nr/`, or `$XDG_DATA_HOME/nativ64/dlss-nr/` when that is set. The
+launcher asks the runner where it found the file and shows it as the setting's first choice
+(Found: ...). With neural rendering on and no file found, the Play page says where it looked. nativ64 loads only a
+build whose SHA-256 it knows. It refuses any other file and logs that file's hash.
+
+Shaders picks where vkx's shaders come from. Custom, the default, uses the pre-built shaders, one
+`.spv` and `.desc` pair per program, from `lib/vkx-shaders/` of the runner's package, then
+`~/.local/share/nativ64/vkx-shaders/`. A program with no pre-built shader goes through vkx's own
+translator, and so do the two car-glass shaders, which come out without their reflection in the
+custom set. Translated sends every program through the translator. You can also type a folder's
+full path. The run log names the folder in use.
+
+`--check` on a vkx runner prints the values in effect as `vkx setting:` lines, with a
+`vkx note:` line for each setting that has no counterpart.
 
 The larp binary is `nativ64/target/larp/release/nativ64-run`.
 Build it from the repository root with this command:
@@ -169,7 +277,7 @@ The shader cache's key holds the card (`NATIV64_GPU`) and the translator's `LARP
 switches. The prepare gets the same values as the run. If you change one of them after a
 prepare, the next run translates its shaders again.
 
-The launcher unsets `VICTORY_XG_CONSOLE_DEFAULTS` for larp so XG and the renderer use the same texture layout.
+The launcher unsets `NATIV64_XG_CONSOLE_DEFAULTS` for larp so XG and the renderer use the same texture layout.
 
 In the Engine group, Upscaler defaults to Off. Off leaves
 `LARP_UPSCALER` alone. Without an override the game uses its own upscaler. DLSS sets
@@ -177,8 +285,9 @@ In the Engine group, Upscaler defaults to Off. Off leaves
 If its files are missing or it cannot run on your card, it falls back to FSR 3.1.
 FSR 3.1 (`LARP_UPSCALER=fsr`) skips FSR 4 (experimental).
 DLSS is experimental too. None of these choices enables frame generation.
-When the run selects DLSS or FSR, the launcher adds `no_descriptor_heap` to
-`VKD3D_CONFIG` and keeps the other flags. This also applies to an inherited upscaler choice.
+The launcher adds `no_descriptor_heap` to `VKD3D_CONFIG` on both cards, even with Upscaler Off.
+It keeps any other flags. For experiments, turn on **Allow Vulkan descriptor heap** on the Developer page
+or set `NATIV64_VKD3D_DESCRIPTOR_HEAP=1`. This skips the addition without removing an explicit flag.
 
 Under **Render scale (upscaler off)**, choose **Native (full resolution)**
 (`LARP_NATIVE_RENDER=1`) to keep TAA2 for anti-aliasing only. At 4K with Upscaler off,
@@ -240,7 +349,7 @@ The built-in profiles leave the performance overlay off. Press F9 in the game wi
 or hide it. F10 opens larp's settings menu. The arrows, Enter, Escape and Tab drive it.
 The gamepad does not.
 
-The Cheats setting (Gameplay group, off by default) adds a Cheats page at the end of that
+The Cheats setting (Sound and game, off by default) adds a Cheats page at the end of that
 menu. It restores health, moves the wanted level up or down, changes the weather, moves the
 clock forward, spawns five vehicles and adds $10,000 or $1,000,000. Each row runs once when
 you press Enter on it. With Cheats off there is no such page and the game's code stays as it is.
@@ -254,19 +363,29 @@ reading, including on foot or when the vehicle's motion disagrees with its veloc
 The larp base loads the vkd3d-proton build chosen on the Settings page, `prefix-player` by
 default. That build has the same patches as `prefix-diag2` without trace logging or assertions;
 the diagnostics profiles switch to `prefix-diag2`. The run's `run.env` names the engine and the binary in its header, and the run
-folder keeps its `victory-world-` name.
+folder starts with `nativ64-run-`. History still lists older `victory-world-*` folders.
+
+If the vkd3d folder name contains a space or colon, the launcher preloads the two libraries
+through a symlink under `vkd3d-links` in its state folder. In that case the state path itself
+cannot contain a space or colon. Set `XDG_STATE_HOME` to another directory if needed.
+`--print-env` creates the same link so you can use the `LD_PRELOAD` value it prints.
 
 ## Graphics card
 
-"Graphics card" decides which card runs the
-title, for the run and for the prepare. NVIDIA is the default. Both cards have been used with larp.
+Settings > Graphics card selects the vendor for both Prepare and Play under larp. vkx always
+uses the NVIDIA card. With no saved choice,
+only AMD and NVIDIA count. An Intel iGPU does not change an AMD default. A recognized AMD iGPU
+next to an NVIDIA card does not count as a second vendor. With two discrete vendors or no
+supported cards the default stays NVIDIA. An AMD iGPU on its own still selects AMD.
 
-The launcher picks the card by giving `NATIV64_GPU` a part of the card's name. These parts
-are "RTX 5090" for NVIDIA and "RX 9070" for AMD. On another computer, write the names in
-`config.toml` as `card_nvidia` and `card_amd`. The name must be part of both the card's
-Vulkan name and its name in `pci.ids`. "RX 9070" is, but "RX 9070 XT" is not, because
-`pci.ids` writes "RX 9070/9070 XT". The setting's description shows the names in use. A
-`NATIV64_GPU` in the extra line still wins.
+For each vendor the launcher looks up the DRM device in `pci.ids`. It takes the bracketed model
+name up to the first slash, such as `GeForce RTX 4080` or `Radeon RX 7900 XT`. Without a model
+it uses `NVIDIA` or `AMD`. Settings shows the name that Prepare and Play get in `NATIV64_GPU`.
+
+To override a name, set `card_nvidia` or `card_amd` in `config.toml`. A nonblank config value
+wins over `NATIV64_CARD_NVIDIA` or `NATIV64_CARD_AMD` in the environment. A nonblank
+environment value wins over detection. Use text common to the Vulkan and `pci.ids` names.
+`NATIV64_GPU` on the extra line still overrides the chosen name.
 
 Each card's driver keeps its shader cache in a folder of the title's own, inside `larp-cache`.
 NVIDIA's driver uses `nvidia-glcache`. The launcher names it in `__GL_SHADER_DISK_CACHE_PATH`, sets
@@ -282,29 +401,30 @@ AMD the run gets what the runs of 2026-12-01 used:
 - `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` name Mesa's radv manifest in
   `/usr/share/vulkan/icd.d`, so the run sees no other Vulkan driver.
 - `VK_LOADER_LAYERS_DISABLE` turns NVIDIA's Vulkan layers off.
-- `DRI_PRIME` points Mesa at the card's PCI address. The launcher finds the AMD card whose
-  `pci.ids` name holds the card's name, so the integrated Radeon is left out. To give the
-  address yourself, write it in `config.toml` as `card_amd_pci = "0000:05:00.0"`.
+- `DRI_PRIME` points Mesa at the matching AMD render node. The launcher prefers discrete
+  graphics, then the largest `mem_info_vram_total`. It recognizes integrated graphics by the
+  PCI device description or firmware label, not by which card drives the boot display.
+  To specify the address yourself, set `card_amd_pci = "0000:05:00.0"` in `config.toml`.
 - The `NVPRESENT_*` and `__GL_*` variables the settings would set are unset, such as Smooth
   Motion. A note in the box of differences names each one.
 
-If the launcher finds no radv manifest, or not exactly one AMD card of that name, it leaves
-that variable out and says so in the box of differences. The extra line wins over all of
-these.
+If the launcher finds no radv manifest, or no unique preferred AMD card of that name, it leaves
+that variable out. The Play page shows the reason under Graphics card. The extra line
+wins over these settings.
 
 Each card needs its own prepare. The translated shaders of both cards stay side by side.
 The pipeline library and vkd3d-proton's cache are one file each, and their owners start
 them again when the card changes. So the first run after a switch of card is slower, even
 after a prepare. When a prepare the launcher started ends with everything done, the
 launcher writes the card it was for into `prepare-card.txt` in the engine's cache folder.
-If that card is not the chosen one, the Run page says the last prepare was for another
+If that card is not the chosen one, the Play page says the last prepare was for another
 card. With no such file, the last prepare counts as NVIDIA's, because every prepare before
 this setting was for the RTX 5090. The larp base's own stamp also names the card, and the
 launcher checks it too.
 
 `--card nvidia` or `--card amd` saves the choice from the command line.
 
-The DLSS and FSR profiles use the older descriptor path. The other play profiles leave the descriptor path to vkd3d-proton.
+All built-in profiles use the older descriptor path by default.
 On the older path the stock builds take at most 1,000,000 views in a
 heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-bigheap` and
 `prefix-v32-bigheap` take 2^22 views.
@@ -314,10 +434,17 @@ heap, which is what the larp base asks for. Under "vkd3d-proton build", `prefix-
 Choose your card and output size. A name without a suffix leaves Upscaler
 at Off: the title uses its own upscaler unless you override it in the environment.
 For full resolution with the title's anti-aliasing, choose the matching `native` profile:
-NVIDIA 1080p native, NVIDIA 1440p native, NVIDIA 4K native, AMD 1080p native,
-AMD 1440p native or AMD 4K native. Each changes only `LARP_NATIVE_RENDER` from
-the plain profile. The GPU draws 2.25 times as many scene pixels.
-The three AMD FSR profiles select FSR 4 (experimental) and fall back to FSR 3.1 if the sidecar cannot run.
+NVIDIA 1080p native, NVIDIA 1440p native, AMD 1080p native or AMD 1440p native.
+Each changes only `LARP_NATIVE_RENDER` from the plain profile. The GPU draws 2.25 times
+as many scene pixels. There is no 4K native profile. With the TAA2 scale patched to 1.0,
+any render larger than 2560x1440 smears textures across the screen: 4K native at
+3840x2160 does, with or without Smooth Motion, and so does 3440x1440 ultrawide. Stock 4K
+renders 2560x1440 and is clean, as are 4K DLSS and 4K FSR. The cause is not found yet;
+something in the title probably stays sized for a 2560x1440 render.
+To help find it, **Pool check** (`LARP_POOL_CHECK=1`, Advanced, Diagnostics) logs reads of
+shared render targets that nothing wrote this frame or that another target on the same
+memory overwrote. Turn it on for a 4K native test run only.
+The three AMD FSR profiles select FSR 4 (experimental) and fall back to FSR 3.1 if the FSR 4 (experimental) files are not installed.
 
 | Output | Title's upscaler | DLSS or FSR | DLSS or FSR render size |
 | --- | --- | --- | --- |
@@ -338,6 +465,23 @@ Linux chooses which CPUs run the title's threads. To use the CPU masks the title
 turn on **Apply the title's thread affinity** (`NATIV64_THREAD_AFFINITY=1`). This does not
 change thread priorities.
 
+**Processors the game sees** (`NATIV64_CPU_LIMIT`) sets how many processors the game is told
+about. The default is all of this PC's processors but one, at most 31, the most the game's
+processor mask can take; 16 ran about a fifth slower at 1440p. Pick another count or type one
+from 1 to 31.
+
+**Fixes from the shared port** on the Sound and game page: frame-rate fixes, water steps at
+30 Hz, GI probe budgets that follow frame time, a render thread that wakes on the GPU's
+signal and a skipped per-frame cache flush are on unless you turn them off. **Game bug fixes**
+(17 fixes for bugs the console version also has) is off in a fresh launcher and on in every
+built-in profile. Each profile writes all six out, so loading one turns them back on.
+
+The four `native` profiles also hold up to 6 GB of released textures
+(`LARP_HOLD_RELEASED_MB=6144`, default 2 GB). In a 1440p native run with texture flashing,
+larp turned down 36,718 holds at the 2 GB cap. A cap you give is not scaled to the card, but
+the hold still lets textures go when the card runs short of memory. The diagnostics profiles
+turn on **Pool check**.
+
 A built-in profile cannot be deleted or changed from the launcher. If you save a preset
 under a built-in's name, your preset takes its place in the list. Delete yours and the
 built-in comes back.
@@ -347,12 +491,35 @@ profile or from a preset of yours. It overrides individual settings and can appe
 variables. A comment above each value or group of values says where it comes
 from and how sure it is. A test checks every name and value against the settings table.
 
+### vkx profiles
+
+vkx has its own list, and it starts at vkx 1440p DLSS. vkx runs on the NVIDIA card only, so
+its profiles name no card.
+
+| Profile | Output | DLSS render size |
+| --- | --- | --- |
+| vkx 1440p DLSS | 2560x1440 | Quality, 1707x960 |
+| vkx 1080p DLSS | 1920x1080 | DLAA, 1920x1080 |
+| vkx 4K DLSS | 3840x2160 | Performance, 1920x1080 |
+| vkx 1440p DLSS 5 | 2560x1440 | DLAA, 2560x1440, with DLSS 5 neural rendering |
+| vkx diagnostics | 2560x1440 | Quality, 1707x960 |
+
+All five turn on ray reconstruction and "DLSS sees smoke and glass separately", and cap the
+frame rate at 60. Without a cap the game holds 30. The graphics preset stays at Medium and the
+window keeps its default. Only vkx 1440p DLSS 5 has been played, at 35 to 43 fps on an RTX 5090.
+DLAA with ray reconstruction at 1440p ran at 38 to 40 fps, so the 1440p and 4K profiles render
+smaller scenes. vkx 1440p DLSS 5 needs the Neural rendering file. None of them turns on DLSS
+frame generation: in the two runs with it at 4x, it made no frames.
+
+vkx diagnostics plays as vkx 1440p DLSS and adds the hang watcher and the frame-timing overlay.
+Use it to report a problem under vkx.
+
 ### Reporting a problem
 
 To report a crash or freeze, load `NVIDIA diagnostics` or `AMD diagnostics`
 for your card and reproduce the problem. Both use the matching 1440p play settings.
 They select the `prefix-diag2` build, turn on captures, write-watch history, the hang watcher
-and fault reports, name GPU objects and trace texture heaps.
+and extra logging.
 Expect slower play and bigger logs. Send the run's `title.log`, or run
 `nativ64-launcher --zip-logs` to package the latest run's logs without screenshots or saves.
 
@@ -362,11 +529,20 @@ in the extra line to that runner's full path.
 
 ## Play, Stop and Check
 
-The buttons at the bottom work from every page.
+The launcher opens on Play. The first row checks `MicrosoftGame.config` and the executable
+it names. If a drive was disconnected, mount it and click **Check folder again**.
+To change folders, use `--game-dir DIR` or edit `game_dir` in `config.toml` and reopen
+the launcher. In the simple view, Play and Prepare stay off until the files are readable.
+
+Graphics card offers Automatic or a saved vendor. Shaders tells you whether Prepare
+has run for this card and runner. **Shader details** opens the Prepare page. Controller
+shows the saved pad or Automatic. Detection runs only when you ask for it.
+
+Play and Stop work from every page.
 
 **Play** refuses to start while a run or a prepare is up. Otherwise it:
 
-1. makes a run folder `~/.local/state/nativ64-launcher/victory-world-XXXXXX/`,
+1. makes a run folder `~/.local/state/nativ64-launcher/nativ64-run-XXXXXX/`,
 2. writes `run.env` there (what differs from the defaults, then the full environment),
 3. starts the hang watcher, if it is on,
 4. starts `run-native.sh` in the game folder, with its output in `title.log`.
@@ -374,16 +550,14 @@ The buttons at the bottom work from every page.
 The run keeps going if you close the launcher. When you open the launcher again, it finds
 the run again.
 
-The **Run** page shows the state, the time since the start, the latest frame-rate line and
-the last lines of the log. When the run ends it shows the exit code and a one-line summary.
-The page also says when the larp binary needs a new prepare.
+The Play page shows the run time and the latest frame rate. **Show log** opens the
+last lines of output.
 
-**Stop** sends SIGTERM to the `nativ64-run` of that run only. After that, the button reads
-"Kill (SIGKILL)", and a second click kills the run. The launcher never signals a process it
-did not start.
+**Stop** asks the game to close. If it does not, press **Force stop** to send SIGKILL.
 
-**Check** runs `run-native.sh --check` without a display, with the larp binary,
-and shows the result on the Run page.
+**Check** runs the import check without opening a game window. Find it under
+Settings > Advanced. It leaves you on the
+same page and puts the output in the Play log.
 
 The hang watcher waits until loading has begun. If the log then shows no progress for
 20 seconds while the title is up, it writes every thread's stack (with `gdb`) to
@@ -392,7 +566,33 @@ The hang watcher waits until loading has begun. If the log then shows no progres
 
 ## Prepare page
 
-Only the larp base has a prepare. It translates the title's shaders into the larp base's
+Each engine has its own prepare, and the page follows the engine picked on the Play page.
+
+### Under vkx
+
+vkx's prepare builds the game's shaders into vkx's pipeline cache without starting the
+game. It reads the game's own list of the shaders it builds at start (in `shaders.rpf`,
+19,481 of them) and compiles each one on all processors but two. The game then loads them
+from the cache instead of compiling them behind a black screen. On this PC a start with an
+empty cache spent about 8 minutes loading, and a start with the cache a run had filled was in
+the world after about 40 seconds.
+
+The first prepare took 4 minutes 54 seconds and needed about 7 GB of memory. A prepare over a
+full cache only checks and ends in a few seconds. Run it again after a driver update or after
+clearing the cache folder (`~/.cache/nativ64/vkx-pipelines` unless
+`NATIV64_VKX_PIPELINE_CACHE` names another).
+
+The first prepare has to guess what each pixel shader draws to. It made about two thirds of
+what a played run stores; the rest still compiles while the game loads. Each vkx run keeps the
+pipelines the game built in `pipelines.capture` in the same folder, and the next prepare
+builds every pixel shader the way the game drew it.
+
+The stamp is `prepare-stamp.txt` in the same folder. **Delete shader cache and prepare again**
+is larp's and is hidden under vkx.
+
+### Under larp
+
+The larp prepare translates the title's shaders into the larp base's
 shader cache ahead of a run and does not start the title, so the first run after a rebuild
 translates nothing. It runs `nativ64-run --prepare` with the larp binary and the
 environment the next run gets. It does not raise the frame rate, and it makes no pipelines.
@@ -407,6 +607,10 @@ Press **Prepare** to start. The bar follows the translation, the line under it g
 counts, and the box shows the last lines of output. **Stop** lets the program finish the
 item in hand and end. The cache stays usable, and the next prepare goes on from there.
 
+Use **Delete shader cache and prepare again** only after a driver update or crash has damaged
+the cache. Normal updates rebuild what changed. The confirmation lists the cache entries and
+their size. Clearing them starts a fresh Prepare for the selected card.
+
 Play is off while a prepare runs, and Prepare is off while a run is up. A line next to the
 buttons says why. A prepare also stops by itself when a play run starts from elsewhere.
 
@@ -414,7 +618,7 @@ The program exits with 0 when it did everything, 3 when it failed, 4 when it was
 and 5 when it refused to start because a run or another prepare was up.
 
 When a prepare ends with everything done, it writes `larp-cache/prepare-stamp.txt`. That
-file names the binary by path, size and time, and the card it translated for. The Run page
+file names the binary by path, size and time, and the card it translated for. The Play page
 shows a hint when the binary no longer matches the stamp, or when the last prepare was for
 the other card (see "Graphics card").
 
@@ -519,8 +723,8 @@ If the launcher reports an outdated converter, rebuild the [larp runner](#graphi
 This page checks the game files against a checksum list at
 `~/.local/state/nativ64-launcher/checksums/xbox-1.0.2.1.txt`. Each line is
 `<sha256> <bytes> <path>`, with the path relative to the game folder. Lines starting with
-`#` are comments. The launcher reads backslashes in paths as `/`. If the list is missing, the page
-says where to put it. The list stays on your computer and is not part of the repository.
+`#` are comments. The launcher reads backslashes in paths as `/`. If the list is missing,
+the Files page is hidden. The list stays on your computer and is not part of the repository.
 
 - **Quick check** compares names and sizes, and takes a moment.
 - **Full check** computes the SHA-256 of every file. It runs in the background at idle I/O
@@ -544,11 +748,13 @@ read those. Mask a log file yourself before you send it, for example with
 
 | Path | What it holds |
 | --- | --- |
-| `~/.local/state/nativ64-launcher/victory-settings.txt` | DSP and refresh-check settings, plus lines kept from older installs |
-| `~/.config/nativ64-launcher/settings.json` | The launcher's other settings |
-| `~/.config/nativ64-launcher/presets.json` | Presets |
+| `~/.local/state/nativ64-launcher/victory-settings.txt.imported` | Original settings file after import |
+| `~/.config/nativ64-launcher/settings.json` | All launcher switch values and extra variables |
+| `~/.config/nativ64-launcher/presets.json` | larp's presets |
+| `~/.config/nativ64-launcher/presets-vkx.json` | vkx's presets |
+| `~/.config/nativ64-launcher/backup-before-engines/` | `settings.json` and `presets.json` as they were before the engines' separate lists |
 | `~/.config/nativ64-launcher/config.toml` | Optional: game folder, vkd3d-proton folder, card names, the AMD card's address |
-| `~/.local/state/nativ64-launcher/victory-world-*/` | One folder per run |
+| `~/.local/state/nativ64-launcher/nativ64-run-*/` | One folder per run |
 | `~/.local/state/nativ64-launcher/launcher/` | The current run, the current prepare and its log (`prepare.log`, the one before in `prepare.log.1`), and the history cache |
 | `~/.local/state/nativ64-launcher/larp-cache/` | The larp base's caches, the driver's cache (`nvidia-glcache` or `mesa-cache`); `prepare.lock`, `prepare-stamp.txt` and `prepare-card.txt` |
 | `~/.local/state/nativ64-launcher/larp-settings.ini` | The larp base's own settings |

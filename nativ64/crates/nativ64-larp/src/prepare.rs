@@ -41,11 +41,12 @@
 //! prepare: host <card> key=<16 hex>
 //! prepare: note <text>
 //! prepare: step shaders total=<containers found>
-//! prepare: shaders <done>/<total> translated=<n> there=<n> failed=<n> duplicates=<n> unreadable=<n>
+//! prepare: shaders <done>/<total> translated=<n> there=<n> failed=<n> skipped=<n> duplicates=<n> unreadable=<n>
+//! prepare: skipped shader <16 hex> <why> (expected: <explanation>)
 //! prepare: failed shader <16 hex> <why>
 //! prepare: reason <n> <why>
 //! prepare: report <a line of larp's statistics>
-//! prepare: end <done|stopped|failed> seconds=<n> shaders_translated=<n> shaders_there=<n> shaders_failed=<n> pipelines_made=0 pipelines_there=0 pipelines_failed=0 found=<n> duplicates=<n> unreadable=<n> failed_before=<n> replaced=<n> replaced_without_translation=<n>[ why=<text>]
+//! prepare: end <done|stopped|failed> seconds=<n> shaders_translated=<n> shaders_there=<n> shaders_failed=<n> shaders_skipped=<n> pipelines_made=0 pipelines_there=0 pipelines_failed=0 found=<n> duplicates=<n> unreadable=<n> failed_before=<n> replaced=<n> replaced_without_translation=<n>[ why=<text>]
 //! prepare: refused <why>
 //! ```
 //!
@@ -339,6 +340,40 @@ pub fn reason(e: &ShaderError) -> String {
     }
 }
 
+/// The package DLL carrying PC shaders that this path does not load. Other DLLs (in
+/// particular XboxBvhBuilder.dll) can contain programs the title actually uses.
+fn pc_shader_dll(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("amd_fidelityfx_upscaler_xbox.dll"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Skip {
+    UnusedStage,
+    PcOnly,
+    Replaced,
+}
+
+impl Skip {
+    /// Match the exact grouped reason: both fresh errors and old negative cache entries
+    /// have this form, unlike the offset-bearing message printed for a fresh error.
+    fn classify(reason: &str, path: &Path, replaced: bool) -> Option<Self> {
+        match reason {
+            "unsupported: a container without a vertex, pixel, compute or mesh program" => Some(Self::UnusedStage),
+            "malformed shader: no DXIL part" if pc_shader_dll(path) => Some(Self::PcOnly),
+            "unsupported: a descriptor read only as data" if replaced => Some(Self::Replaced),
+            _ => None,
+        }
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            Self::UnusedStage => "stage not used on this path",
+            Self::PcOnly => "PC shader in a package DLL the title does not load",
+            Self::Replaced => "larp ships a replacement",
+        }
+    }
+}
+
 /// What became of one container.
 #[derive(Debug)]
 pub enum Outcome {
@@ -605,6 +640,7 @@ pub struct Counts {
     pub translated: usize,
     pub there: usize,
     pub failed: usize,
+    skipped: BTreeMap<Skip, usize>,
     /// Of `failed`: listed in `prepare-failed.txt` by an earlier prepare, not tried again.
     pub failed_before: usize,
     /// The same container again (in another record or file).
@@ -613,25 +649,38 @@ pub struct Counts {
     pub unreadable: usize,
     /// Of `translated` and `there`: programs larp replaces with its own code in a run.
     pub replaced: usize,
-    /// Of `failed`: programs a run replaces although they do not translate.
+    /// Programs a run replaces although they do not translate.
     pub replaced_without: usize,
     /// Reason → containers it stopped (`failed` and `unreadable`).
     pub reasons: BTreeMap<String, usize>,
 }
 
 impl Counts {
+    fn skipped(&self) -> usize {
+        self.skipped.values().sum()
+    }
+
+    fn skip_summary(&self) -> String {
+        let count = |kind| self.skipped.get(&kind).copied().unwrap_or(0);
+        format!(
+            "{} shaders skipped as expected ({} unused stage, {} PC-only, {} replaced by larp); {} failed",
+            self.skipped(), count(Skip::UnusedStage), count(Skip::PcOnly), count(Skip::Replaced), self.failed
+        )
+    }
+
     fn done(&self) -> usize {
-        self.translated + self.there + self.failed + self.duplicates + self.unreadable
+        self.translated + self.there + self.failed + self.skipped() + self.duplicates + self.unreadable
     }
 
     fn line(&self) -> String {
         format!(
-            "shaders {}/{} translated={} there={} failed={} duplicates={} unreadable={}",
+            "shaders {}/{} translated={} there={} failed={} skipped={} duplicates={} unreadable={}",
             self.done(),
             self.found,
             self.translated,
             self.there,
             self.failed,
+            self.skipped(),
             self.duplicates,
             self.unreadable
         )
@@ -665,13 +714,14 @@ impl Status {
 
 fn end_line(status: Status, seconds: f64, c: &Counts, why: Option<&str>) -> String {
     let mut line = format!(
-        "end {} seconds={seconds:.0} shaders_translated={} shaders_there={} shaders_failed={} pipelines_made=0 \
+        "end {} seconds={seconds:.0} shaders_translated={} shaders_there={} shaders_failed={} shaders_skipped={} pipelines_made=0 \
          pipelines_there=0 pipelines_failed=0 found={} duplicates={} unreadable={} failed_before={} replaced={} \
          replaced_without_translation={}",
         status.name(),
         c.translated,
         c.there,
         c.failed,
+        c.skipped(),
         c.found,
         c.duplicates,
         c.unreadable,
@@ -745,7 +795,11 @@ impl Work<'_> {
     }
 
     /// `why` groups the failures; `detail` is the translator's message for the line.
-    fn fail(&self, name: &str, why: &str, detail: &str, before: bool) {
+    fn fail(&self, name: &str, why: &str, detail: &str, before: bool, skip: Option<Skip>) {
+        if let Some(skip) = skip {
+            lock(&self.out).line(&format!("skipped shader {name} {} (expected: {})", one_line(detail), skip.why()));
+            return self.count(|c| *c.skipped.entry(skip).or_default() += 1);
+        }
         lock(&self.out).line(&format!("failed shader {name} {}", one_line(detail)));
         self.count(|c| {
             c.failed += 1;
@@ -774,17 +828,23 @@ impl Work<'_> {
         }
         // The name a run's log gives the program (`hash=`), and what replacements are named by.
         let name = blake3::hash(&bytes).to_hex()[..16].to_owned();
-        if self.report {
+        let reported_fallback = self.report.then(|| {
             let mut t = translate::Tally::new(self.list);
             translate::translate(source, path, &self.seen_code, &mut t);
+            let fallback = t.selected_fallback;
             lock(&self.tally).merge(t);
-        }
+            fallback
+        }).flatten();
         let key = entry_key(self.build, &bytes).to_hex();
-        if let Some(why) = self.failed_before.get(&key) {
-            if !self.report && self.replace_without(&name, &container) {
+        let refused = |why: &str, message: &str, before| {
+            let replaced = reported_fallback.unwrap_or_else(|| self.replace_without(&name, &container));
+            if replaced {
                 self.count(|c| c.replaced_without += 1);
             }
-            return self.fail(&name, why, why, true);
+            self.fail(&name, why, message, before, Skip::classify(why, path, replaced));
+        };
+        if let Some(why) = self.failed_before.get(&key) {
+            return refused(why, why, true);
         }
         match translate_into(self.cache, self.build, &bytes) {
             Outcome::Translated(shader) => {
@@ -803,10 +863,7 @@ impl Work<'_> {
             }
             Outcome::Failed(why, message) => {
                 lock(&self.failed_now).push(format!("{key} {name} {}", one_line(&why)));
-                if !self.report && self.replace_without(&name, &container) {
-                    self.count(|c| c.replaced_without += 1);
-                }
-                self.fail(&name, &why, &message, false);
+                refused(&why, &message, false);
             }
         }
     }
@@ -872,7 +929,7 @@ impl Work<'_> {
                             .and_then(|i| i.bytes())
                             .map_or_else(|| format!("#{n}"), |b| blake3::hash(&b).to_hex()[..16].to_owned());
                         let why = format!("the translator panicked: {what}");
-                        self.fail(&name, &why, &why, false);
+                        self.fail(&name, &why, &why, false, None);
                     }
                 });
             }
@@ -1025,6 +1082,9 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
                 std::thread::sleep(Duration::from_millis(500));
             }
         });
+        // Deduplication is by container, not file. Never let a PC-only copy mask the same
+        // malformed container in the executable or shader archive.
+        with.sort_by_key(|(path, _)| pc_shader_dll(path));
         for (path, _) in &with {
             if stop_asked() {
                 break;
@@ -1056,6 +1116,7 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
     for (why, n) in reasons {
         out.line(&format!("reason {n} {why}"));
     }
+    out.line(&counts.skip_summary());
     if options.report {
         for l in translate::lines(tally) {
             out.line(&format!("report {l}"));
@@ -1073,7 +1134,7 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
     let stamp = format!(
         "# nativ64-run --prepare: the last prepare that did all it was asked\n\
          base=larp\nbinary={}\nbinary_size={size}\nbinary_mtime={mtime}\nkey={key}\nhost={}\n\
-         shaders_found={}\nshaders_translated={}\nshaders_there={}\nshaders_failed={}\nshaders_failed_before={}\n\
+         shaders_found={}\nshaders_translated={}\nshaders_there={}\nshaders_failed={}\nshaders_skipped={}\nshaders_failed_before={}\n\
          shaders_duplicates={}\nshaders_unreadable={}\nshaders_replaced={}\nshaders_replaced_without_translation={}\n\
          pipelines_made=0\npipelines_there=0\npipelines_failed=0\nseconds={:.0}\nfinished={now}\n",
         binary.display(),
@@ -1082,6 +1143,7 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
         counts.translated,
         counts.there,
         counts.failed,
+        counts.skipped(),
         counts.failed_before,
         counts.duplicates,
         counts.unreadable,
@@ -1098,6 +1160,34 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_skips_require_the_specific_error_and_context() {
+        let rpf = Path::new("shaders.rpf");
+        let dll = Path::new("package/AMD_FidelityFX_Upscaler_Xbox.DLL");
+        let missing = reason(&ShaderError::Malformed("no DXIL part"));
+        let descriptor = reason(&ShaderError::Unsupported { offset: 0x1234, what: "a descriptor read only as data" });
+        let stage = reason(&ShaderError::Unsupported { offset: 0, what: "a container without a vertex, pixel, compute or mesh program" });
+        assert_eq!(Skip::classify(&stage, rpf, false), Some(Skip::UnusedStage));
+        assert_eq!(Skip::classify(&missing, dll, false), Some(Skip::PcOnly));
+        for path in [rpf, Path::new("title.exe"), Path::new("XboxBvhBuilder.dll")] {
+            assert_eq!(Skip::classify(&missing, path, true), None);
+        }
+        assert_eq!(Skip::classify(&descriptor, rpf, true), Some(Skip::Replaced));
+        assert_eq!(Skip::classify(&descriptor, dll, false), None);
+        assert_eq!(Skip::classify("cache: malformed shader: no DXIL part", dll, true), None);
+    }
+
+    #[test]
+    fn skipped_shaders_complete_progress_but_do_not_inflate_failures() {
+        let c = Counts {
+            skipped: [(Skip::UnusedStage, 2), (Skip::PcOnly, 3), (Skip::Replaced, 1)].into(),
+            found: 8, translated: 1, failed: 1, ..Counts::default()
+        };
+        assert_eq!(c.line(), "shaders 8/8 translated=1 there=0 failed=1 skipped=6 duplicates=0 unreadable=0");
+        assert!(end_line(Status::Done, 1.0, &c, None).contains("shaders_failed=1 shaders_skipped=6 "));
+        assert_eq!(c.skip_summary(), "6 shaders skipped as expected (2 unused stage, 3 PC-only, 1 replaced by larp); 1 failed");
+    }
 
     #[test]
     fn options() {

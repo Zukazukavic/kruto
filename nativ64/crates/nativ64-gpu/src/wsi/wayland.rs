@@ -1817,7 +1817,12 @@ impl Dispatch<XdgToplevel, usize> for State {
                     win.bounds = (width > 0 && height > 0).then_some((width, height));
                 }
             }
-            xdg_toplevel::Event::Close => st.out.push(Msg::new(hwnd, WM_CLOSE, 0, 0)),
+            xdg_toplevel::Event::Close => {
+                st.out.push(Msg::new(hwnd, WM_CLOSE, 0, 0));
+                // Not in this crate's tests: a close there would end the test run.
+                #[cfg(not(test))]
+                nativ64::windowing::end_after_close();
+            }
             _ => {}
         }
     }
