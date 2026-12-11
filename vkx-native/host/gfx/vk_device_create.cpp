@@ -109,6 +109,15 @@ bool VkDeviceContext::create_instance_and_device() {
         // A named screen goes first in SDL's list, so the primary display, where the new window goes full screen.
         if (!config_.output_name.empty())
             SDL_SetHint(SDL_HINT_VIDEO_DISPLAY_PRIORITY, config_.output_name.c_str());
+        // HDR needs a Wayland window: an XWayland surface offers sRGB alone, so the game would be told the screen has
+        // no HDR (XDisplayTryEnableHdrMode). SDL opens a Wayland window by itself only on compositors with
+        // wp_fifo_manager_v1 and an XWayland one elsewhere, so where HDR may be shown Wayland is asked for first.
+        // A default-priority hint: an SDL_VIDEO_DRIVER the user set still decides.
+        if (config_.display.hdr_mode != HdrMode::Off) {
+            const char* wayland = std::getenv("WAYLAND_DISPLAY");
+            if (wayland && wayland[0])
+                SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "wayland,x11", SDL_HINT_DEFAULT);
+        }
         if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             window_state_.sdl_initialized = true;
             // Create the toplevel as a normal resizable Vulkan window first and request fullscreen via

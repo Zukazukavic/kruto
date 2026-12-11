@@ -355,7 +355,7 @@ EV(gpu_dlss_hook_stale, "gpu.dlss_hook_stale", W, "-",
 EV(gpu_dlss_hook_anomaly, "gpu.dlss_hook_anomaly", E, "-",
    "DLSS hook invariant checker detected invalid DLSS hook or evaluation parameters (non-finite jitter/MV/camera/HDR values, degenerate camera basis, out-of-range HDR params, or buffer dimension mismatch).",
    "hook= (rr_capture|sr_eval|rr_eval|fg_hudless|fg_eval), kind= (nonfinite|dim_mismatch|bad_camera|out_of_range), frame=, detail=; trace the offending hook or FFX dispatch parameter.")
-EV(gpu_present_info, "gpu.present_info", I, "-", "Presentation milestone (PNG screenshot saved or Blackwell hardware Flip Metering activated).", "-")
+EV(gpu_present_info, "gpu.present_info", I, "-", "Presentation milestone (PNG screenshot saved, Blackwell hardware Flip Metering activated, or what the window's surface offers: what=surface).", "what=surface hdr10=0: no HDR10 on this surface; driver=x11 is an X11 or XWayland window, which offers sRGB alone.")
 EV(gpu_present_metering_rejected, "gpu.present_metering_rejected", W, "-", "The display driver rejected VK_NV_present_metering (non-zero presentConfigFeedback); hardware Flip Metering was disabled and pacing fell back to software targetTime.", "batch=, feedback=, and code= report the rejected batch size and driver feedback bits.")
 EV(gpu_degraded, "gpu.degraded", W, "-", "A graphics feature fell back to a slower or less precise host path.", "Inspect the fallback type and driver capabilities.")
 EV(gpu_rt_local_shadow_unpack_failed, "gpu.rt_local_shadow_unpack_failed", W, "-",

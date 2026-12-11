@@ -31,6 +31,7 @@ struct VkDeviceContext::PresentState {
     bool swapchain_colorspace_ext = false;
     bool hdr_metadata_ext = false;
     std::atomic<bool> surface_supports_hdr10{false};
+    int surface_hdr10_said = -1; // the last surface_supports_hdr10 said (gpu.present_info what=surface), -1: none yet
     bool swapchain_want_hdr10 = false;
     std::atomic<bool> display_hdr_enabled{false};
     std::atomic<float> display_sdr_white_nits{203.0f};
