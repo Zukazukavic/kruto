@@ -507,6 +507,21 @@ pub fn checked_key_caps(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> 
     Ok(drawn)
 }
 
+/// Redraw the button icons as a PlayStation pad's symbols, the L1..R3 lettering from
+/// host-provided outlines. As [`checked_key_caps`]: the caller keeps the stock movie on
+/// error, a missing glyph refuses the whole substitution, and the result is reparsed.
+pub fn checked_playstation(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
+    let missing = std::cell::Cell::new(false);
+    let drawn = playstation::playstation(movie, &|c| {
+        let shape = glyph(c);
+        if shape.is_none() { missing.set(true); }
+        shape
+    })?;
+    if missing.get() { return Err(Refusal::NothingDrawn); }
+    if !same_movie(movie, &drawn) { return Err(Refusal::Unreadable); }
+    Ok(drawn)
+}
+
 fn same_movie(original: &[u8], drawn: &[u8]) -> bool {
     let (Some(a), Some(b)) = (Movie::parse(original), Movie::parse(drawn)) else { return false };
     drawn.get(4..8) == u32::try_from(drawn.len()).ok().map(u32::to_le_bytes).as_ref().map(|n| n.as_slice())

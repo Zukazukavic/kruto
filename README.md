@@ -333,7 +333,9 @@ the mouse, and press F10 to let it go. Mouse movement turns the camera and picks
 the weapon wheel. Hold Shift while moving to sprint. In a vehicle, the movement keys are gas,
 brake and steering. Menus get a pointer: click an item to pick it, scroll to move through a
 list. On the pause map, drag to pan and scroll to zoom around the pointer. **Button prompts
-> Keyboard** (`LARP_PROMPTS=keys`) shows the bound keys on the static button icons.
+> Keyboard** (`LARP_PROMPTS=keys`) shows the bound keys on the static button icons, and
+**Button prompts > PlayStation** (`LARP_PROMPTS=playstation`) draws a PlayStation pad's
+symbols on them, under both engines.
 Animated prompts keep the controller icons.
 
 ### Controllers

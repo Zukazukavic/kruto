@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::promptfont::Fonts;
 use larp_formats::gfx;
-use larp_game::prompts::{Refusal, checked_key_caps};
+use larp_game::prompts::{Refusal, checked_key_caps, checked_playstation};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -164,13 +164,17 @@ fn map_control(input: nativ64::gameinput::pad::PadControl) -> larp_core::pad::Pa
     )
 }
 
-pub(super) fn install(base: usize, hash: &str) -> Result<&'static str, String> {
+/// Whether the icons become PlayStation symbols (`LARP_PROMPTS=playstation`) rather than key caps.
+static PLAYSTATION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn install(base: usize, hash: &str, playstation: bool) -> Result<&'static str, String> {
     let table = larp_game::identify(hash).ok_or("no prompt table for build")?.key_prompts;
     let builder = base + ADDRESS_BUILDER;
     let assign = base + table.string_assign.0 as usize;
     if TITLE.get().is_some() {
         return Err("movie hook already installed".into());
     }
+    let _ = PLAYSTATION.set(playstation);
     crate::loader::movie_pointer(base + table.movie_address_builder.0 as usize, builder, assign, movie_address as *const () as usize)
         .map_err(|e| e.to_string())?;
     // Loader is single-threaded here; no guest can enter until the provider returns.
@@ -187,7 +191,7 @@ pub(super) fn install(base: usize, hash: &str) -> Result<&'static str, String> {
         }
     };
     assert!(TITLE.set(title).is_ok());
-    Ok("keyboard key caps")
+    Ok(if playstation { "PlayStation symbols" } else { "keyboard key caps" })
 }
 
 /// A movie in memory, as the title's address text names it:
@@ -295,7 +299,9 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match checked_key_caps(&original, &glyph) {
+    let playstation = PLAYSTATION.get().copied().unwrap_or(false);
+    let checked = if playstation { checked_playstation(&original, &glyph) } else { checked_key_caps(&original, &glyph) };
+    let warning = match checked {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -308,7 +314,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            tracing::info!(bytes = redrawn.len(), "prompts: keyboard labels drawn");
+            tracing::info!(bytes = redrawn.len(), playstation, "prompts: button labels drawn");
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,

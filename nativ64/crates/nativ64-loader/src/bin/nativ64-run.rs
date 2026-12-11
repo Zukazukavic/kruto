@@ -271,7 +271,7 @@ fn main() -> ExitCode {
             native_modules,
             // Hash the same source PE we map, before relocation or any provider writes. vkx
             // places its own observation rules.
-            patches: if vkx { vkx_patches() } else { Some(nativ64_larp::provider(&data, check)) },
+            patches: if vkx { vkx_patches(&data) } else { Some(nativ64_larp::provider(&data, check)) },
             imports: if vkx { vkx_import_hook() } else { Some(nativ64_larp::import_hook()) },
             ..LoadOptions::default()
         },
@@ -367,9 +367,16 @@ fn main() -> ExitCode {
 #[cfg(feature = "vkx")]
 const VKX_RULE_GROUPS: &str = "stream,memory,graphics,timing";
 
+/// vkx's rules, then the larp hook set that does not depend
+/// on the renderer: the button-prompt redraw (`LARP_PROMPTS`).
 #[cfg(feature = "vkx")]
-fn vkx_patches() -> Option<nativ64_loader::patch::Provider> {
-    Some(nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches()))
+fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
+    let vkx = nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches());
+    let larp_sets = nativ64_larp::vkx_provider(source_pe);
+    Some(nativ64_loader::patch::Provider::new(move |patcher| {
+        (vkx.0)(patcher);
+        (larp_sets.0)(patcher);
+    }))
 }
 
 /// F7's frame capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
@@ -413,7 +420,7 @@ fn vkx_settings() -> &'static nativ64_vkx::settings::Settings {
 }
 
 #[cfg(not(feature = "vkx"))]
-fn vkx_patches() -> Option<nativ64_loader::patch::Provider> {
+fn vkx_patches(_source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     None
 }
 #[cfg(feature = "vkx")]

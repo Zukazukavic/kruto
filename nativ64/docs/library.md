@@ -143,7 +143,8 @@ and `HoldA` holds A. Without `SprintMode`, a custom sprint key still presses A.
 For a ground driver, forward and back become gas and brake. Left and right steer, and
 the interact key sounds the horn. These rules do not apply to a passenger or pilot.
 
-Set `LARP_PROMPTS=keys` to request key labels for supported static pad icons. If the icon
+Set `LARP_PROMPTS=keys` to request key labels for supported static pad icons, or
+`LARP_PROMPTS=playstation` for a PlayStation pad's symbols (placed under vkx too). If the icon
 movie cannot be redrawn, the game keeps its original icons. A label names a button, not its current action. Animated prompts stay stock. Reconnecting a pad does not change
 the labels. Restart to change maps or prompt style.
 

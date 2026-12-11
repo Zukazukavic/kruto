@@ -210,11 +210,42 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
             }
         }
     }
-    match input_gate(std::env::var("LARP_PROMPTS").as_deref() == Ok("keys"), range_source_matches, true) {
+    let style = prompt_style();
+    match input_gate(style.is_some(), range_source_matches, true) {
         Err(why) => skipped("prompts", why),
-        Ok(()) => done("prompts", prompts::install(base, hash), QUIET),
+        Ok(()) => done("prompts", prompts::install(base, hash, style == Some(PromptStyle::PlayStation)), QUIET),
     }
     RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptStyle { Keys, PlayStation }
+
+/// `LARP_PROMPTS`: `keys` for key caps, `playstation` for a PlayStation pad's symbols; else stock.
+fn prompt_style() -> Option<PromptStyle> {
+    match std::env::var("LARP_PROMPTS").as_deref() {
+        Ok("keys") => Some(PromptStyle::Keys),
+        Ok("playstation") => Some(PromptStyle::PlayStation),
+        _ => None,
+    }
+}
+
+/// The button-prompt hook, for an engine that places no other larp hook set (vkx): the same
+/// build check and source PE check as [`install`]; nothing when `LARP_PROMPTS` asks for no
+/// redraw.
+pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, range_source_matches: bool) {
+    let Some(style) = prompt_style() else { return };
+    if let Err(why) = check {
+        skipped("prompts", &why);
+        return;
+    }
+    if let Err(why) = input_gate(true, range_source_matches, true) {
+        skipped("prompts", why);
+        return;
+    }
+    let base = p.base() as usize;
+    let hash = table_key();
+    loader::with_patcher(p, || done("prompts", prompts::install(base, hash, style == PromptStyle::PlayStation), QUIET));
 }
 
 // Called only after check_build accepts the mapped image. A request by itself never

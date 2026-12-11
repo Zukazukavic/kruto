@@ -107,7 +107,8 @@ See [Direct mouse and keyboard prompts](library.md#direct-mouse-and-keyboard-pro
 for the button each mode sends. A PC bindings file still takes precedence.
 
 Choose **Button prompts > Keyboard** (`LARP_PROMPTS=keys`) to show the bound keys on
-static pad icons. Stock (`xbox`) keeps the Xbox icons. This choice is independent of
+static pad icons, or **PlayStation** (`LARP_PROMPTS=playstation`) for a PlayStation pad's
+symbols (both engines). Stock (`xbox`) keeps the Xbox icons. This choice is independent of
 the camera. The labels do not change with the action or the last device used.
 
 ## Controllers

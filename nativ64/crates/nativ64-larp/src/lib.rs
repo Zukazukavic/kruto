@@ -169,6 +169,17 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
     })
 }
 
+/// The larp hook set the vkx engine takes (it places vkx's own patches instead of the rest): the
+/// button-prompt redraw, when `LARP_PROMPTS` asks for one. The same build check and source PE
+/// check as [`provider`].
+pub fn vkx_provider(source_pe: &[u8]) -> Provider {
+    let range_source_matches = hooks::range_allocator::matches_source(source_pe);
+    Provider::new(move |patcher| {
+        let check = glue::check_build(patcher);
+        hooks::install_vkx_sets(patcher, check, range_source_matches);
+    })
+}
+
 /// The import binding hook: the title's imports of its ray-tracing structure builder are bound
 /// to forwarders that call the builder until the provider arms them ([`imports`]); the
 /// upscaler's only with `LARP_UPSCALER` on.

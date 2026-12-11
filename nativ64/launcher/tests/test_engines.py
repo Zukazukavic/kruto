@@ -131,7 +131,8 @@ class RunnerReadsTheSwitches(unittest.TestCase):
         runner = (root / "crates/nativ64-loader/src/bin/nativ64-run.rs").read_text()
         # Read elsewhere: nativ64's own (input, sound, threads, windows) or a variable the
         # environment hands to the driver.
-        elsewhere = {"NVPRESENT_ENABLE_SMOOTH_MOTION", "LARP_DSP_GAIN", "LARP_DSP_CONVOLVE"}
+        # LARP_PROMPTS: larp's button-prompt hook, placed under vkx too (nativ64-larp).
+        elsewhere = {"NVPRESENT_ENABLE_SMOOTH_MOTION", "LARP_DSP_GAIN", "LARP_DSP_CONVOLVE", "LARP_PROMPTS"}
         for s in TABLE.for_engine("vkx"):
             if not s.var or s.var in elsewhere or not s.var.startswith(("NATIV64_VKX_", "LARP_")):
                 continue

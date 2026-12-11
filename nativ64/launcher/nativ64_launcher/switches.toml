@@ -664,16 +664,17 @@ choices = [
 
 [[switch]]
 var = "LARP_PROMPTS"
-engines = ["larp"]
+engines = ["larp", "vkx"]
 group = "console"
 page = "controls"
 section = "Keyboard and mouse"
 label = "Button prompts"
-description = "Keyboard shows keys for pad buttons using the active bindings at startup. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
+description = "Keyboard shows keys for pad buttons using the active bindings at startup. PlayStation shows cross, circle, square, triangle, L1/R1/L2/R2, the touchpad and Options. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
 default = ""
 choices = [
   { value = "", label = "Use environment (normally stock)" },
   { value = "xbox", label = "Stock" }, { value = "keys", label = "Keyboard" },
+  { value = "playstation", label = "PlayStation" },
 ]
 
 [[switch]]
