@@ -10,12 +10,9 @@ The port has been tested on one machine with two graphics cards (see [Tested on]
 
 Use the release tarball. You do not need `build.sh` unless you are building from source.
 
-1. Download every `nativ64-linux-1.5.0-x86_64.tar.zst.part-*` file and the `.sha256` file into
-   one folder. The tarball is split into parts to fit the forge's upload limit. Join them, check
-   and unpack:
+1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   cat nativ64-linux-1.5.0-x86_64.tar.zst.part-* > nativ64-linux-1.5.0-x86_64.tar.zst
    sha256sum -c nativ64-linux-1.5.0-x86_64.tar.zst.sha256
    tar -xf nativ64-linux-1.5.0-x86_64.tar.zst
    cd nativ64-linux-1.5.0-x86_64
