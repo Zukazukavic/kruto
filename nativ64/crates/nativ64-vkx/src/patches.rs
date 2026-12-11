@@ -267,6 +267,12 @@ fn preferred_base(pe: &[u8]) -> u64 {
 /// Places the rules of `groups` (comma-separated, e.g. "stream,memory") that `switches` turn on.
 /// Needs the loader's source bytes ([`Patcher::source`]).
 pub fn provider(groups: &str, switches: Switches) -> Provider {
+    provider_leaving_out(groups, switches, Vec::new())
+}
+
+/// [`provider`] with the rules named in `left_out` bound but not placed (the settings'
+/// [`crate::settings::Settings::left_out_rules`]): their spots keep the game's own code.
+pub fn provider_leaving_out(groups: &str, switches: Switches, left_out: Vec<&'static str>) -> Provider {
     let groups = CString::new(groups).unwrap_or_default();
     Provider::new(move |p: &mut Patcher| {
         crate::watchdog::arm(p);
@@ -334,6 +340,12 @@ pub fn provider(groups: &str, switches: Switches) -> Provider {
             };
             if s.bound == 0 {
                 place.result = Err(text(s.why));
+                out.push(place);
+                continue;
+            }
+            if left_out.contains(&name.as_str()) {
+                eprintln!("nativ64: vkx hooks: {name} left out (the game's own HUD layout)");
+                place.result = Err("left out: the game's own HUD layout".into());
                 out.push(place);
                 continue;
             }

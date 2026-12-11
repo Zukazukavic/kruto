@@ -137,12 +137,12 @@ choices = [
 
 [[switch]]
 var = "LARP_HUD_PLACEMENT"
-engines = ["larp"]
+engines = ["larp", "vkx"]
 group = "engine"
 page = "graphics"
 section = "Ultrawide"
 label = "Radar placement"
-description = "Only affects native ultrawide output. Keep the radar within the centered 16:9 area or move it to the screen edge. Screen edge is experimental: a HUD piece can come out stretched for a frame."
+description = "Only affects native ultrawide output. Keep the radar within the centered 16:9 area or move it to the screen edge. Screen edge is experimental: a HUD piece can come out stretched for a frame. Under vkx, screen edge uses the game's own HUD layout and moves the whole HUD."
 experiment = true
 default = ""
 choices = [

@@ -367,11 +367,11 @@ fn main() -> ExitCode {
 #[cfg(feature = "vkx")]
 const VKX_RULE_GROUPS: &str = "stream,memory,graphics,timing";
 
-/// vkx's rules, then the larp hook sets that do not depend
+/// vkx's rules (less those the settings leave out), then the larp hook sets that do not depend
 /// on the renderer: the DualSense's pad effects and the button-prompt redraw (`LARP_PROMPTS`).
 #[cfg(feature = "vkx")]
 fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
-    let vkx = nativ64_vkx::patches::provider(VKX_RULE_GROUPS, vkx_settings().switches());
+    let vkx = nativ64_vkx::patches::provider_leaving_out(VKX_RULE_GROUPS, vkx_settings().switches(), vkx_settings().left_out_rules());
     let larp_sets = nativ64_larp::vkx_provider(source_pe);
     Some(nativ64_loader::patch::Provider::new(move |patcher| {
         (vkx.0)(patcher);

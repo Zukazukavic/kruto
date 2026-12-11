@@ -164,7 +164,9 @@ scene fills the screen and the HUD is drawn in a centered 16:9 area. In that mod
 no HUD tracking at all. `LARP_HUD_PLACEMENT='screen edges'` is experimental: larp then
 tracks which overlay writes carry a corrected picture, fixed for the whole run at startup.
 After an indirect write or a mixed overlay update it can stretch a piece of the HUD for a
-frame. These settings do not change the window or the camera FOV.
+frame. These settings do not change the window or the camera FOV. Under vkx,
+`screen edges` leaves out vkx's ultrawide UI rules instead, so the game lays its whole HUD
+out to the screen's edges itself; `LARP_HUD_SCALE` has no counterpart there.
 
 ## Windowing (`src/windowing.rs`)
 

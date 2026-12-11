@@ -281,7 +281,7 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         "vkx setting:  frame rate 60 fps (timing rules on), fov the game's scale 115%\n",
         "vkx setting:  game settings: motion_blur off, lod_scale 150\n",
         "vkx setting:  overlay frame at top-right (F9 steps it: off, fps, frame, full), building-shaders line on\n",
-        "vkx note:     LARP_HUD_PLACEMENT=screen edges: no counterpart under vkx; the HUD stays centred\n",
+        "vkx note:     LARP_HUD_PLACEMENT=screen edges: the game's own HUD layout (vkx's ultrawide UI rules left out)\n",
     ] {
         assert!(set.contains(line), "{line}{set}");
     }

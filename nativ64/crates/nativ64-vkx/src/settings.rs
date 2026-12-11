@@ -12,7 +12,8 @@
 //! - `LARP_DLSS_PATH`: the NGX model folder ([`crate::device::dlss_model_dir`] reads it).
 //! - `LARP_RESOLUTION`: the native display mode at that size (the display-size rules), and at an
 //!   ultrawide size the ultrawide layout, its HUD centred in 16:9 (`LARP_HUD_PLACEMENT` unset or
-//!   `centered`; `screen edges` has no counterpart: centred, with a note).
+//!   `centered`); `screen edges` leaves out vkx's UI layout rules ([`HUD_LAYOUT_RULES`]), so the
+//!   game lays its HUD out to the screen's edges itself (the camera keeps the wide view).
 //! - `NATIV64_WINDOW` and `NATIV64_WINDOW_SIZE`: fullscreen, or the window's size.
 //! - `NATIV64_OUTPUT`: the screen to open on by connector name, full screen there (over both).
 //! - `NATIV64_GPU`: the Vulkan device to run on (a part of its name: the launcher's card identity).
@@ -63,6 +64,8 @@ pub struct Settings {
     pub rr_pretransp: bool,
     pub display: Option<(u32, u32)>,
     pub ultrawide: bool,
+    /// `LARP_HUD_PLACEMENT=screen edges` at an ultrawide size: [`HUD_LAYOUT_RULES`] are left out.
+    pub hud_edges: bool,
     pub graphics_preset: Option<String>,
     pub checking: bool,
     /// F7 takes two frames' passes into a capture folder, the draws under the screen's centre one
@@ -251,7 +254,8 @@ pub fn from_env_at(
         if ultrawide_size(d) {
             s.ultrawide = true;
             if get("LARP_HUD_PLACEMENT").as_deref().map(str::trim) == Some("screen edges") {
-                s.notes.push("LARP_HUD_PLACEMENT=screen edges: no counterpart under vkx; the HUD stays centred".into());
+                s.hud_edges = true;
+                s.notes.push("LARP_HUD_PLACEMENT=screen edges: the game's own HUD layout (vkx's ultrawide UI rules left out)".into());
             }
         }
     }
@@ -382,7 +386,23 @@ fn pipeline_cache_dir(get: &impl Fn(&str) -> Option<String>) -> Option<std::path
     }
 }
 
+/// vkx's ultrawide rules that lay the UI out in a centred 16:9 area. Without them the game's own
+/// code lays its HUD out to the screen's edges at an ultrawide size; the camera's wide view does
+/// not depend on them (checked at 3440x1440: round wheels, the scene unstretched).
+pub const HUD_LAYOUT_RULES: [&str; 5] = [
+    "graphics.ultrawide-aspect-ratio",
+    "graphics.ultrawide-ui-safezone",
+    "graphics.ultrawide-ui-safezone-panel",
+    "graphics.ultrawide-scaleform-viewport",
+    "graphics.ultrawide-scaleform-scalemode",
+];
+
 impl Settings {
+    /// The rules bound but not placed for these settings.
+    pub fn left_out_rules(&self) -> Vec<&'static str> {
+        if self.hud_edges { HUD_LAYOUT_RULES.to_vec() } else { Vec::new() }
+    }
+
     /// The observation rules' switches: their host's defaults, with the launcher's settings on top.
     pub fn switches(&self) -> Switches {
         let mut sw = Switches::default();
@@ -774,7 +794,12 @@ mod tests {
             ("LARP_HUD_PLACEMENT", "screen edges"),
         ]);
         assert_eq!(edges.switches().ultrawide, 1);
-        assert!(edges.notes[0].contains("centred"));
+        assert!(edges.hud_edges);
+        assert_eq!(edges.left_out_rules(), HUD_LAYOUT_RULES.to_vec());
+        assert!(edges.notes[0].contains("left out"));
+        assert!(s.left_out_rules().is_empty(), "centred by default");
+        let narrow = env(&[("LARP_RESOLUTION", "2560x1440"), ("LARP_HUD_PLACEMENT", "screen edges")]);
+        assert!(narrow.left_out_rules().is_empty(), "16:9 has no ultrawide rules to leave out");
     }
 
     #[test]
