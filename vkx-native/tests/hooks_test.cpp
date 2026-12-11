@@ -6,10 +6,12 @@
 #include "game_events.h"
 #include "guest_hook.h"
 #include "patch_site.h"
+#include "preset_overrides.h"
 #include "vkx.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -253,6 +255,41 @@ void preset_fields_checks() {
     check("preset_fields_refuses_no_equals", bind("sharpen") == -2);
 }
 
+// The interface plane at native display sizes (preset_overrides.h): asked for at every size but 3840x2160, with the
+// UI pool sized for its two 3840x2160 buffers and two targets at the display's size.
+void interface_plane_checks() {
+    using namespace host::app;
+    check("interface_plane_wanted_but_at_4k", interface_plane_wanted(3440, 1440) && interface_plane_wanted(2560, 1440) &&
+                                                  interface_plane_wanted(1920, 1080) &&
+                                                  !interface_plane_wanted(3840, 2160) && !interface_plane_wanted(0, 0));
+    // The console's own sizes: 64 MiB is two 3840x2160 targets, 82 MiB (Series S) adds two 1920x1080 ones.
+    check("interface_plane_pool_matches_the_console", interface_plane_ui_pool_bytes(1920, 1080) == 0x5200000u &&
+                                                          interface_plane_ui_pool_bytes(3840, 2160) == 0x8000000u &&
+                                                          interface_plane_ui_pool_bytes(3440, 1440) == 0x6a00000u &&
+                                                          interface_plane_ui_pool_bytes(5120, 2160) == 0x9600000u);
+    auto settings = [](uint32_t w, uint32_t h, uint8_t* fw) {
+        PresetOverrideConfig cfg;
+        cfg.display_width = w;
+        cfg.display_height = h;
+        std::memset(fw, 0xee, 0x1000);
+        preset_overrides_apply_to_struct(fw, cfg);
+    };
+    auto u32 = [](const uint8_t* fw, size_t at) {
+        uint32_t v = 0;
+        std::memcpy(&v, fw + at, 4);
+        return v;
+    };
+    using namespace fw_settings_offset;
+    static uint8_t fw[0x1000];
+    settings(3440, 1440, fw);
+    const bool plane = fw[kUiOverlay] == 1 && u32(fw, kUiOverlayWidth) == 3840u && u32(fw, kUiOverlayHeight) == 2160u &&
+                       u32(fw, kResolutionWidth) == 3440u && u32(fw, kResolutionHeight) == 1440u;
+    settings(3840, 2160, fw);
+    const bool at_4k = fw[kUiOverlay] == 0 && u32(fw, kUiOverlayWidth) == 0xeeeeeeeeu &&
+                       u32(fw, kResolutionWidth) == 3840u;
+    check("interface_plane_settings", plane && at_4k);
+}
+
 // The shared port's check (test_game_events.cpp 3c): physical entries (R14 >= RAX) retire [RCX, RCX + R9), virtual
 // ones nothing; the replayed cmov selects the size, stored at rdi+0xbc20, with the stock flags; everything else kept.
 void release_small_slab() {
@@ -345,6 +382,7 @@ int main() {
     host::app::guest_hook_configure();
     binder_checks();
     preset_fields_checks();
+    interface_plane_checks();
     release_small_slab();
     free_mip_block();
     std::printf("%s: %d failed\n", failures ? "FAIL" : "PASS", failures);

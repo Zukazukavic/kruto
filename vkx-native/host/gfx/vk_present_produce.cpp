@@ -33,6 +33,10 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             payload->source_ref->release();
             payload->source_ref = nullptr;
         }
+        if (payload->interface_ref) {
+            payload->interface_ref->release();
+            payload->interface_ref = nullptr;
+        }
     };
     auto fail_produce = [&](int32_t hr) {
         release_produce_state();
@@ -275,6 +279,81 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
     if (dlss_fg_active_ && fg_sub_w > 0 && fg_sub_h > 0) {
         dlss_fg_note_present_subrect(this, fg_sub_w, fg_sub_h);
     }
+
+    // The interface plane (interface_plane_draw.h), placed once and laid over every picture this present makes, real
+    // and generated, before anything reads the picture back. Both planes cover the whole screen on the console: the
+    // interface goes where the picture is, its aspect kept. Nothing until the title has drawn into it.
+    Image* const iface_img = payload->interface_ref;
+    InterfacePlane iface{};
+    bool iface_on = false;
+    if (iface_img && iface_img->initialized.load(std::memory_order_acquire)) {
+        InterfacePlaneDraw& ipd = present_->interface_plane_draw;
+        const D3D12Rect& ir = req.interface_src_rect;
+        int32_t is[4] = {std::clamp<int32_t>(ir.left, 0, int32_t(iface_img->width)),
+                         std::clamp<int32_t>(ir.top, 0, int32_t(iface_img->height)),
+                         std::clamp<int32_t>(ir.right, 0, int32_t(iface_img->width)),
+                         std::clamp<int32_t>(ir.bottom, 0, int32_t(iface_img->height))};
+        if (is[2] <= is[0] || is[3] <= is[1]) {
+            is[0] = is[1] = 0;
+            is[2] = int32_t(iface_img->width);
+            is[3] = int32_t(iface_img->height);
+        }
+        if (!(iface_img->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            ipd.skipped("not_sampled", uint32_t(iface_img->format), uint32_t(iface_img->usage), "");
+        } else {
+            ViewKey key;
+            key.format = iface_img->format;
+            std::string why;
+            ImageView* v = get_view(iface_img, key, why);
+            iface.view = v ? ensure_image_view(v) : VK_NULL_HANDLE;
+            if (!iface.view)
+                ipd.skipped("no_view", uint32_t(iface_img->format), uint32_t(iface_img->usage), why.c_str());
+        }
+        const float* d = req.interface_dst_rect;
+        const bool iface_full = d[0] == 0.0f && d[1] == 0.0f && d[2] == 1.0f && d[3] == 1.0f;
+        PresentRect a = iface_full ? fit_aspect_rect(is[2] - is[0], is[3] - is[1], dst_r.x0, dst_r.y0, dst_r.x1, dst_r.y1)
+                                   : PresentRect{int32_t(d[0] * float(tw)), int32_t(d[1] * float(th)),
+                                                 int32_t(d[2] * float(tw)), int32_t(d[3] * float(th))};
+        a.x0 = std::clamp(a.x0, 0, int32_t(tw)), a.x1 = std::clamp(a.x1, 0, int32_t(tw));
+        a.y0 = std::clamp(a.y0, 0, int32_t(th)), a.y1 = std::clamp(a.y1, 0, int32_t(th));
+        if (iface.view && a.x1 > a.x0 && a.y1 > a.y0) {
+            iface.image = iface_img->image;
+            iface.width = iface_img->width;
+            iface.height = iface_img->height;
+            iface.uv[0] = float(is[0]) / float(iface_img->width);
+            iface.uv[1] = float(is[1]) / float(iface_img->height);
+            iface.uv[2] = float(is[2]) / float(iface_img->width);
+            iface.uv[3] = float(is[3]) / float(iface_img->height);
+            iface.area = {{a.x0, a.y0}, {uint32_t(a.x1 - a.x0), uint32_t(a.y1 - a.y0)}};
+            iface_on = true;
+            ipd.note(iface_img->width, iface_img->height, uint32_t(iface_img->format), req.interface_color_space, is,
+                     iface.area, tw, th);
+        }
+    }
+    // The ring slot's colour view, made on first use (the slot's other handles go with it, destroy_ring_slot).
+    auto attachment_view = [&](PresentRingSlot& slot) {
+        if (slot.attachment_view == VK_NULL_HANDLE) {
+            VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+            usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, &usage};
+            vi.image = slot.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = slot.format;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device_, &vi, nullptr, &slot.attachment_view) != VK_SUCCESS)
+                slot.attachment_view = VK_NULL_HANDLE;
+        }
+        return slot.attachment_view;
+    };
+    // Leaves the slot's image in TRANSFER_DST_OPTIMAL.
+    auto draw_interface = [&](VkCommandBuffer cmd, PresentRingSlot& slot, VkImageLayout from,
+                              VkPipelineStageFlags2 from_stage, VkAccessFlags2 from_access) {
+        present_->interface_plane_draw.record(
+            *this, cmd,
+            perf_hud_target(slot.image, active_ring_format, ring_cs, tw, th, display_hdr_state().paper_white_nits),
+            attachment_view(slot), from, from_stage, from_access, iface);
+    };
+    const bool present_reads_aliased = (src && src->rt_pool_shared_memory) || (iface_on && iface_img->rt_pool_shared_memory);
 
     // Opt-in Stage 5C DLSS Frame Generation / Multi-Frame Generation on gfx_submit (strict console FIFO order on q0).
     // Loads the immutable `FgBundle` published by Close() once and pins it whole on `Retire::callbacks` until q0
@@ -700,6 +779,11 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                                                         frame_dump_->dump_cursor, rb_bytes, gen_dump_slot);
                     }
                     VkImageLayout glast = VK_IMAGE_LAYOUT_GENERAL;
+                    if (iface_on) { // the interface over the generated picture, before any dump reads it
+                        draw_interface(gcmd, gring, glast, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                       VK_ACCESS_2_MEMORY_WRITE_BIT);
+                        glast = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    }
                     if (gen_copy_dst != VK_NULL_HANDLE) {
                         cmd_image_barrier(
                             gcmd, layout_barrier(gring.image, VK_IMAGE_ASPECT_COLOR_BIT, glast,
@@ -758,10 +842,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                         });
                         {
                             const uint64_t present_pass_mask[4]{};
-                            const bool src_aliased = src && src->rt_pool_shared_memory;
                             record_peer_batch_meta_locked(0, g_vk_serial, present_pass_mask,
-                                                          /*has_unknown_pass=*/src_aliased,
-                                                          /*may_read_images=*/src_aliased,
+                                                          /*has_unknown_pass=*/present_reads_aliased,
+                                                          /*may_read_images=*/present_reads_aliased,
                                                           /*may_access_buffers=*/false);
                         }
                         present_->last_q0_serial = std::max(present_->last_q0_serial, g_vk_serial);
@@ -784,6 +867,10 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
                         if (g == 1) {
                             src->retain();
                             gentry.release_objects.push_back(src);
+                        }
+                        if (iface_on) { // the interface plane is read until this q0 submission completes
+                            iface_img->retain();
+                            gentry.release_objects.push_back(iface_img);
                         }
                         // Pin the whole FG bundle + captures until this q0 submission completes.
                         gentry.callbacks.push_back(
@@ -1056,6 +1143,9 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         bl.filter = (src_w == dst_w && src_h == dst_h) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
         vkCmdBlitImage2(cmd, &bl);
     }
+    if (iface_on) // the interface over the picture, before any readback of it
+        draw_interface(cmd, ring, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
     if (present_overlay)
         present_overlay(cmd, ring.image, active_ring_format, tw, th, real_ring_idx);
 
@@ -1125,9 +1215,8 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
             [&] { post_ring_write(cmd, vk_serial, ll_present_id, /*ll_oob=*/false, pbr.post_tsc(), ticket); });
         {
             const uint64_t present_pass_mask[4]{};
-            const bool src_aliased = src && src->rt_pool_shared_memory;
-            record_peer_batch_meta_locked(0, vk_serial, present_pass_mask, /*has_unknown_pass=*/src_aliased,
-                                          /*may_read_images=*/src_aliased, /*may_access_buffers=*/false);
+            record_peer_batch_meta_locked(0, vk_serial, present_pass_mask, /*has_unknown_pass=*/present_reads_aliased,
+                                          /*may_read_images=*/present_reads_aliased, /*may_access_buffers=*/false);
         }
         present_->last_q0_serial = vk_serial;
         for (uint32_t q = 1; q < kMaxQueues; ++q)
@@ -1152,6 +1241,10 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         entry.brackets = pbr.finish();
         src->retain(); // the blit reads it until this q0 submission completes
         entry.release_objects.push_back(src);
+        if (iface_on) { // and the interface plane
+            iface_img->retain();
+            entry.release_objects.push_back(iface_img);
+        }
         if (use_fg_backbuffer || ring_seeded_general) {
             entry.callbacks.push_back([b = fg_bundle, d = fg_depth_ref, m = fg_mv_ref, hl = fg_hudless_ref] {});
         }
@@ -1196,7 +1289,7 @@ void VkDeviceContext::produce_present_on_submit_worker(const std::shared_ptr<vk_
         commit.finish_and_unlock(std::move(entry));
     }
 
-    // Retire now owns `src`; drop enqueue's reference before handing off to gfx_present.
+    // Retire now owns `src` (and the interface plane); drop enqueue's references before handing off to gfx_present.
     release_produce_state();
 
     DisplayItem item{};

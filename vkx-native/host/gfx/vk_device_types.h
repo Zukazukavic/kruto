@@ -194,6 +194,8 @@ struct PresentRingSlot {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE; // non-null when created with STORAGE_BIT for direct-to-ring DLSS-FG
+    // A colour view the interface plane is drawn through (interface_plane_draw.h), made on first use by gfx_submit.
+    VkImageView attachment_view = VK_NULL_HANDLE;
     uint32_t width = 0;
     uint32_t height = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -284,6 +286,7 @@ struct PresentPayload {
     VkDeviceContext* owner = nullptr; // non-null while reserved_slots need releasing on destruction
     PresentRequest req{};
     Image* source_ref = nullptr; // retained on enqueue, released by produce or ~PresentPayload
+    Image* interface_ref = nullptr; // req.interface_plane, the same
     uint64_t frame = 0;          // 0-based frame index assigned at enqueue (1-based present_frame = frame + 1)
     uint64_t busy_base = UINT64_MAX;
     uint64_t last_exec_ticket = 0;

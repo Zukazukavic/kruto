@@ -178,6 +178,8 @@ set(VKX_GLSL
     "im_depth_downsample.frag|im_depth_downsample_m3_frag.inc|-DMODE=3"
     "perf_hud.vert|perf_hud_vert.inc|"
     "perf_hud.frag|perf_hud_frag.inc|"
+    "interface_plane.vert|interface_plane_vert.inc|"
+    "interface_plane.frag|interface_plane_frag.inc|"
     "rt_patch_instances.comp|rt_patch_instances_comp.inc|"
     "rt_patch_instances.comp|rt_patch_instances_check_comp.inc|-DRT_CHECK_INVARIANTS"
     "rt_unpack_rage.comp|rt_unpack_rage_comp.inc|"

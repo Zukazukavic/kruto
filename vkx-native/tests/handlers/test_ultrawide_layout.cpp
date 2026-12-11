@@ -341,7 +341,20 @@ void test_scaleform_init_viewport() {
     const bool ok16_9 =
         approx(read_f(desc, 0x00), 0.0f) && approx(read_f(desc, 0x10), 1920.0f) && approx(read_f(desc, 0x18), 1920.0f);
 
-    host::test::report("ultrawide_scaleform_init_viewport", uw_ok && fallback_ok && ok16_9);
+    // 4. The interface plane on a 3440x1440 display: the service is its 3840x2160 buffer, which is the buffer.
+    ultrawide_layout_configure(3440u, 1440u);
+    di.w = 3840u;
+    di.h = 2160u;
+    g_sf_rect[0] = 0;
+    g_sf_rect[1] = 0;
+    g_sf_rect[2] = 3840;
+    g_sf_rect[3] = 2160;
+    ultrawide_scaleform_init_viewport(desc.data(), 4u);
+    const bool plane_ok = approx(read_f(desc, 0x00), 0.0f) && approx(read_f(desc, 0x04), 0.0f) &&
+                          approx(read_f(desc, 0x10), 3840.0f) && approx(read_f(desc, 0x14), 2160.0f) &&
+                          approx(read_f(desc, 0x18), 3840.0f) && approx(read_f(desc, 0x1c), 2160.0f);
+
+    host::test::report("ultrawide_scaleform_init_viewport", uw_ok && fallback_ok && ok16_9 && plane_ok);
 }
 
 // ------------------------------------------------------------------ 5. Scaleform apply viewport & scale mode

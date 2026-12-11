@@ -357,6 +357,12 @@ EV(gpu_dlss_hook_anomaly, "gpu.dlss_hook_anomaly", E, "-",
    "hook= (rr_capture|sr_eval|rr_eval|fg_hudless|fg_eval), kind= (nonfinite|dim_mismatch|bad_camera|out_of_range), frame=, detail=; trace the offending hook or FFX dispatch parameter.")
 EV(gpu_present_info, "gpu.present_info", I, "-", "Presentation milestone (PNG screenshot saved or Blackwell hardware Flip Metering activated).", "-")
 EV(gpu_present_metering_rejected, "gpu.present_metering_rejected", W, "-", "The display driver rejected VK_NV_present_metering (non-zero presentConfigFeedback); hardware Flip Metering was disabled and pacing fell back to software targetTime.", "batch=, feedback=, and code= report the rejected batch size and driver feedback bits.")
+EV(gpu_interface_plane, "gpu.interface_plane", I, "-",
+   "The title presents its interface on a plane of its own (PresentX's second plane, preset_overrides.h) and vkx lays it over the picture: said for each new size, format or placement.",
+   "size=, format=, colour_space=, src= (the plane's rectangle), dst= (where it goes on the target), target=.")
+EV(gpu_interface_plane_skipped, "gpu.interface_plane_skipped", E, "-",
+   "The interface plane could not be laid over the picture, so the frame shows no interface (start screen, menus, HUD): said once per reason.",
+   "reason= (not_sampled|no_view|pipeline|target_view), format=, usage=, text=; not_sampled: the plane's image was made without SAMPLED usage.")
 EV(gpu_degraded, "gpu.degraded", W, "-", "A graphics feature fell back to a slower or less precise host path.", "Inspect the fallback type and driver capabilities.")
 EV(gpu_rt_local_shadow_unpack_failed, "gpu.rt_local_shadow_unpack_failed", W, "-",
    "The host RT local shadowmask 6-bit-to-8-bit unpack compute pass failed to resolve or dispatch.",

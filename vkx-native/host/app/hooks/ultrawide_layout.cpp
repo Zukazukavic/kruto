@@ -396,7 +396,8 @@ void __attribute__((ms_abi)) ultrawide_safezone_layout_children(uint8_t* self, c
 }
 
 // 4. Replaces sub_1422b1860 (0x1422b1860, 266 B): initializes Scaleform viewport descriptor with centered Left/Top
-//    from fwuiDisplayInfo_GetDisplayRect and full BufferWidth = display_w on ultrawide displays.
+//    from fwuiDisplayInfo_GetDisplayRect and full BufferWidth = display_w on ultrawide displays, where the interface
+//    is drawn at the display's size.
 void __attribute__((ms_abi)) ultrawide_scaleform_init_viewport(uint8_t* out_vp, uint32_t param2) {
     using namespace host::app;
     void* const svc = *g_sf_init_render_service_ptr;
@@ -410,10 +411,16 @@ void __attribute__((ms_abi)) ultrawide_scaleform_init_viewport(uint8_t* out_vp, 
     const float view_w = valid_rect ? static_cast<float>(int64_t(right) - int64_t(left)) : 3840.0f;
     const float view_h = valid_rect ? static_cast<float>(int64_t(bottom) - int64_t(top)) : 2160.0f;
 
+    // The display's pillarbox only where the interface is drawn at the display's size (as GetDisplayRect, 2.): with
+    // the interface plane (preset_overrides.h) it is drawn into a 3840x2160 buffer of its own, which is the buffer.
+    void** const vtbl = *reinterpret_cast<void***>(svc);
+    const uint32_t svc_h = reinterpret_cast<GetDimFn>(vtbl[5])(svc);
+    const uint32_t svc_w = reinterpret_cast<GetDimFn>(vtbl[4])(svc);
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    const float vp_left = (cfg.active && valid_rect) ? static_cast<float>(left) : 0.0f;
-    const float vp_top = (cfg.active && valid_rect) ? static_cast<float>(top) : 0.0f;
-    const float buf_w = (cfg.active && valid_rect) ? static_cast<float>(cfg.display_w) : view_w;
+    const bool pillarboxed = cfg.active && valid_rect && svc_w == cfg.display_w && svc_h == cfg.display_h;
+    const float vp_left = pillarboxed ? static_cast<float>(left) : 0.0f;
+    const float vp_top = pillarboxed ? static_cast<float>(top) : 0.0f;
+    const float buf_w = pillarboxed ? static_cast<float>(cfg.display_w) : view_w;
 
     const float zero = 0.0f;
     std::memcpy(out_vp + 0x00, &vp_left, 4);

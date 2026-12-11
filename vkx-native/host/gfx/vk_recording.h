@@ -666,12 +666,19 @@ struct FenceState {
 };
 
 // ---------------------------------------------------------------- the device
+inline constexpr uint32_t kPresentHdr10 = 0xc; // D3D12XboxPresentPlaneParams::color_space of an HDR10 plane
 struct PresentRequest {
     Image* source = nullptr;
     D3D12Rect src_rect{};
     float dst_rect[4] = {0, 0, 1, 1};
     uint32_t color_space = 0; // D3D12XboxPresentPlaneParams::color_space (0 = SDR, 0xc = HDR10 ST.2084 PQ)
     bool capture_readback = false;
+    // PresentX's second plane, the interface (interface_plane_draw.h): laid over the picture by its alpha, or null.
+    // Its values are sRGB, its colours weighted by its alpha.
+    Image* interface_plane = nullptr;
+    D3D12Rect interface_src_rect{};
+    float interface_dst_rect[4] = {0, 0, 1, 1};
+    uint32_t interface_color_space = 0;
 };
 
 // Live pre-aliasing/pre-UI captures for DLSS 4 Ray Reconstruction & Frame Generation:

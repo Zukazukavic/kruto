@@ -882,10 +882,58 @@ void size_slot2_heap(Bound& b, const VkxHookSwitches& sw) {
     std::memcpy(&g_slot2_heap_bytes, b.write_bytes[0].data(), 8);
 }
 
+// The UI memory pool's two sizes (preset_overrides.h interface_plane_ui_pool_bytes): `mov eax, 0x5200000` (with a
+// Series S), `mov ecx, 0x4000000`, the pool's name, then the pick and its store into the pool's descriptor. The same
+// function asserts the pool's slack a little further on: graphics.native-display-buffer-budget.
+constexpr int16_t kUiPoolSizes[] = {0xb8, 0x00, 0x00, 0x20, 0x05, 0xb9, 0x00, 0x00, 0x00, 0x04, 0x48, 0x8d, 0x15, -1,
+                                    -1,   -1,   -1,   0x49, 0x89, 0xf8, 0x48, 0x0f, 0x45, 0xc8, 0x48, 0x89, 0x4f, 0x08};
+constexpr uint8_t kUiPoolSeriesS[] = {0x00, 0x00, 0x20, 0x05};
+constexpr uint8_t kUiPoolSeriesX[] = {0x00, 0x00, 0x00, 0x04};
+// How far before the budget assert the sizes may lie and still be the same function's (0x1d7 bytes in the title).
+constexpr uint32_t kUiPoolReach = 0x400;
+
+// With the interface plane (preset_overrides.h interface_plane_wanted) the UI pool holds its two 3840x2160 buffers
+// as well as the display size's targets: both of the pool's sizes become what that takes, written with the budget
+// rule, whose slack assert stands in the same function.
+void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
+    if (!host::app::interface_plane_wanted(sw.display_width, sw.display_height))
+        return;
+    uint32_t rva = 0;
+    const uint8_t* m = nullptr;
+    size_t left = 0;
+    std::string why;
+    if (!find_unique(image, ".text", kUiPoolSizes, std::size(kUiPoolSizes), rva, m, left, why)) {
+        b.bound = false;
+        b.why = "the UI pool's sizes (for the interface plane): " + why;
+        return;
+    }
+    if (rva >= b.match_rva || b.match_rva - rva > kUiPoolReach) {
+        b.bound = false;
+        b.why = "the UI pool's sizes are not in the budget assert's function";
+        return;
+    }
+    const uint32_t bytes = host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height);
+    for (const auto& [at, expect] : {std::pair{rva + 1u, kUiPoolSeriesS}, std::pair{rva + 6u, kUiPoolSeriesX}}) {
+        VkxHookWrite vw{};
+        vw.rva = at;
+        vw.expect_len = 4;
+        vw.expect = expect;
+        b.write_bytes.emplace_back(reinterpret_cast<const uint8_t*>(&bytes),
+                                   reinterpret_cast<const uint8_t*>(&bytes) + 4);
+        b.writes.push_back(vw);
+        b.stub_rvas.emplace_back();
+        b.functions.push_back(nullptr);
+    }
+    for (size_t i = 0; i < b.writes.size(); ++i) {
+        b.writes[i].bytes = b.write_bytes[i].data();
+        b.writes[i].bytes_len = uint32_t(b.write_bytes[i].size());
+    }
+}
+
 // The bytes their feature code writes in place of a rule's own (feature_patches.cpp): the native display mode table's
 // packed width | height << 32 (apply_native_display_mode_patches), the preset select key
-// (apply_preset_override_patches).
-void feature_bytes(Bound& b, const VkxHookSwitches& sw) {
+// (apply_preset_override_patches); and the UI pool's sizes with the budget rule (size_ui_pool).
+void feature_bytes(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
     const std::string_view n = b.rule->name;
     auto put = [&](const void* v, size_t len, const char* what) {
         if (b.writes.size() != 1 || b.writes[0].expect_len != len || b.write_bytes[0].size() != len) {
@@ -901,6 +949,8 @@ void feature_bytes(Bound& b, const VkxHookSwitches& sw) {
     } else if (n == "graphics.preset-select") {
         const uint32_t key = preset_overrides_base_key(preset_config(sw).preset);
         put(&key, 4, "4-byte");
+    } else if (n == "graphics.native-display-buffer-budget") {
+        size_ui_pool(image, b, sw);
     }
 }
 
@@ -1001,7 +1051,7 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
             if (when == When::gpu_heap && b.bound)
                 size_slot2_heap(b, sw);
             if (b.bound)
-                feature_bytes(b, sw);
+                feature_bytes(image, b, sw);
             g_bound.push_back(std::move(b));
         }
     // Their native display mode's size check (apply_native_display_mode_patches): even, within the 64 MiB display block.
