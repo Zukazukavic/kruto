@@ -10,9 +10,12 @@ The port has been tested on one machine with two graphics cards (see [Tested on]
 
 Use the release tarball. You do not need `build.sh` unless you are building from source.
 
-1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
+1. Download every `nativ64-linux-1.5.0-x86_64.tar.zst.part-*` file and the `.sha256` file into
+   one folder. The tarball is split into parts to fit the forge's upload limit. Join them, check
+   and unpack:
 
    ```sh
+   cat nativ64-linux-1.5.0-x86_64.tar.zst.part-* > nativ64-linux-1.5.0-x86_64.tar.zst
    sha256sum -c nativ64-linux-1.5.0-x86_64.tar.zst.sha256
    tar -xf nativ64-linux-1.5.0-x86_64.tar.zst
    cd nativ64-linux-1.5.0-x86_64
@@ -26,19 +29,22 @@ Use the release tarball. You do not need `build.sh` unless you are building from
    ```
 
    This is the only file you need to edit.
-3. Optionally run `./run.sh --self-check`. Its card lines list the NVIDIA and AMD cards it
-   found. One vendor is enough. This check does not choose the card or read any game files.
-4. Run `./run.sh` to open the launcher. It opens on **Play**; Settings are sidebar pages on
-   the left. On **Play**, choose the **Engine** and a profile for your card and screen, then
-   press **Load**. On an NVIDIA card the default engine is **vkx** (the direct-Vulkan
-   renderer); on AMD it is **larp**. See [Two engines](#two-engines). The launcher starts on
-   NVIDIA, even on an AMD-only machine: set **Graphics card** to **AMD** and load an AMD
-   profile before you press Prepare or Play. You do not need environment variables.
-5. On **Prepare** (under Settings > Advanced), press **Prepare** to build the shader cache
-   before playing. This is optional and reduces first-run stutter. Prepare again if you change
-   cards. A message about a previous prepare means the cache was for another card, not that
-   yours is wrong.
-6. On **Play**, press **Play**.
+3. Run `./run.sh` to open the launcher. **Everything else is set here** — no environment
+   variables and no other file to edit. It opens on **Play**; Settings are sidebar pages on
+   the left.
+   - On **Play**, choose the **Engine** and a profile for your card and screen, then **Load**.
+     The default engine is **vkx** on NVIDIA and **larp** on AMD (see [Two engines](#two-engines)).
+     The launcher starts on NVIDIA even on an AMD-only machine: set **Graphics card** to **AMD**
+     and load an AMD profile first.
+   - **Prepare** (Settings > Advanced) builds the shader cache ahead of play — optional, and it
+     reduces first-run stutter. Prepare again after changing cards.
+   - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
+   - Graphics card, upscaler, render scale, frame cap and the offline add-ons are under
+     **Settings**.
+   - Press **Play**.
+
+   Optionally run `./run.sh --self-check` first: it lists the NVIDIA and AMD cards it found and
+   checks the package without reading any game files. One vendor is enough.
 
 The edition's offline add-ons are on by default; `run.sh` seeds the IDs file on first start.
 To play without them, choose **Base game only** under **Settings > Advanced > Add-ons**.
@@ -55,9 +61,12 @@ flowchart TD
     files["Title files"] --> loader["nativ64-run<br/>loads the executable"]
     loader --> title["Title code<br/>as a Linux process"]
     title --> host["System services<br/>sound, input, files, threads"]
-    title --> larp["larp<br/>Xbox D3D12 to D3D12"]
+    title --> engine{"Engine"}
+    engine -->|"vkx (NVIDIA default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
+    engine -->|"larp (AMD, fallback)"| larp["larp<br/>Xbox D3D12 to D3D12"]
     larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
-    vkd3d --> gpu["Vulkan driver and GPU"]
+    vkx --> gpu["Vulkan driver and GPU"]
+    vkd3d --> gpu
 ```
 
 An Xbox Series title is an x86-64 executable in the Windows PE format. A PC processor runs
@@ -69,11 +78,14 @@ its version of Direct3D 12 and its GPU.
 2. **System services.** The Xbox and Windows functions the title calls are written for Linux
    in Rust: memory, threads, files, the C runtime, input, audio and the Xbox-specific APIs.
 3. **Renderer.** The title draws with the console's Direct3D 12 and ships shaders compiled for
-   the console's AMD GPU. larp (in `larp-native/`), a fork of the VIctory renderer, turns
-   those commands and shaders into standard Direct3D 12. nativ64 links it in.
-4. **Direct3D 12 on Vulkan.** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
+   the console's AMD GPU. Two renderers handle this. **vkx** (in `vkx-native/`, donated by the
+   shared port's author) translates the console's commands and shaders straight to Vulkan; it
+   is the default on NVIDIA and uses the custom shader pack. **larp** (in `larp-native/`), a
+   fork of the VIctory renderer, turns them into standard Direct3D 12; it is the default on AMD
+   and the fallback. nativ64 links both. See [Two engines](#two-engines).
+4. **Direct3D 12 on Vulkan (larp).** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
    is built as an ordinary Linux library with a few patches of ours (`patches/vkd3d-proton/`)
-   and turns Direct3D 12 into Vulkan.
+   and turns Direct3D 12 into Vulkan. vkx skips this step and draws Vulkan directly.
 5. **Window and sound.** The window is a Wayland surface, or an X11 window on an Xorg
    session (`native-d3d12/dxgi-wayland`). Sound goes to PipeWire or PulseAudio.
 

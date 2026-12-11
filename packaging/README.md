@@ -26,18 +26,20 @@ You do not need `build.sh`. From this unpacked folder:
    ```
 
    This is the only file you need to edit.
-2. Optionally run `./run.sh --self-check`. It checks the package without reading game files.
-   The card lines list what it found. One vendor is enough. Leave `card_nvidia` and `card_amd`
-   unset unless you need to choose between several cards from the same vendor.
-3. Run `./run.sh` to open the launcher. It opens on **Play**. Choose the **Engine** and a
-   profile for your card and screen, then press **Load**. On NVIDIA the default engine is
-   **vkx** (the direct-Vulkan renderer); on AMD it is **larp**. The launcher starts on NVIDIA,
-   even on an AMD-only machine: set **Graphics card** to **AMD** (Settings) and load an AMD
-   profile before you press Prepare or Play. Set the upscaler, render scale and frame cap in
-   Settings rather than editing files or setting environment variables.
-4. On **Prepare** (Settings > Advanced), press **Prepare** to build the shader cache. This is
-   optional and reduces first-run stutter. Prepare again after changing cards.
-5. On **Play**, press **Play**.
+2. Run `./run.sh` to open the launcher. **Everything else is set here** — no environment
+   variables and no other file to edit. It opens on **Play**; Settings are sidebar pages.
+   - On **Play**, choose the **Engine** and a profile for your card and screen, then **Load**.
+     The default engine is **vkx** on NVIDIA and **larp** on AMD. The launcher starts on NVIDIA
+     even on an AMD-only machine: set **Graphics card** to **AMD** (Settings) and load an AMD
+     profile first.
+   - **Prepare** (Settings > Advanced) builds the shader cache — optional, less first-run stutter.
+   - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
+   - Graphics card, upscaler, render scale, frame cap and the add-ons are under **Settings**.
+   - Press **Play**.
+
+   Optionally run `./run.sh --self-check` first: it checks the package without reading game
+   files and lists the cards it found. One vendor is enough. Leave `card_nvidia` and `card_amd`
+   unset unless you have several cards from the same vendor.
 
 A cold start can take several minutes while shaders and pipelines build, and the title takes
 no input until that is done. Under vkx a corner indicator shows shaders building and F9 steps
