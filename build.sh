@@ -106,8 +106,6 @@ check_tools() {
         pkg-config --exists sdl3 || need "SDL3 (vkx's window)" sdl3 sdl3-devel libsdl3-dev
         pkg-config --exists libzstd || need "libzstd (vkx)" libzstd libzstd-devel libzstd-dev
         pkg-config --exists liburing || need "liburing (vkx)" liburing liburing-devel liburing-dev
-        pkg-config --exists libblake3 || need "libblake3 (vkx census)" libblake3 libblake3-devel libblake3-dev
-        pkg-config --exists SPIRV-Tools || need "SPIRV-Tools (vkx census)" spirv-tools spirv-tools-devel spirv-tools
     fi
     command -v widl >/dev/null || command -v widl-stable >/dev/null \
         || need "widl (vkd3d-proton's IDL compiler)" wine wine-devel "wine64-tools (widl-stable)"

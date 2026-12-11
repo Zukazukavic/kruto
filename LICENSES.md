@@ -64,7 +64,7 @@ when it loads them. AMD does not sponsor this project.
 The vkx renderer (`vkx-native/`) is donated code, built into `libvkx.a` and linked into the
 runner. The release bundles the libraries it needs beyond glibc and the driver in `lib/deps/`:
 SDL3 (zlib), libzstd (BSD-3-Clause/GPL-2.0 dual), liburing (MIT/LGPL-2.1 dual) and the C++
-runtime. The build also uses glslc, libblake3 and SPIRV-Tools (Apache-2.0/CC0) at build time.
+runtime. The build also uses glslc (Apache-2.0) at build time.
 
 The custom shader pack in `lib/vkx-shaders/` is the donated renderer's built shaders, staged
 from a build input (`NATIV64_VKX_SHADERS`); the public source does not hold it.

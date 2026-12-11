@@ -64,11 +64,14 @@ Advanced. There is no developer flag any more: the developer options are always 
 
 ### Known issues
 
+- **vkx gives a black screen on NVIDIA RTX 30- and 40-series cards.** Only the RTX 5090
+  (50-series) has been played. On a 30- or 40-series card, choose **larp** on Play until this
+  is fixed.
 - vkx frame generation does not generate frames yet (the log shows `fg_frames generated=0`).
   Leave it off; the DLSS profiles do not enable it.
 - A cold vkx start compiles pipelines for several minutes before the title accepts input.
   Prepare ahead of time, or let the first start build the cache.
-- vkx has been played on the RTX 5090 only. AMD cards use larp.
+- AMD cards use larp.
 - Everything under 1.3.5 still applies to larp.
 
 ## 1.3.5

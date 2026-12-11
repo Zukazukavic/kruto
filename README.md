@@ -89,7 +89,9 @@ The port has two renderers. Choose the engine on **Play**; the choice is saved.
 - **vkx** (default on NVIDIA) is a direct-Vulkan renderer adapted from a C++ port its author
   donated. It runs the title's console D3D12 without vkd3d-proton and uses the custom shader
   pack in `lib/vkx-shaders/`. It needs an NVIDIA card; the launcher offers it only with a
-  vkx-capable runner and an NVIDIA card, and falls back to larp otherwise. Its profiles are
+  vkx-capable runner and an NVIDIA card, and falls back to larp otherwise. **It currently
+  black-screens on RTX 30- and 40-series cards** (only the 50-series has been played); on those,
+  choose larp. Its profiles are
   `vkx 1440p DLSS`, `vkx 1080p DLSS`, `vkx 4K DLSS`, `vkx 1440p DLSS 5` and `vkx diagnostics`.
   Under vkx, **Settings > Graphics > vkx** holds the engine's options: Shaders (Custom /
   Translated), DLSS and ray reconstruction, Neural rendering (DLSS 5), HDR, FOV and the game
@@ -410,6 +412,9 @@ without saves or screenshots. Load your play profile again afterwards.
 
 ## Known issues
 
+- **vkx gives a black screen on NVIDIA RTX 30- and 40-series cards.** vkx has only been played
+  on the RTX 5090 (50-series). On a 30- or 40-series card, choose **larp** on Play (it is the
+  AMD default and the fallback) until this is fixed. See [Two engines](#two-engines).
 - FSR 4 (experimental) builds its fixed model pipelines during loading instead of on the
   first upscaled frame. Occasional hitches remain. Select FSR 3.1 to skip the sidecar.
 - The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
@@ -435,8 +440,8 @@ without saves or screenshots. Load your play profile again afterwards.
 Debian/Ubuntu. You need Rust (rustup, or Rust 1.88 or newer from your distribution), a C and
 C++ compiler, meson, ninja, cmake, glslang, `widl` (Arch: `wine`, Fedora: `wine-devel`,
 Debian/Ubuntu: `wine64-tools`), Vulkan and zlib development headers, git, curl, Python 3.11 and binutils.
-For the vkx renderer you also need clang, glslc, and the SDL3, libzstd, liburing, libblake3 and
-SPIRV-Tools development packages.
+For the vkx renderer you also need clang, glslc, and the SDL3, libzstd and liburing development
+packages.
 
 ```
 git clone <this repository>
