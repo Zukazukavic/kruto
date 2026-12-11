@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tomllib
@@ -165,3 +166,16 @@ def load(env: dict | None = None, game: str | None = None, *,
     if game:
         paths.game = Path(os.path.expanduser(game))
     return paths
+
+
+def write_game_dir(config: Path, game_dir: str) -> None:
+    """Set game_dir in config.toml, keeping the file's other keys (cards, vkd3d_root)."""
+    cfg_path = config / "config.toml"
+    cfg: dict = {}
+    if cfg_path.is_file():
+        with open(cfg_path, "rb") as f:
+            cfg = tomllib.load(f)
+    cfg["game_dir"] = game_dir
+    config.mkdir(parents=True, exist_ok=True)
+    # json.dumps gives a valid TOML basic string (same \" and \\ escapes).
+    cfg_path.write_text("".join(f"{k} = {json.dumps(str(v))}\n" for k, v in cfg.items()), encoding="utf-8")

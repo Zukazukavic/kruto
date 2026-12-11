@@ -408,13 +408,18 @@ sdk_files() {
 upscaler_sdks() {
     say "DLSS v310.9.16 and FidelityFX SDK 2.4.0"
     sdk_files "$BUILD/dlss" "${LARP_DLSS_SDK:-}" https://github.com/NVIDIA/DLSS.git \
-        v310.9.16 "$DLSS_REV" include lib/Linux_x86_64/libnvsdk_ngx.a LICENSE.txt
+        v310.9.16 "$DLSS_REV" include lib/Linux_x86_64/libnvsdk_ngx.a lib/Linux_x86_64/rel LICENSE.txt
     sdk_files "$BUILD/fsr" "${LARP_FSR_SDK:-}" https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git \
         v2.4.0 "$FSR_REV" Kits/FidelityFX/{api,backend/vk,upscalers,docs/license.md} 3rdpartynotice.md
     export LARP_DLSS_SDK="$BUILD/dlss" LARP_FSR_SDK="$BUILD/fsr/Kits/FidelityFX"
     export DXC="$DXC_PROGRAM"
     "$DXC" --version >/dev/null || die "the FSR shader compiler failed to start"
     cp "$LARP_DLSS_SDK/LICENSE.txt" "$BUILD/licenses/NVIDIA-RTX-SDK.txt"
+    # The DLSS feature libraries (SR/FG/RR) the runner loads at runtime. Bundled so DLSS works
+    # without a system model folder (the Linux driver installs none). The launcher points
+    # LARP_DLSS_PATH at lib/dlss. DLSS 5's nvngx_dlssnr.dll is NOT here: a user drop-in.
+    mkdir -p "$STAGE/lib/dlss"
+    cp "$LARP_DLSS_SDK"/lib/Linux_x86_64/rel/libnvidia-ngx-dlss*.so.* "$STAGE/lib/dlss/"
     cp "$LARP_FSR_SDK/docs/license.md" "$BUILD/licenses/FidelityFX-SDK.md"
     cp "$BUILD/fsr/3rdpartynotice.md" "$BUILD/licenses/FidelityFX-third-party.md"
     cp "$ROOT/larp-native/crates/larp-gpu/fsr-vk/LICENSE-AMD" "$BUILD/licenses/FSR3-MIT.txt"

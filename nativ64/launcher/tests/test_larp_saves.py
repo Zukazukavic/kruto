@@ -185,6 +185,14 @@ class ImportTests(TempHome):
             self.assertIn('full', report)
         self.assertEqual(self.target.read_bytes(), b'keep')
 
+    def test_without_a_choice_the_default_provider_gets_the_titles_id(self):
+        with patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 1, '')]) as convert:
+            self.imp.run(self.src, dry_run=True)
+        self.assertEqual(convert.call_args.kwargs['config'], [f'default=00000000-0000-0000-0000-0000{ID.lower()}'])
+        with patch.object(self.imp, 'convert', return_value=[Row('Slot', REL, 1, '')]) as convert:
+            self.imp.run(self.src, dry_run=True, config=['~none'])
+        self.assertEqual(convert.call_args.kwargs['config'], ['~none'])
+
     def test_preflight_error_aborts_every_slot(self):
         rows = [Row('ok', REL, 1, ''), Row('bad', Path(), 0, 'bad manifest')]
         with patch.object(self.imp, 'convert', return_value=rows):
@@ -600,7 +608,9 @@ for preview in (True, False):
         with patch.dict(os.environ, self.env | {'LARP_DATA_DIR': str(self.src.parent.parent), 'NATIV64_D3D12': 'not-a-renderer'}, clear=True):
             self.assertIn('1 containers', run())
             before = {p: p.read_bytes() for p in self.src.rglob('*') if p.is_file()}
-            self.assertIn('choose the native configuration', run(str(self.src), '--dry-run', expected=1))
+            # No --config: the source's `default` provider goes to the title's own configuration id.
+            own = self.target.parents[1] / larp_saves.Title(ID, 'x').config_id / self.target.name
+            self.assertIn(f'{own}: would import', run(str(self.src), '--dry-run'))
             self.assertIn(f'{self.target}: would import', run(str(self.src), '--dry-run', '--config', '~none'))
             self.assertFalse(self.paths.saves.exists())
             self.assertIn('imported', run(str(self.src), '--config', '~none'))

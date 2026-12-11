@@ -160,10 +160,15 @@ pub struct Dlss {
 /// first folder of larp's default list (`/usr/lib/open4k`, `/usr/share/nvidia/ngx`, `/usr/lib`)
 /// that holds one. vkx's NGX takes one folder; larp's takes the list.
 pub fn dlss_model_dir() -> Option<std::path::PathBuf> {
-    let list = std::env::var("LARP_DLSS_PATH")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "/usr/lib/open4k:/usr/share/nvidia/ngx:/usr/lib".into());
+    dlss_model_dir_in(std::env::var("LARP_DLSS_PATH").ok().as_deref())
+}
+
+/// The folders [`dlss_model_dir`] looks in when `LARP_DLSS_PATH` is unset.
+pub const DLSS_MODEL_DIRS: &str = "/usr/lib/open4k:/usr/share/nvidia/ngx:/usr/lib";
+
+/// [`dlss_model_dir`] for a `LARP_DLSS_PATH` value (`None` or blank: [`DLSS_MODEL_DIRS`]).
+pub fn dlss_model_dir_in(path: Option<&str>) -> Option<std::path::PathBuf> {
+    let list = path.filter(|v| !v.trim().is_empty()).unwrap_or(DLSS_MODEL_DIRS);
     let has_dlss = |d: &std::path::Path| {
         std::fs::read_dir(d).is_ok_and(|mut r| {
             r.any(|e| {

@@ -32,6 +32,10 @@ texts are in the tarball's `licenses/` folder):
   <https://github.com/gamingwithhomie/larp>
 - vkd3d-proton, LGPL-2.1-or-later: <https://github.com/HansKristian-Work/vkd3d-proton>
 - dxil-spirv, MIT: <https://github.com/HansKristian-Work/dxil-spirv>
+- the DLSS feature libraries (SR/FG/RR) in `lib/dlss/`, from the NVIDIA DLSS SDK v310.9.16,
+  under the NVIDIA RTX SDKs licence (`licenses/NVIDIA-RTX-SDK.txt`): redistributed as object
+  code incorporated in this application, not as a stand-alone product. DLSS 5's
+  `nvngx_dlssnr.dll` is not bundled — it is a user drop-in (see the README)
 - the DirectX Shader Compiler's `libdxcompiler.so` and `libdxil.so`, release v1.9.2609, under
   the licences of that release (LLVM's and Microsoft's):
   <https://github.com/microsoft/DirectXShaderCompiler>

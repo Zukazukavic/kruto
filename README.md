@@ -13,25 +13,19 @@ Use the release tarball. You do not need `build.sh` unless you are building from
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.5.0-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.0-x86_64.tar.zst
-   cd nativ64-linux-1.5.0-x86_64
+   sha256sum -c nativ64-linux-1.5.1-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.1-x86_64.tar.zst
+   cd nativ64-linux-1.5.1-x86_64
    ```
 
-2. Create `~/.config/nativ64-launcher/` if needed. In that folder, write `config.toml`
-   with the path to the folder containing `MicrosoftGame.config`:
-
-   ```toml
-   game_dir = "/path/to/the/game"
-   ```
-
-   This is the only file you need to edit.
-3. Run `./run.sh` to open the launcher. **Everything else is set here** — no environment
-   variables and no other file to edit. It opens on **Play**; Settings are sidebar pages on
-   the left.
-   - On **Play**, choose the **Engine** and a profile for your card and screen, then **Load**.
-     The default engine is **vkx** on NVIDIA and **larp** on AMD (see [Two engines](#two-engines)).
-     The launcher starts on NVIDIA even on an AMD-only machine: set **Graphics card** to **AMD**
+2. Run `./run.sh` to open the launcher. **Everything is set here** — no environment variables
+   and no file to edit by hand. It opens on **Play**; Settings are sidebar pages on the left.
+   - On **Play**, click **Choose game folder…** and pick the folder that contains
+     `MicrosoftGame.config`. The launcher remembers it (it writes `game_dir` to
+     `~/.config/nativ64-launcher/config.toml` for you).
+   - Choose the **Engine** and a profile for your card and screen, then **Load**. The default
+     engine is **vkx** on NVIDIA and **larp** on AMD (see [Two engines](#two-engines)). The
+     launcher starts on NVIDIA even on an AMD-only machine: set **Graphics card** to **AMD**
      and load an AMD profile first.
    - **Prepare** (Settings > Advanced) builds the shader cache ahead of play — optional, and it
      reduces first-run stutter. Prepare again after changing cards.
@@ -122,8 +116,9 @@ your own copy — the unmodified 310.9.16.0 build from a game you own — in `li
 unpacked release, or in `~/.local/share/nativ64/dlss-nr/`. The runner loads only that known
 build (it checks the SHA-256) and refuses any other file. Turn on **Neural rendering** under
 Graphics > vkx, or load `vkx 1440p DLSS 5`. The Play page notes when Neural rendering is on
-and no file is found. The other DLSS features (SR, FG, ray reconstruction) use the
-driver-installed NGX models and need no drop-in.
+and no file is found. The other DLSS features (SR, FG, ray reconstruction) use the feature
+libraries bundled in `lib/dlss/` (from the NVIDIA DLSS SDK), so they work out of the box under
+both vkx and larp — no drop-in and no system model folder needed.
 
 ### Offline add-ons
 
@@ -136,7 +131,7 @@ only when the IDs file exists. Deleting the file alone does not turn the add-ons
 
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.5.0 in their titles. Load a hardware
+The launcher and the game window show version 1.5.1 in their titles. Load a hardware
 preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
@@ -192,7 +187,10 @@ the C++ runtime it was built with (used only when the system's is older).
 
 ## Point it at your game files
 
-Tell the launcher where the game folder is. Write `~/.config/nativ64-launcher/config.toml`:
+Tell the launcher where the game folder is. On **Play**, click **Choose game folder…** and pick
+the folder with `MicrosoftGame.config`; the launcher writes `game_dir` to
+`~/.config/nativ64-launcher/config.toml` for you and re-checks the files. You can also write that
+file by hand:
 
 ```toml
 game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
@@ -272,7 +270,8 @@ yet. Until this is fixed, ultrawide at 3440x1440 or wider is not recommended.
 ### Upscalers
 
 Start with the plain preset to use the game's own upscaler. DLSS is experimental and needs
-an NVIDIA RTX card with driver-installed NGX models. The AMD FSR profiles select **FSR 4 (experimental)**. The release includes the sidecar and its model and shader files. If the
+an NVIDIA RTX card; the release bundles the NGX feature libraries in `lib/dlss`, so no system
+model folder is needed. The AMD FSR profiles select **FSR 4 (experimental)**. The release includes the sidecar and its model and shader files. If the
 sidecar cannot use your GPU or the current frame, larp switches to native FSR 3.1. Look for
 `FSR backend:` in the run log. Select **FSR 3.1** to use it directly, including on the
 packed RGB9E5 output. Leave sharpening off for FSR 4 (experimental).
@@ -473,7 +472,8 @@ Options and variables: `./build.sh --help`. `JOBS=8` limits parallel jobs,
 `LARP_SRC` a local larp clone and `DXC` an existing Linux dxc.
 Set `LARP_DLSS_SDK` to a DLSS checkout
 and `LARP_FSR_SDK` to `Kits/FidelityFX` in a FidelityFX checkout to build without fetching either SDK.
-DLSS uses driver-installed NGX models. The build does not bundle them. It never downloads or reads game files.
+The build bundles the DLSS feature libraries (SR/FG/RR) from the DLSS SDK into `lib/dlss`. DLSS 5's
+`nvngx_dlssnr.dll` is a user drop-in and is never staged. The build never downloads or reads game files.
 
 The public source does not generate the FSR 4 (experimental) shader and model binaries.
 Unpack this version's release and set `LARP_FSR4_ASSETS` to the absolute path of its

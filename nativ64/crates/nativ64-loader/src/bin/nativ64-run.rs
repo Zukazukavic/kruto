@@ -548,7 +548,8 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        match nativ64_vkx::device::dlss_probe(w, h) {
+        let status = nativ64_vkx::device::dlss_probe(w, h);
+        match &status {
             Some(s) => eprintln!(
                 "nativ64-vkx: DLSS started [{}], created at {w}x{h} [{}]{}{}",
                 names(s.active),
@@ -557,6 +558,18 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
                 if s.why.is_empty() { String::new() } else { format!("; {}", s.why) }
             ),
             None => eprintln!("nativ64-vkx: DLSS: the device gave no status"),
+        }
+        // DLSS super resolution asked for but not started: the DLSS patches are in place and
+        // would send the game's upscaler nowhere, a black screen. Stop with the reason instead,
+        // as the shared port's host does.
+        if d.sr != 0 && status.as_ref().is_none_or(|s| s.active & 1 == 0) {
+            eprintln!(
+                "nativ64-run: DLSS super resolution did not start on this card{}. Set Upscaler to Off, \
+                 or install NVIDIA's DLSS libraries, then play again",
+                status.as_ref().filter(|s| !s.why.is_empty()).map_or(String::new(), |s| format!(" ({})", s.why))
+            );
+            nativ64_vkx::device::stop();
+            return ExitCode::from(2);
         }
     }
     {

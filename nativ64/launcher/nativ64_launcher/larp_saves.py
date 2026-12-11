@@ -45,6 +45,12 @@ class Title:
             raise ValueError('Missing executable name')
         return cls(title, stem)
 
+    @property
+    def config_id(self):
+        """The configuration id the title gives XGameSaveInitializeProvider: its TitleId in a
+        zero GUID (nativ64's provider folder in every play run, 00000000-...-00007952987a)."""
+        return f'00000000-0000-0000-0000-0000{self.id.lower()}'
+
 
 @dataclass(frozen=True)
 class Hit:
@@ -314,6 +320,9 @@ class Importer:
                 yield Hit(kind, path, len(readable), max((r.newest for r in readable), default=0), tuple(f'{r.label}: {r.error}' for r in rows if r.error))
 
     def run(self, source, dry_run=False, overwrite=False, config=None, cancelled=lambda: False):
+        if not config:
+            # A Windows save tree's `default` provider is the one the title opens: no choice needed.
+            config = [f'default={self.title.config_id}']
         src = resolve(source, self.title.id, cancelled)
         root = self.root
         native = root.resolve()

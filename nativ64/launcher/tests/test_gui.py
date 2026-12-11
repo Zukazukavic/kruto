@@ -150,7 +150,19 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.0")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.1")
+
+    def test_choose_game_folder_writes_config_and_rechecks(self):
+        game = self.root / "picked"
+        game.mkdir()
+        (game / "MicrosoftGame.config").write_text(
+            '<Game><ExecutableList><Executable Name="game.exe"/></ExecutableList></Game>')
+        (game / "game.exe").write_bytes(b"MZ")
+        with patch.object(gui.QtWidgets.QFileDialog, "getExistingDirectory", return_value=str(game)):
+            self.w.choose_game_folder()
+        self.assertEqual(str(self.c.paths.game), str(game))
+        self.assertTrue(self.w.files_ok)
+        self.assertIn(f'game_dir = "{game}"', (self.c.paths.config / "config.toml").read_text())
 
     def test_help_is_the_last_tab_with_no_menu_bar(self):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.

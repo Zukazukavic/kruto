@@ -44,7 +44,7 @@ def parser() -> argparse.ArgumentParser:
                    help="list upstream larp saves, or import from SRC")
     ap.add_argument("--scan-deep", action="store_true", help="with --import-saves: also scan mounted drives")
     ap.add_argument("--dry-run", action="store_true", help="preview a save import without writing")
-    ap.add_argument("--config", action="append", metavar="ID", help="native save configuration ID (~none for no ID)")
+    ap.add_argument("--config", action="append", metavar="ID", help="native save configuration ID (default: the game's own; ~none for no ID)")
     ap.add_argument("--overwrite", action="store_true", help="replace existing containers when importing")
     ap.add_argument("--load-preset", metavar="NAME",
                     help="load a preset or built-in profile into the settings, as the Settings page's Load "

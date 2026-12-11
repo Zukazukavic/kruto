@@ -1,5 +1,16 @@
 # Release notes
 
+## 1.5.1
+
+- **Game-folder picker.** Play gains a **Choose game folder…** button: pick the folder with
+  `MicrosoftGame.config` and the launcher writes `game_dir` to `config.toml` for you and
+  re-checks the files. No hand-editing needed for first run.
+- **DLSS works out of the box.** The release now bundles the DLSS feature libraries (SR, FG,
+  ray reconstruction) from the NVIDIA DLSS SDK in `lib/dlss/`, and the launcher points
+  `LARP_DLSS_PATH` there for both vkx and larp. No system model folder is needed (the Linux
+  driver installs none). DLSS 5 neural rendering (`nvngx_dlssnr.dll`) is still a user drop-in —
+  it is NVIDIA's proprietary binary with no redistribution licence.
+
 ## 1.5.0
 
 This release adds a second renderer, **vkx**, and makes it the default on NVIDIA cards. larp

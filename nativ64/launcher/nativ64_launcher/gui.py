@@ -19,7 +19,7 @@ from . import prepare as prep
 from .core import Core, PAD_PREFERENCE, picker_rows
 from .larp_saves import Importer
 from .save_import_dialog import ImportDialog
-from .paths import mask_user
+from .paths import mask_user, write_game_dir
 from .runs import RunError, RunRecord
 from .settings import ENGINE_LABELS, ENGINES
 
@@ -758,6 +758,7 @@ class RunPage(QtWidgets.QWidget):
             label.setWordWrap(True)
             label.setTextFormat(Qt.TextFormat.PlainText)
         self.recheck = QtWidgets.QPushButton("Check folder again")
+        self.choose = QtWidgets.QPushButton("Choose game folder…")
         self.shader_details = QtWidgets.QToolButton()
         self.shader_details.setText("Shader details…")
         self.shader_details.setToolTip(prep.SKIP_HINT)
@@ -774,7 +775,7 @@ class RunPage(QtWidgets.QWidget):
         self.card.setMaximumWidth(360)
         self.card.setMinimumWidth(220)
         ready = theme.ListCard()
-        ready.add_row("Game files", self.game, self.badges["Game files"], self.recheck)
+        ready.add_row("Game files", self.game, self.badges["Game files"], self.choose, self.recheck)
         ready.add_row("Graphics card", self.card_note, self.badges["Graphics card"], self.card, self.use_auto)
         ready.add_row("Shaders", self.shaders, self.badges["Shaders"], self.shader_details)
         ready.add_row("Controller", self.controller, self.badges["Controller"], self.detect)
@@ -1468,6 +1469,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_page.card.activated.connect(self.pick_card)
         self.run_page.use_auto.clicked.connect(lambda: self.pick_card(0))
         self.run_page.recheck.clicked.connect(self.recheck_folder)
+        self.run_page.choose.clicked.connect(self.choose_game_folder)
         self.run_page.detect.clicked.connect(self.detect_controllers)
         self.run_page.more.clicked.connect(lambda: self.tabs.setCurrentWidget(self.settings))
         self.run_page.shader_details.clicked.connect(lambda: self.open_tool(self.prepare_page))
@@ -1676,6 +1678,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def recheck_folder(self) -> None:
         self.files_ok = self.check_folder()
         self.tick()
+
+    def choose_game_folder(self) -> None:
+        start = str(self.core.paths.game) if self.core.paths.game.is_dir() else str(Path.home())
+        folder = QtWidgets.QFileDialog.getExistingDirectory(
+            self, "Choose the game folder (the one with MicrosoftGame.config)", start)
+        if not folder:
+            return
+        write_game_dir(self.core.paths.config, folder)
+        self.core.paths.game = Path(folder)
+        self.recheck_folder()
 
     def running_dir(self) -> str | None:
         return self.rec.dir if self.rec and self.core.runner.running(self.rec) else None

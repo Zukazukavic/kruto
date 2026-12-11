@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.0`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.1`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -511,6 +511,12 @@ DLAA with ray reconstruction at 1440p ran at 38 to 40 fps, so the 1440p and 4K p
 smaller scenes. vkx 1440p DLSS 5 needs the Neural rendering file. None of them turns on DLSS
 frame generation: in the two runs with it at 4x, it made no frames.
 
+DLSS needs NVIDIA's DLSS libraries: `libnvidia-ngx-dlss.so` for upscaling, `libnvidia-ngx-dlssd.so` for ray
+reconstruction and `libnvidia-ngx-dlssg.so` for frame generation. The NVIDIA driver does not include them. They
+come with NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS, folder `lib/Linux_x86_64/rel`). Copy them to
+`/usr/share/nvidia/ngx`, or to a folder of your own and type that folder into **DLSS model search path**.
+Without them vkx turns DLSS off for the run, says so in the log, and the game's own upscaler runs.
+
 vkx diagnostics plays as vkx 1440p DLSS and adds the hang watcher and the frame-timing overlay.
 Use it to report a problem under vkx.
 
@@ -680,10 +686,11 @@ Click **Preview import**. Check the destination path beside each slot. Existing 
 stay as they are unless you select **Overwrite existing containers**. Import won't use
 a source file that is also a file in the native title folder, even under another mount name.
 
-If the preview asks for a native config ID, enter the ID the game uses, with its exact
-case. A folder that differs only in case needs an explicit choice too.
-The upstream name `default` does not identify a native folder. Choose `~none`
-for no ID, `default` for that literal ID, or `default=ID` for a different provider.
+Leave the config ID box empty for a normal import. A source folder named `default` then goes
+to the ID the game itself uses, `00000000-0000-0000-0000-00007952987a` (its TitleId in a zero
+GUID), where the game finds it. To pick another, enter it with its exact case: `~none` for no
+ID, `default` for that literal ID, or `default=ID` for a different provider. A folder that
+differs only in case needs an explicit choice too.
 For several configurations, enter one choice per line. Preview again before you import.
 If a manifest exceeds 16 MiB, the launcher refuses the import instead of using an older save.
 

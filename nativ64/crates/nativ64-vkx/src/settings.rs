@@ -223,8 +223,21 @@ pub fn from_env_at(
     match get("LARP_UPSCALER").as_deref().map(str::trim) {
         Some("dlss") | Some("1") => {
             let (mode, note) = sr_mode(get("LARP_UPSCALER_SCALE").as_deref());
-            s.dlss.sr = mode;
             s.notes.extend(note);
+            // Without NVIDIA's DLSS libraries NGX cannot start super resolution, and vkx's DLSS
+            // patches would still send the game's upscaler there: a black screen. The game's own
+            // upscaler runs instead.
+            let path = get("LARP_DLSS_PATH");
+            if crate::device::dlss_model_dir_in(path.as_deref()).is_some() {
+                s.dlss.sr = mode;
+            } else {
+                let dirs = path.filter(|v| !v.trim().is_empty());
+                s.notes.push(format!(
+                    "LARP_UPSCALER=dlss: no DLSS files (libnvidia-ngx-dlss.so) in {}; DLSS is off and \
+                     the game's own upscaler runs. Install NVIDIA's DLSS libraries or set DLSS model search path",
+                    dirs.as_deref().unwrap_or(crate::device::DLSS_MODEL_DIRS).replace(':', ", ")
+                ));
+            }
         }
         Some(u @ ("fsr" | "fsr4" | "2")) => s.notes.push(format!(
             "LARP_UPSCALER={u}: no counterpart under vkx; the game's own upscaler runs"
@@ -519,12 +532,47 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// A folder with a stand-in DLSS library, so DLSS settings do not depend on this machine's.
+    fn dlss_files() -> &'static str {
+        static DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let d = std::env::temp_dir().join(format!("nativ64-vkx-dlss-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("libnvidia-ngx-dlss.so.310.9.16"), b"").unwrap();
+            d.to_string_lossy().into_owned()
+        })
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Settings {
         // The shader folder's lookup has its own tests; here it is off unless a test sets it.
-        let mut m: HashMap<String, String> =
-            HashMap::from([("NATIV64_VKX_SHADERS".into(), "off".into())]);
+        let mut m: HashMap<String, String> = HashMap::from([
+            ("NATIV64_VKX_SHADERS".into(), "off".into()),
+            ("LARP_DLSS_PATH".into(), dlss_files().into()),
+        ]);
         m.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
         from_env(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn without_dlss_files_dlss_and_what_needs_it_are_off() {
+        let empty = std::env::temp_dir().join(format!("nativ64-vkx-nodlss-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let s = env(&[
+            ("LARP_UPSCALER", "dlss"),
+            ("NATIV64_VKX_DLSS_RR", "on"),
+            ("NATIV64_VKX_DLSS_RR_PRETRANSP", "on"),
+            ("LARP_DLSS_PATH", empty.to_str().unwrap()),
+        ]);
+        assert_eq!((s.dlss.sr, s.dlss.rr, s.rr_pretransp), (0, false, false));
+        assert_eq!(s.switches().dlss_sr, 0, "no DLSS patches");
+        assert!(
+            s.notes.iter().any(|n| n.starts_with("LARP_UPSCALER=dlss: no DLSS files") && n.contains(empty.to_str().unwrap())),
+            "{:?}",
+            s.notes
+        );
+        // With the files there, DLSS stays on.
+        let s = env(&[("LARP_UPSCALER", "dlss"), ("NATIV64_VKX_DLSS_RR", "on")]);
+        assert!(s.dlss.sr != 0 && s.dlss.rr);
     }
 
     #[test]

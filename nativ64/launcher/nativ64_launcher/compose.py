@@ -255,6 +255,13 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
         c.card = NVIDIA
     put("NATIV64_RUN", str(paths.larp_binary), "engine")
     put("NATIV64_D3D12", engine, "engine")
+    # The release bundles the DLSS feature libraries (SR/FG/RR) in lib/dlss beside the nativ64
+    # folder. Use them when the player has not set a search path: most Linux installs have no
+    # system model folder, so DLSS would otherwise find nothing. DLSS 5's nvngx_dlssnr.dll is a
+    # separate user drop-in and is not bundled. A set switch or extra line still wins.
+    bundled_dlss = paths.repo.parent / "lib" / "dlss"
+    if not c.set.get("LARP_DLSS_PATH") and bundled_dlss.is_dir():
+        put("LARP_DLSS_PATH", str(bundled_dlss), "engine")
     # The card's variables: "fixed" with NVIDIA, as before the setting, "card" with AMD.
     card_src = "fixed" if c.card == NVIDIA else "card"
     put("NATIV64_GPU", paths.card_name(c.card), card_src)

@@ -22,7 +22,7 @@ class ImportDialog(QtWidgets.QDialog):
         self.overwrite = QtWidgets.QCheckBox('Overwrite existing containers')
         self.config = QtWidgets.QPlainTextEdit()
         self.config.setMaximumHeight(56)
-        self.config.setPlaceholderText("Native config IDs, one per line (~none for no ID)")
+        self.config.setPlaceholderText("Native config IDs, one per line. Leave empty for the game's own (~none for no ID)")
         self.config.textChanged.connect(self._invalidate)
         self.report = QtWidgets.QPlainTextEdit()
         self.report.setReadOnly(True)
