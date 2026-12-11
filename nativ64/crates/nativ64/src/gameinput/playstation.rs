@@ -366,13 +366,15 @@ pub enum TriggerSource {
 struct Wanted {
     source: Option<TriggerSource>,
     lightbar: Option<[u8; 3]>,
+    /// The title's own light bar colour ([`set_title_lightbar`]); `lightbar` wins over it.
+    title_lightbar: Option<[u8; 3]>,
     hooked: Triggers,
     levels: Triggers,
     /// Bumped at every change, for the writer.
     serial: u64,
 }
 
-static WANTED: Mutex<Wanted> = Mutex::new(Wanted { source: None, lightbar: None, hooked: Triggers { left: [0; 11], right: [0; 11] }, levels: Triggers { left: [0; 11], right: [0; 11] }, serial: 0 });
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted { source: None, lightbar: None, title_lightbar: None, hooked: Triggers { left: [0; 11], right: [0; 11] }, levels: Triggers { left: [0; 11], right: [0; 11] }, serial: 0 });
 
 fn wanted() -> std::sync::MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
@@ -420,6 +422,18 @@ pub fn set_title_triggers(t: Triggers) {
     if w.hooked != t {
         w.hooked = t;
         w.changed();
+    }
+}
+
+/// The title's own light bar colour (a patch reads it from the title), unless
+/// `NATIV64_DS_LIGHTBAR` set one.
+pub fn set_title_lightbar(rgb: [u8; 3]) {
+    let mut w = wanted();
+    if w.title_lightbar != Some(rgb) {
+        w.title_lightbar = Some(rgb);
+        if w.lightbar.is_none() {
+            w.changed();
+        }
     }
 }
 
@@ -479,15 +493,18 @@ struct OpenPad {
     bt: bool,
     sent: Triggers,
     serial: Option<u64>,
+    /// The title's light bar colour was sent (not `NATIV64_DS_LIGHTBAR`'s): put back at shutdown.
+    title_lit: bool,
 }
 impl Drop for OpenPad {
     fn drop(&mut self) {
-        if self.sent != Triggers::default() {
+        if self.sent != Triggers::default() || self.title_lit {
             let off = Triggers {
                 left: effect_off(),
                 right: effect_off(),
             };
-            let _ = self.file.write_all(&dualsense_report(self.bt, off, None));
+            let lightbar = self.title_lit.then_some(super::pad_effects::LIGHT_BAR_DEFAULT);
+            let _ = self.file.write_all(&dualsense_report(self.bt, off, lightbar));
         }
     }
 }
@@ -517,6 +534,7 @@ fn open_selected(selected: &Path) -> std::io::Result<Option<OpenPad>> {
                 bt,
                 sent: Triggers::default(),
                 serial: None,
+                title_lit: false,
             }));
         }
     }
@@ -541,7 +559,7 @@ impl Output {
         let Some(selected) = selected else {
             return;
         };
-        let (serial, triggers, lightbar) = {
+        let (serial, triggers, lightbar, title_lit) = {
             let w = wanted();
             if w.source.is_none() && w.lightbar.is_none() {
                 return;
@@ -556,7 +574,7 @@ impl Output {
             if self.retry.is_some_and(|t| t > Instant::now()) {
                 return;
             }
-            (w.serial, w.triggers(), w.lightbar)
+            (w.serial, w.triggers(), w.lightbar.or(w.title_lightbar), w.lightbar.is_none() && w.title_lightbar.is_some())
         };
         if self.pad.is_none() {
             self.retry = Some(Instant::now() + Duration::from_secs(2));
@@ -579,6 +597,7 @@ impl Output {
             Ok(()) => {
                 pad.sent = triggers;
                 pad.serial = Some(serial);
+                pad.title_lit = title_lit;
                 self.warned = false;
             }
             Err(e) => {
@@ -608,11 +627,24 @@ mod tests {
     }
 
     #[test]
+    fn teardown_puts_back_the_light_bar_after_the_titles_colour() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+        let (file, mut peer) = UnixStream::pair().unwrap();
+        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
+            sent: Triggers::default(), serial: Some(1), title_lit: true });
+        let mut bytes = [0; 48];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes[0], 0x02);
+        assert_eq!(bytes[2] & 0x04, 0x04, "light bar control");
+        assert_eq!(&bytes[45..48], &super::super::pad_effects::LIGHT_BAR_DEFAULT);
+    }
+
+    #[test]
     fn teardown_releases_effects_on_the_open_handle() {
         use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
         let (file, mut peer) = UnixStream::pair().unwrap();
         drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
-            sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1) });
+            sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1), title_lit: false });
         let mut bytes = [0; 48];
         peer.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes.as_slice(), dualsense_report(false, Triggers { left: effect_off(), right: effect_off() }, None));
@@ -736,7 +768,7 @@ mod tests {
 
     #[test]
     fn the_source_chooses_the_effects() {
-        let mut w = Wanted { source: None, lightbar: None, hooked: Triggers::default(), levels: Triggers::default(), serial: 0 };
+        let mut w = Wanted { source: None, lightbar: None, title_lightbar: None, hooked: Triggers::default(), levels: Triggers::default(), serial: 0 };
         w.levels = Triggers { left: vibration(0.5), right: [0; 11] };
         assert_eq!(w.triggers(), Triggers::default(), "off: nothing");
         w.source = Some(TriggerSource::Title);

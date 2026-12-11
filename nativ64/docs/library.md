@@ -113,9 +113,13 @@ wheel around.
 `SetRumbleState` motor levels to the pad as kernel force feedback: one `FF_RUMBLE` effect on
 the event node of js0, set from a thread of ours (`src/gameinput/rumble.rs`). A pad without
 force feedback or a node that cannot be opened for writing is one log line. A DualSense's
-light bar (`NATIV64_DS_LIGHTBAR=RRGGBB`) and adaptive triggers (asked for by a title's patches)
-go to its `/dev/hidraw*` node in Sony's output report, without the motor flags
-(`src/gameinput/playstation.rs`). Reading callbacks are stored and never fire.
+light bar and adaptive triggers go to its `/dev/hidraw*` node in Sony's output report, without
+the motor flags (`src/gameinput/playstation.rs`). The title's own trigger effects and light bar
+colours come from its pad effect handler (`src/gameinput/pad_effects.rs`, placed under both
+engines on the reviewed build; `NATIV64_DS_TRIGGERS=0` leaves it out,
+`NATIV64_PAD_EFFECTS_LOG=1` logs each trigger change). A fixed colour
+(`NATIV64_DS_LIGHTBAR=RRGGBB`) wins over the title's; after the title's colour, the light bar
+goes back to the default dim blue at shutdown. Reading callbacks are stored and never fire.
 
 ### Direct mouse and keyboard prompts
 

@@ -89,6 +89,7 @@ mod sdl;
 pub mod mnk;
 pub mod menumouse;
 pub mod pad;
+pub mod pad_effects;
 pub mod playstation;
 mod rumble;
 

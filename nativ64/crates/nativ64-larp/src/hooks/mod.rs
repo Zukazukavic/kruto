@@ -60,6 +60,7 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         skipped("menu_focus", &why);
         skipped("map_input", &why);
         skipped("prompts", &why);
+        skipped("pad-effects", &why);
         return;
     }
     let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
@@ -101,6 +102,7 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         Ok(n) => eprintln!("nativ64-larp: title fence wait wakes on fence publish ({n} sleep calls redirected)"),
         Err(why) => eprintln!("nativ64-larp: title fence wait unchanged ({why})"),
     }
+    pad_effects(p, range_source_matches);
     let base = p.base() as usize;
     loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
 }
@@ -230,15 +232,17 @@ fn prompt_style() -> Option<PromptStyle> {
     }
 }
 
-/// The button-prompt hook, for an engine that places no other larp hook set (vkx): the same
-/// build check and source PE check as [`install`]; nothing when `LARP_PROMPTS` asks for no
-/// redraw.
+/// The DualSense's pad effects and the button-prompt hook, for an engine that places no other
+/// larp hook set (vkx): the same build check and source PE check as [`install`]; no prompt
+/// redraw when `LARP_PROMPTS` asks for none.
 pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, range_source_matches: bool) {
-    let Some(style) = prompt_style() else { return };
     if let Err(why) = check {
+        skipped("pad-effects", &why);
         skipped("prompts", &why);
         return;
     }
+    pad_effects(p, range_source_matches);
+    let Some(style) = prompt_style() else { return };
     if let Err(why) = input_gate(true, range_source_matches, true) {
         skipped("prompts", why);
         return;
@@ -246,6 +250,18 @@ pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, range
     let base = p.base() as usize;
     let hash = table_key();
     loader::with_patcher(p, || done("prompts", prompts::install(base, hash, style == PromptStyle::PlayStation), QUIET));
+}
+
+/// The title's trigger effects and light bar to a DualSense ([`nativ64::gameinput::pad_effects`]).
+fn pad_effects(p: &mut Patcher, range_source_matches: bool) {
+    if !range_source_matches {
+        skipped("pad-effects", "source PE SHA-256 does not match 1.0.2.1");
+        return;
+    }
+    match nativ64::gameinput::pad_effects::place(p) {
+        Ok(what) => eprintln!("nativ64-larp: hook set pad-effects: {what}"),
+        Err(why) => skipped("pad-effects", &why),
+    }
 }
 
 // Called only after check_build accepts the mapped image. A request by itself never

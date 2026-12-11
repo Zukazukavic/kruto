@@ -169,9 +169,9 @@ pub fn provider(source_pe: &[u8], check_only: bool) -> Provider {
     })
 }
 
-/// The larp hook set the vkx engine takes (it places vkx's own patches instead of the rest): the
-/// button-prompt redraw, when `LARP_PROMPTS` asks for one. The same build check and source PE
-/// check as [`provider`].
+/// The larp hook sets the vkx engine takes (it places vkx's own patches instead of the rest):
+/// the DualSense's pad effects, and the button-prompt redraw when `LARP_PROMPTS` asks for one.
+/// The same build check and source PE check as [`provider`].
 pub fn vkx_provider(source_pe: &[u8]) -> Provider {
     let range_source_matches = hooks::range_allocator::matches_source(source_pe);
     Provider::new(move |patcher| {
