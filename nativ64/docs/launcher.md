@@ -1,7 +1,7 @@
 # Launcher
 
 The launcher is a small window for picking the title's settings and starting a play run,
-so you do not have to change a setting in game and restart. It runs larp over vkd3d-proton.
+so you do not have to change a setting in game and restart. It runs vkx or larp.
 
 ## Starting it
 
@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.4`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.5-rc1`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -171,8 +171,8 @@ Choose the engine on the Play page, above the profile list. It can't change whil
   Graphics card, and a `card_nvidia` name in `config.toml` counts too.
 
 The launcher remembers the engine you pick across launches. It is not part of any profile. Until
-you pick one, the launcher defaults to vkx only if it detects a GeForce RTX 50-series card
-matching the NVIDIA filter and the runner supports vkx. Other cards and unknown models start on larp. If you
+you pick one, the launcher defaults to vkx if it detects an NVIDIA card and the runner supports
+vkx. The model name does not matter. Other systems start on larp. If you
 picked vkx and it can't run, for example after the NVIDIA card was removed, that session uses
 larp. A line on the Play page says so, and the saved choice stays.
 
@@ -227,6 +227,20 @@ the game's own settings on top of the preset: global illumination, shadows, ray-
 reflections, hair, tessellation, volumetric lighting, ray-tracing detail, texture streaming,
 terrain, trees, grass, water, particles, population density, AI, physics, motion blur,
 sharpening and level of detail.
+
+Under **Settings > Graphics > vkx (experimental)**:
+
+- **Compute batching** groups compute work to reduce overhead. Auto allows batching with Custom
+  shaders and disables it with Translated. If you see square shadows with Custom, try Disabled
+  and restart in the same scene. You don't need to rerun Prepare for this change.
+- **Graphics state refresh** defaults to Off. For black menus or missing objects, try Compatibility.
+  Full refreshes shader parameters before the current draw instead of marking them for the next
+  bind. Both modes can slow the game down.
+- **Indirect dispatch validation** skips and logs indirect draws and dispatches with excessive
+  work counts. It prevents some batching. Leave it off unless troubleshooting.
+
+Under Developer, **GPU resource history** and **GPU checkpoints** help locate a crash. Both disable
+compute batching, so leave them off when comparing batching modes.
 
 Under Developer > vkx (experimental), **GPU breadcrumbs** (`NATIV64_VKX_BREADCRUMBS`) controls what
 vkx records for a GPU hang. List, the default, marks segment ends. Choose Full to see which operation
@@ -468,7 +482,7 @@ The three AMD FSR profiles select FSR 4 (experimental) and fall back to FSR 3.1 
 | 3840x2160 | NVIDIA 4K, AMD 4K | NVIDIA 4K DLSS, AMD 4K FSR | Quality, 2560x1440 |
 
 All eighteen open fullscreen with a 60 fps cap and the same audio settings. AMD selects Mesa
-and its shader cache. NVIDIA selects the NVIDIA driver cache and enables Smooth Motion.
+and its shader cache. NVIDIA selects the NVIDIA driver cache. Smooth Motion stays off.
 Sharpening, the DLSS model and frame generation keep their defaults. None of the eighteen
 has been played. The DLSS and FSR scale choices come from a CPU-bound 1080p run on the
 RTX 5090. At about 50 fps, the GPU needed only 2 ms per frame.
@@ -532,8 +546,18 @@ come with NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS, folder `lib/Linux_x86_64/re
 `/usr/share/nvidia/ngx`, or to a folder of your own and type that folder into **DLSS model search path**.
 Without them vkx turns DLSS off for the run, says so in the log, and the game's own upscaler runs.
 
-The vkx diagnostics profile adds GPU memory checking, full GPU breadcrumbs, the hang watcher and
-frame timing to vkx 1440p DLSS. Load a play profile again after collecting the logs.
+The **vkx RTX 30/40 Compatibility (experimental)** profile starts from defaults with Custom
+shaders, 1080p SDR, a 60 fps cap, 4K interface off, Compatibility refresh and indirect dispatch
+validation. It does not fix a startup error about ReBAR placement. If vkx cannot start, choose
+larp on Play and load an NVIDIA profile.
+
+**vkx Square shadows (disable batching)** changes only Compute batching to Disabled. It keeps
+your shader choice, resolution and Extra variables. Remove any `NATIV64_VKX_NO_COMPUTE_BATCH`
+override from Extra variables first. Return to Auto to undo the change.
+
+The vkx diagnostics profile adds GPU memory checking, resource history, checkpoints, full GPU
+breadcrumbs, the hang watcher and frame timing to vkx 1440p DLSS. Load a play profile again after
+collecting the logs.
 
 ### Reporting a problem
 

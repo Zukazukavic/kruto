@@ -1277,6 +1277,50 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_VKX_NO_COMPUTE_BATCH"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Compute batching"
+description = "Groups compute work to reduce overhead. Auto enables batching with Custom shaders and disables it with Translated. If you see square shadows with Custom, try Disabled."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "off", label = "Enabled" },
+  { value = "on", label = "Disabled" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REEMIT"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Graphics state refresh"
+description = "Off reuses unchanged graphics state. For black menus or missing objects, try Compatibility. Full also refreshes shader parameters before the current draw. Both can cost performance."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "reported", label = "Compatibility" },
+  { value = "all", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INDIRECT_SENTINEL"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "Indirect dispatch validation"
+description = "Checks indirect draw and dispatch counts before running them. Skips excessive work and logs it. This disables some batching and can slow rendering or leave objects missing."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
 var = "NATIV64_VKX_FOV"
 engines = ["vkx"]
 group = "engine"
@@ -1661,6 +1705,34 @@ page = "developer"
 section = "vkx (experimental)"
 label = "GPU memory checking"
 description = "Turns on vkx's GPU memory write guards and extra checks. Runs are slow with it."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FAULT_HISTORY"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "GPU resource history"
+description = "Records recent memory and command activity for crash reports. Disables compute batching and may change timing."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FAULT_CHECKPOINTS"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "GPU checkpoints"
+description = "Adds progress markers on supported NVIDIA drivers to help identify where rendering stopped. Disables compute batching and can slow the game down."
 default = "off"
 choices = [
   { value = "off", label = "Off" },

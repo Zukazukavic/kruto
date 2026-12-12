@@ -172,6 +172,75 @@ fn await_persistence(store: &Store, blob: &[u8]) {
 }
 
 #[test]
+fn disk_queue_charges_until_write_and_releases_on_every_exit() {
+    assert_eq!(queue_limit(None), 16 << 20);
+    assert_eq!(queue_limit(Some(6400 << 20)), 64 << 20);
+    assert_eq!(queue_limit(Some(u64::MAX)), 256 << 20);
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+    let budget = Arc::new(ByteBudget { limit: 6, ..Default::default() });
+    let used = || *budget.used.lock().unwrap();
+    let (tx, rx) = channel();
+    let offer = |name, bytes: &[u8], replace, wait, preload| {
+        enqueue(&budget, dir, &store.pending, name, Arc::from(bytes), replace, wait, preload,
+            |job| tx.send(job).map_err(|e| e.0));
+    };
+    let now = Duration::ZERO;
+    offer(PSO, b"old", false, now, false);
+    offer(PSO, b"dup", false, now, false);
+    assert_eq!(used(), 3);
+    offer(PSO, b"new", true, now, false);
+    assert_eq!(used(), 6);
+    let Job::Entry(old) = rx.recv().unwrap() else { unreachable!() };
+    write(&old.dir, &old.name, &old.blob, old.replace);
+    drop(old);
+    assert!(matches!(read(&store, PSO), Found::Blob(b) if &*b == b"new"));
+    assert_eq!(used(), 3);
+    offer("aa12", b"busy", false, now, false);
+    offer("aa12", b"oversized", false, now, false);
+    assert_eq!(budget.waits.load(Relaxed), 0);
+    offer("aa12", b"busy", false, Duration::from_millis(1), false);
+    assert_eq!(budget.drops.load(Relaxed), 3);
+    assert_eq!(budget.waits.load(Relaxed), 1);
+    assert!(!store.on_disk("aa12"));
+    // Prepare cannot throw away the only blob when a worker exceeds the limit.
+    offer("aa12", b"oversized", false, Duration::from_secs(1), true);
+    assert!(matches!(read(&store, "aa12"), Found::Blob(b) if &*b == b"oversized"));
+    assert_eq!(budget.spills.load(Relaxed), 1);
+    let Job::Entry(new) = rx.recv().unwrap() else { unreachable!() };
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| offer("bb12", b"second", false, Duration::from_secs(5), false));
+        let start = Instant::now();
+        while budget.waits.load(Relaxed) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        // Slow writer: a waiter must leave the pending map available for lookups.
+        assert!(store.on_disk(PSO));
+        write(&new.dir, &new.name, &new.blob, new.replace);
+        drop(new);
+        worker.join().unwrap();
+    });
+    assert!(matches!(read(&store, PSO), Found::Blob(b) if &*b == b"new"));
+    let Job::Entry(failed) = rx.try_recv().unwrap() else { unreachable!() };
+    fs::write(dir.join("bb"), b"not a directory").unwrap();
+    write(&failed.dir, &failed.name, &failed.blob, false);
+    drop(failed);
+    assert!(!store.on_disk("bb12"));
+    assert_eq!(used(), 0);
+    drop(rx);
+    offer("dd12", b"lost", false, now, false);
+    assert!(store.pending.lock().unwrap().is_empty());
+    assert_eq!(budget.drops.load(Relaxed), 4);
+    offer("dd12", b"saved", false, Duration::from_millis(1), true);
+    assert!(matches!(read(&store, "dd12"), Found::Blob(b) if &*b == b"saved"));
+    assert!(store.pending.lock().unwrap().is_empty());
+    assert_eq!(budget.peak.load(Relaxed), 6);
+    assert_eq!(used(), 0);
+}
+
+#[test]
 fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     use super::super::make::Pending;
 

@@ -48,7 +48,9 @@ PROFILE_CARDS = {**REPORT_PROFILES,
                  **{name: card for name, (card, *_) in PLAY_PROFILES.items()}}
 CARDS = {"NVIDIA": ("nvidia", "NVIDIA"), "AMD": ("amd", "AMD")}
 # The first is where vkx's list starts.
-VKX_PROFILES = ["vkx 1440p DLSS", "vkx 1080p DLSS", "vkx 4K DLSS", "vkx 1440p DLSS 5", "vkx diagnostics"]
+VKX_DLSS_PROFILES = ["vkx 1440p DLSS", "vkx 1080p DLSS", "vkx 4K DLSS", "vkx 1440p DLSS 5"]
+VKX_PROFILES = VKX_DLSS_PROFILES + ["vkx RTX 30/40 Compatibility (experimental)",
+                                   "vkx Square shadows (disable batching)", "vkx diagnostics"]
 LARP_EXTRAS = ["LARP_KEEP_ALL=1",
                "LARP_NULL_RETURNED_SLOTS=1", "LARP_HOLD_RELEASED_S=60", "LARP_HOLD_HEAPS_S=600",
                "LARP_QUAD_VARIANT_STRICT=1"]
@@ -88,7 +90,7 @@ class TheFile(unittest.TestCase):
 
     def test_vkx_play_profiles_cap_at_60_with_dlss_and_ray_reconstruction(self):
         table, profiles = load_table(), load_profiles()
-        for name in VKX_PROFILES:
+        for name in VKX_DLSS_PROFILES + ["vkx diagnostics"]:
             values, at = {}, profiles[name]
             while at is not None:  # its own values over its bases'
                 values = {**at.values, **values}
@@ -229,8 +231,6 @@ class InTheList(TempHome):
                     expected["LARP_NATIVE_RENDER"] = "1"
                 if provider:
                     expected.update(LARP_UPSCALER=provider, LARP_UPSCALER_SCALE=scale)
-                if card == "NVIDIA":
-                    expected["NVPRESENT_ENABLE_SMOOTH_MOTION"] = "1"
                 self.assertEqual(profiles[name]["values"], expected)
                 self.assertEqual(profiles[name]["extra"].split(),
                                  LARP_EXTRAS + (NATIVE_EXTRAS if name.endswith(" native") else []), name)
@@ -324,7 +324,7 @@ class InTheList(TempHome):
                 self.assertEqual(env.get("LARP_NATIVE_RENDER"), "1" if name.endswith(" native") else None)
                 self.assertNotIn("LARP_SHARPENING", env)
                 self.assertEqual(env["LARP_FRAME_RATE"], "60")
-                self.assertEqual(env.get("NVPRESENT_ENABLE_SMOOTH_MOTION"), "1" if card == "NVIDIA" else None)
+                self.assertNotIn("NVPRESENT_ENABLE_SMOOTH_MOTION", env)
                 self.assertEqual(env.get("NATIV64_WINDOW"), "fullscreen")
                 self.assertNotIn("NATIV64_WINDOW_SIZE", env)
 

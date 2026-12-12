@@ -1128,16 +1128,13 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
 /// or more (by the host's allocation size). D3D12 gives a texture no address
 /// on the card: the fault report names its range by the image's size, levels
 /// and format, so its line gives those.
-pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource) {
+pub(crate) fn note_texture(what: &'static str, texture: &ID3D12Resource, bytes: Option<u64>) {
     if !notes_on() {
         return;
     }
-    let Some(host) = host() else { return };
     // SAFETY: plain queries of a live texture and the device.
-    let (desc, size) = unsafe {
-        let desc = texture.GetDesc();
-        (desc, host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes)
-    };
+    let desc = unsafe { texture.GetDesc() };
+    let size = bytes.unwrap_or_else(|| crate::resource::host_bytes(desc));
     if size < (1 << 20) {
         return;
     }
@@ -2351,6 +2348,11 @@ fn vkd3d_reports_faults() -> Option<String> {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn host_attempted() -> bool {
+    HOST.get().is_some() // Includes a failed device creation.
+}
 
 fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
     cell.get().and_then(Option::as_ref)
@@ -7193,6 +7195,10 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host() else {
         return;
     };
+    settle_on(host, why);
+}
+
+fn settle_on(host: &Host, why: usize) {
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
@@ -7201,7 +7207,11 @@ pub(crate) fn settle_now(why: usize) {
 
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+    // A CPU signal needs no device. No GPU work can have been submitted
+    // through this host before it was published.
+    if late() && let Some(host) = host_if_initialized() {
+        settle_on(host, WHY_FENCE);
+    }
 }
 
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
@@ -8986,8 +8996,10 @@ impl Host {
         self.transfer_sent((lease, list), owners);
         drop(seen);
         drop(ops);
-        for (handle, _, _) in shows {
-            let slots = crate::texevents::slots_showing(handle);
+        // Every exchange above must land, including intermediate grows. Only
+        // the final descriptor remakes can share a snapshot of the registry.
+        if !shows.is_empty() {
+            let slots = crate::texevents::slots_showing(shows.iter().map(|s| s.0));
             crate::mips::remade(slots.len() as u64);
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
@@ -15320,7 +15332,7 @@ struct Meter {
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
-    presented: Option<std::time::Instant>,
+    presented: Option<(std::time::Instant, u64)>,
     intervals: Vec<u32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -15389,6 +15401,10 @@ impl Meter {
     /// Advance the baseline even on fast frames. A slow interval never
     /// includes activity accumulated before the previous present.
     fn interval(&mut self, now: std::time::Instant) {
+        self.interval_with_draws(now, crate::draw::drawn());
+    }
+
+    fn interval_with_draws(&mut self, now: std::time::Instant, drawn: u64) {
         let waits = wait_diag::take();
         self.waits.merge(waits);
         let previous = if crate::slow_frame::enabled() {
@@ -15396,12 +15412,14 @@ impl Meter {
         } else {
             None
         };
-        if let Some(before) = self.presented.replace(now) {
+        if let Some((before, previous_draws)) = self.presented.replace((now, drawn)) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
             // Each slow frame with its time, for when and how often they come.
-            if us >= 45_000 {
-                tracing::info!("slow frame: {:.1} ms between presents; {waits}", us as f64 / 1e3);
+            if us >= crate::slow_frame::threshold_us() {
+                let draws = drawn.saturating_sub(previous_draws);
+                tracing::info!("slow frame: {:.1} ms between presents; frame={} draws={draws} {waits}",
+                    us as f64 / 1e3, crate::frame::current());
                 if let (Some(last), Some(current)) = (&previous, &self.detail) {
                     tracing::info!("{}", current.line(last, u64::from(us)));
                 }
@@ -16245,14 +16263,18 @@ mod meter_tests {
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
             let mut meter = Meter::new();
             let t = std::time::Instant::now();
-            meter.interval(t);
+            let threshold = Duration::from_micros(crate::slow_frame::threshold_us().into());
+            meter.interval_with_draws(t, 3);
             note_prepare(Duration::from_micros(910));
-            meter.interval(t + Duration::from_millis(10));
+            let fast = t + threshold - Duration::from_micros(1);
+            meter.interval_with_draws(fast, 13);
             note_prepare(Duration::from_micros(432));
-            meter.interval(t + Duration::from_millis(70));
+            meter.interval_with_draws(fast + threshold, 20);
         });
         let lines = lines.lock().unwrap();
-        assert_eq!(lines.iter().filter(|l| l.text.starts_with("slow frame:")).count(), 1);
+        let slow: Vec<_> = lines.iter().filter(|l| l.text.starts_with("slow frame:")).collect();
+        assert_eq!(slow.len(), 1);
+        assert!(slow[0].text.contains("draws=7 "));
         let detail: Vec<_> = lines.iter().filter(|l| l.text.starts_with("slow frame detail:")).collect();
         assert_eq!(detail.len(), usize::from(on));
         if on { assert!(detail[0].text.contains("submit_prepare_us=432 "), "{}", detail[0].text); }

@@ -492,7 +492,7 @@ fn twin_texture(
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
-    crate::host::note_texture("depth twin", &texture);
+    crate::host::note_texture("depth twin", &texture, None);
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
@@ -1682,7 +1682,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, _)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1993,7 +1993,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: crate::d3d12::D3D12_RESOURCE_DESC) -> u64 {
+pub(crate) fn host_bytes(desc: crate::d3d12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -2353,7 +2353,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(crate::d3d12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(crate::d3d12::ID3D12Resource, Box<[u32]>, u64)> {
     // (The description it is made with: [`host_desc`].)
     use crate::d3d12::*;
     if desc.dimension == BUFFER {
@@ -2403,10 +2403,10 @@ fn host_texture(
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
-        crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        crate::host::note_texture(what, &texture, Some(bytes));
+        return Some((texture, Box::default(), bytes));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2519,8 +2519,8 @@ fn host_texture(
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
             name(&t, !casts.is_empty());
-            crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            crate::host::note_texture(what, &t, Some(bytes));
+            Some((t, casts.into_boxed_slice(), bytes))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -3247,11 +3247,11 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<crate::d3d12::D3D12_R
 
 /// A host texture for a texture the title placed in memory, with the
 /// resource description `desc` (words), made in the copy destination state.
-pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<crate::d3d12::ID3D12Resource> {
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(crate::d3d12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, bytes)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a

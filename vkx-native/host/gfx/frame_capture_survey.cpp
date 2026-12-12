@@ -1331,6 +1331,15 @@ void FrameCapture::capture_packet_post(FrameCaptureOp& op, VkCommandBuffer cmd) 
     }
 }
 
+void FrameCapture::remember_compute_program(uint64_t hash, const void* bytes, size_t size) {
+    // Only copy explicitly targeted programs. A survey must never retain the whole corpus.
+    if (!cfg_.dispatch_packet || !cfg_.matches_focus_hash(hash) || !bytes || !size)
+        return;
+    const auto* begin = static_cast<const uint8_t*>(bytes);
+    std::lock_guard lock(io_mutex_);
+    compute_programs_.try_emplace(hash, begin, begin + size);
+}
+
 void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& rec, const FrameCaptureOp& op,
                                                 uint32_t vk_queue, uint64_t vk_serial, const PacketLaunch& launch) {
     const DispatchPacketData& pkt = *op.packet;
@@ -1473,13 +1482,17 @@ void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& r
                 missing.push_back("buffer:" + b.name + ":pre_write_failed");
             }
         }
+        if (b.bytes && b.pre_status == "ok" && !has_pre[i])
+            missing.push_back("buffer:" + b.name + ":pre_data_unavailable");
         if (b.writable) {
             const std::string post_rel = b.name + "_post.bin";
-            if (b.post_staging.map && b.post_staging.bytes) {
+            if (b.post_staging.map && b.post_staging.bytes && b.post_staging.bytes == b.bytes) {
                 if (write_binary_file(pdir + "/" + post_rel, b.post_staging.map, size_t(b.post_staging.bytes)))
                     buf_files[i].second = post_rel;
                 else
                     missing.push_back("buffer:" + b.name + ":post_write_failed");
+            } else if (b.post_status == "ok" || b.post_status == "pending") {
+                missing.push_back("buffer:" + b.name + ":post_data_unavailable");
             }
         }
     }
@@ -1505,8 +1518,13 @@ void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& r
             return file;
         };
         img_files[i].first = write_image(im.pre_owner, false);
-        if (im.writable)
+        if (im.pre_status == "ok" && img_files[i].first.empty())
+            missing.push_back("image:" + im.name + ":pre_data_unavailable");
+        if (im.writable) {
             img_files[i].second = write_image(im.post_owner, true);
+            if ((im.post_status == "ok" || im.post_status == "pending") && img_files[i].second.empty())
+                missing.push_back("image:" + im.name + ":post_data_unavailable");
+        }
     }
 
     for (const auto& im : pkt.images)
@@ -1545,6 +1563,13 @@ void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& r
     std::fprintf(f, "  \"schema_version\": 1,\n");
     if (pkt.graphics)
         write_graphics_packet(f, pkt, pdir, missing, launch);
+    else if (cfg_.matches_focus_hash(op.stage_hash[0])) {
+        auto cs = compute_programs_.find(op.stage_hash[0]);
+        if (cs == compute_programs_.end() || !write_binary_file(pdir + "/cs.dxbc", cs->second.data(), cs->second.size()))
+            missing.push_back("compute:container_unavailable");
+        else
+            std::fputs("  \"container_file\": \"cs.dxbc\", \"payload\": 0,\n", f);
+    }
     const bool complete = missing.empty();
     std::fprintf(f, "  \"seq\": %llu,\n", static_cast<unsigned long long>(seq));
     std::fprintf(f, "  \"frame\": %llu,\n", static_cast<unsigned long long>(op.frame));
@@ -1642,7 +1667,7 @@ void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& r
                      "\"layers\": %u, \"mips\": %u, "
                      "\"base_mip\": %u, \"mip_count\": %u, \"base_layer\": %u, \"layer_count\": %u, "
                      "\"swizzle\": [%u, %u, %u, %u], \"writable\": %s, \"pre_status\": \"%s\", \"pre_file\": \"%s\", "
-                     "\"post_status\": \"%s\", \"post_file\": \"%s\"}",
+                     "\"post_status\": \"%s\", \"post_file\": \"%s\", \"bytes\": %llu}",
                      img_sep, json_escape(im.name).c_str(), im.access.c_str(), im.param_index, im.slot_index,
                      im.heap_index, im.descriptor_word, im.replaced ? "true" : "false",
                      static_cast<unsigned long long>(im.image_id), static_cast<unsigned long long>(im.guest_va),
@@ -1650,7 +1675,8 @@ void FrameCapture::write_dispatch_packet_locked(uint64_t seq, const Recording& r
                      int(im.view_type), image_aspect_name(im.view_aspect), im.width, im.height, im.depth, im.layers,
                      im.mips, im.base_mip, im.mip_count, im.base_layer, im.layer_count, im.swizzle[0], im.swizzle[1],
                      im.swizzle[2], im.swizzle[3], im.writable ? "true" : "false", im.pre_status.c_str(),
-                     img_files[i].first.c_str(), im.post_status.c_str(), img_files[i].second.c_str());
+                     img_files[i].first.c_str(), im.post_status.c_str(), img_files[i].second.c_str(),
+                     static_cast<unsigned long long>(pkt.images[im.pre_owner == SIZE_MAX ? i : im.pre_owner].pre_staging.bytes));
         img_sep = ",";
     }
     std::fprintf(f, "%s],\n", *img_sep ? "\n  " : "");

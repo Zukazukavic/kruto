@@ -1,4 +1,5 @@
 #include "gfx/native_binding_abi.h"
+#include "gfx/push_span.h"
 #include "gfx/vk_translate_internal.h"
 
 #include <xlat/heap_trace.h>
@@ -185,17 +186,7 @@ void Translator::push_compute_span(RootBinder::PushSpan span, bool full) {
     const uint32_t cache_bytes = std::min<uint32_t>(span.bytes, sizeof known_push_ - span.offset);
     const uint32_t comparable = std::min(cache_bytes, known_push_bytes_ - span.offset);
     auto* prior = known_push_ + span.offset;
-    uint32_t begin = 0, end = span.bytes;
-    while (begin + 8u <= comparable && std::memcmp(data + begin, prior + begin, 8) == 0)
-        begin += 8u;
-    if (begin + 4u <= comparable && std::memcmp(data + begin, prior + begin, 4) == 0)
-        begin += 4u;
-    if (end == comparable) {
-        while (end >= begin + 8u && std::memcmp(data + end - 8u, prior + end - 8u, 8) == 0)
-            end -= 8u;
-        if (end >= begin + 4u && std::memcmp(data + end - 4u, prior + end - 4u, 4) == 0)
-            end -= 4u;
-    }
+    const auto [begin, end] = changed_push_range(data, prior, span.bytes, comparable);
     if (begin < end) {
         push_data(span.offset + begin, data + begin, end - begin);
         const uint32_t save_end = std::min(end, cache_bytes);
@@ -1906,6 +1897,11 @@ void Translator::bind_arguments(bool compute) {
             binder_->set_launch_form(want_table);
     }
     sync_native_views(compute);
+    // bind_changed(full) also discards the push comparison cache. Do this before
+    // unchanged() so the current draw, not the next dispatch, gets the refresh.
+    if (__builtin_expect(!compute && (ctx_.config().diag.draw_reemit & 0x400u) &&
+                             !ctx_.config().diag.late_draw_reset, 0))
+        bind_flags_ |= kBindNoInitial;
     if (__builtin_expect(bind_flags_ == 0 && binder_ && binder_->unchanged(compute), 1))
         return;
     bind_changed(compute);

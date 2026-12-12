@@ -227,7 +227,8 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     // The provider first, as the shared port's main does: the graphics layer keys its pipeline store on its version.
     host::gfx::GfxRuntimeConfig cfg;
     host::app::TranslatorConfig tc;
-    vkx::apply_start_diagnostics(*config, cfg.vk, tc);
+    if (!vkx::apply_start_diagnostics(*config, cfg.vk, tc))
+        return -1;
     tc.shader_override_dir = overrides && overrides[0] ? overrides : "";
     g_translator_line = host::app::register_translation_provider(tc);
     host::app::runlog_line(false, "%s", g_translator_line.c_str());
@@ -315,26 +316,6 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     if (config->struct_size >= offsetof(VkxStartConfig, window_icon_png) + sizeof(config->window_icon_png) &&
         config->window_icon_png && config->window_icon_png[0])
         cfg.vk.window_icon_path = config->window_icon_png;
-    if (config->struct_size >= offsetof(VkxStartConfig, capture_watch) + sizeof(config->capture_watch) &&
-        config->capture_dir && config->capture_dir[0]) {
-        host::gfx::FrameCaptureConfig& fc = cfg.vk.capture;
-        fc.dir = config->capture_dir;
-        fc.frame_spec.clear(); // nothing until F7
-        fc.raw_mode = 2;       // stats and previews, no raw dumps
-        if (config->capture_watch && config->capture_watch[0]) {
-            unsigned ww = 0, wh = 0, wx = 0, wy = 0, wr = 8;
-            if (std::sscanf(config->capture_watch, "%ux%u:%u,%u:%u", &ww, &wh, &wx, &wy, &wr) >= 4 && ww && wh &&
-                wx < ww && wy < wh) {
-                fc.watch_w = ww;
-                fc.watch_h = wh;
-                fc.watch_x = wx;
-                fc.watch_y = wy;
-                fc.watch_radius = std::min(wr, 64u);
-                fc.watch_draws = true;
-            }
-        }
-        cfg.vk.capture_hotkey = true;
-    }
     if (config->struct_size >= offsetof(VkxStartConfig, output_name) + sizeof(config->output_name) &&
         config->output_name && config->output_name[0]) {
         cfg.vk.output_name = config->output_name;

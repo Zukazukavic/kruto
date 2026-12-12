@@ -318,10 +318,7 @@ mod tests {
     }
 
     /// How long a waiter may take to return once its value is reached
-    /// before the test calls it hung. Only a guard against a hang: the
-    /// first null-event wait in the process makes the host device
-    /// (`crate::host::settle_for_fence`), which a loaded runner has taken
-    /// seconds for, so no test asserts how soon a waiter returns.
+    /// before the test calls it hung. This is not a latency assertion.
     const HANG_GUARD: Duration = Duration::from_secs(120);
 
     /// A thread blocked in `SetEventOnCompletion(target, NULL)`.
@@ -373,6 +370,30 @@ mod tests {
         fn short_while() {
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn cpu_wait_does_not_attempt_host_creation() {
+        // HOST is process-wide. Other tests may already have initialized it.
+        if std::env::var_os("LARP_TEST_CPU_FENCE").is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1"])
+                .env("LARP_TEST_CPU_FENCE", "1")
+                .env_remove("LARP_GPU_TIMING")
+                .output().unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && output.contains("1 passed;"),
+                "{output}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        assert!(crate::host::late());
+        assert!(!crate::host::host_attempted());
+        let f = Arc::new(TestFence::new(0));
+        let waiter = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(1);
+        assert_eq!(signal(f.ptr(), 5), S_OK);
+        waiter.assert_returns_ok();
+        assert!(!crate::host::host_attempted());
     }
 
     #[test]

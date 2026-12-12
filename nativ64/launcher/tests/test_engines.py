@@ -161,21 +161,16 @@ class Fallback(EngineHome):
         self.assertEqual((c.engine, c.engine_note()), ("vkx", ""))
         self.assertEqual(c.compose(RUN).set["NATIV64_D3D12"], "vkx")
 
-    def test_default_engine_uses_the_detected_model_not_just_the_vendor(self):
-        for i, (name, expected) in enumerate((
-            ("GeForce RTX 5070 Ti", "vkx"), ("GeForce RTX 5060 Laptop GPU", "vkx"),
-            ("GeForce RTX 5090 D", "vkx"), ("GeForce RTX 5050", "vkx"),
-            ("GeForce RTX 4090", "larp"), ("GeForce RTX 3080 Ti", "larp"),
-            ("RTX 5000 Ada Generation", "larp"), ("RTX PRO 5000 Blackwell", "larp"),
-            ("GeForce RTX 50900", "larp"), ("", "larp"),
-        )):
+    def test_all_detected_nvidia_models_default_to_vkx_even_without_pci_names(self):
+        for i, name in enumerate(("GeForce RTX 5070 Ti", "GeForce RTX 4060 Laptop GPU", "GeForce RTX 3080 Ti",
+                                  "RTX 5000 Ada Generation", "GeForce GTX 1080", "")):
             with self.subTest(name=name):
-                self.fake_machine(NVIDIA_ONLY, where=f"model{i}", ids=PCI_IDS.replace("GeForce RTX 5090", name))
+                ids = PCI_IDS.replace("GeForce RTX 5090", name) if name else ""
+                self.fake_machine(NVIDIA_ONLY, where=f"model{i}", ids=ids)
                 c, _ = self.core(engine=None)
                 self.fake_larp_binary(VKX_RUNNER)
-                self.assertEqual((c.engine, c.engine_note()), (expected, ""))
-                self.assertEqual(c.compose(RUN).set["NATIV64_D3D12"], expected)
-                self.assertTrue(c.engine_available("vkx")[0])
+                self.assertEqual((c.engine, c.engine_note()), ("vkx", ""))
+                self.assertEqual(c.compose(RUN).set["NATIV64_D3D12"], "vkx")
                 self.assertFalse(c.store.engine_chosen)
 
     def test_driver_model_fills_in_a_missing_pci_name_by_address(self):
@@ -187,15 +182,14 @@ class Fallback(EngineHome):
         (gpu / "information").write_text("Model:\t NVIDIA GeForce RTX 5080 Laptop GPU\n")
         cards = detect_cards(self.drm, self.ids, nvidia_gpus=gpus)
         self.assertEqual(cards.names()["nvidia"], "GeForce RTX 5080 Laptop GPU")
-        self.assertTrue(cards.geforce_rtx_50(cards.names()["nvidia"]))
 
-    def test_older_nvidia_keeps_an_explicit_vkx_choice(self):
+    def test_older_nvidia_keeps_an_explicit_larp_choice(self):
         self.fake_machine(NVIDIA_ONLY, where="older", ids=PCI_IDS.replace("5090", "4090"))
         c, _ = self.core(engine=None)
         self.fake_larp_binary(VKX_RUNNER)
-        self.assertEqual(c.engine, "larp")
-        c.set_engine("vkx")
-        self.assertEqual(Core(self.paths).engine, "vkx")
+        self.assertEqual(c.engine, "vkx")
+        c.set_engine("larp")
+        self.assertEqual(Core(self.paths).engine, "larp")
 
     def test_config_alone_does_not_make_an_undetected_card_the_default(self):
         self.machine((), engine=None)
@@ -204,13 +198,13 @@ class Fallback(EngineHome):
         self.assertEqual(c.engine, "larp")
         self.assertTrue(c.engine_available("vkx")[0])
 
-    def test_nvidia_filter_selects_which_model_sets_the_default(self):
+    def test_nvidia_filter_does_not_change_the_default(self):
         nodes = NVIDIA_ONLY + (("renderD131", "0000:03:00.0", 0x10de, 0x2684),)
         self.fake_machine(nodes, where="two-nv", ids=PCI_IDS + "\t2684  AD102 [GeForce RTX 4090]\n")
         self.fake_larp_binary(VKX_RUNNER)
-        for card, expected in (("RTX 4090", "larp"), ("RTX 5090", "vkx"), ("NVIDIA", "larp")):
+        for card in ("RTX 4090", "RTX 5090", "NVIDIA"):
             self.config(f'card_nvidia = "{card}"\n')
-            self.assertEqual(Core(self.paths).engine, expected)
+            self.assertEqual(Core(self.paths).engine, "vkx")
 
     def test_without_nvidia_the_default_runs_larp_without_a_note(self):
         c = self.machine(AMD_ONLY, engine=None)
@@ -327,6 +321,8 @@ class Compose(EngineHome):
         self.assertEqual(env["NATIV64_VKX_BREADCRUMBS"], "full")
         self.assertEqual(env["NATIV64_VKX_CHECKING"], "on")
         self.assertEqual(env["NATIV64_VKX_HUD"], "frame")
+        self.assertEqual(env["NATIV64_VKX_FAULT_HISTORY"], "on")
+        self.assertEqual(env["NATIV64_VKX_FAULT_CHECKPOINTS"], "on")
         self.assertFalse(any(k.startswith("GFX_") for k in env))
         self.c.load_preset("vkx 1440p DLSS")
         play = self.c.compose(RUN)
@@ -407,6 +403,53 @@ class Profiles(EngineHome):
         for p in load_profiles().values():
             for sid in p.values:
                 self.assertTrue(TABLE.by_id(sid).applies(p.engine), (p.name, sid))
+
+    def test_vkx_recording_choices_and_defaults(self):
+        self.c.set_engine("vkx")
+        defaults = {"NATIV64_VKX_NO_COMPUTE_BATCH": "auto", "NATIV64_VKX_REEMIT": "off",
+                    "NATIV64_VKX_INDIRECT_SENTINEL": "off", "NATIV64_VKX_FAULT_HISTORY": "off",
+                    "NATIV64_VKX_FAULT_CHECKPOINTS": "off"}
+        for k, value in defaults.items():
+            self.assertEqual(self.c.compose(RUN).set[k], value)
+            for choice in TABLE.by_id(k).choices:
+                self.c.store.set(k, choice.value)
+                self.assertEqual(self.c.compose(RUN).environ({})[k], choice.value)
+        self.c.set_engine("larp")
+        self.assertFalse(defaults.keys() & self.c.compose(RUN).set.keys())
+
+    def test_compatibility_profile_resets_slow_checks_and_uses_custom(self):
+        self.c.set_engine("vkx")
+        self.c.load_preset("vkx diagnostics")
+        self.c.store.set_many({"NATIV64_VKX_SHADERS": "off", "NVPRESENT_ENABLE_SMOOTH_MOTION": "1"},
+                              extra="NATIV64_VKX_PIPELINE_CACHE=off")
+        self.c.load_preset("vkx RTX 30/40 Compatibility (experimental)")
+        e = self.c.compose(RUN).environ({})
+        self.assertEqual(e["NATIV64_VKX_REEMIT"], "reported")
+        self.assertEqual(e["NATIV64_VKX_INDIRECT_SENTINEL"], "on")
+        self.assertEqual(e["NATIV64_VKX_BREADCRUMBS"], "list")
+        for k in ("CHECKING", "FAULT_HISTORY", "FAULT_CHECKPOINTS"):
+            self.assertEqual(e["NATIV64_VKX_" + k], "off")
+        for k in ("NVPRESENT_ENABLE_SMOOTH_MOTION", "NATIV64_VKX_SHADERS", "NATIV64_VKX_PIPELINE_CACHE"):
+            self.assertNotIn(k, e)
+        self.c.load_preset("vkx 1440p DLSS")
+        self.assertEqual(self.c.compose(RUN).set["NATIV64_VKX_REEMIT"], "off")
+
+    def test_shadow_profile_only_changes_batching_even_after_export(self):
+        self.c.set_engine("vkx")
+        name = "vkx Square shadows (disable batching)"
+        exported = self.root / "shadow.json"
+        self.c.presets.export_to(name, exported)
+        imported = self.c.presets.import_from(exported)
+        for profile in (name, imported):
+            for shader in ("", "off"):
+                self.c.store.set_many({"LARP_RESOLUTION": "3440x1440", "NATIV64_VKX_SHADERS": shader,
+                                       "NATIV64_VKX_PRESET": "high", "NATIV64_VKX_NO_COMPUTE_BATCH": "off"},
+                                      extra="TEST_SETTING=7")
+                before = self.c.store.values()
+                self.c.load_preset(profile)
+                self.assertEqual(self.c.store.values(), {**before, "NATIV64_VKX_NO_COMPUTE_BATCH": "on"})
+                self.assertEqual(self.c.store.extra(), "TEST_SETTING=7")
+                self.assertEqual(self.c.compose(RUN).set["NATIV64_VKX_NO_COMPUTE_BATCH"], "on")
 
     def test_a_vkx_preset_holds_vkx_settings_only_and_its_own_file(self):
         self.c.set_engine("vkx")

@@ -653,6 +653,7 @@ void FrameCapture::shutdown() {
     enabled_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(io_mutex_);
     zero_work_packets_.clear();
+    compute_programs_.clear();
     if (refs_pipeline_) {
         vkDestroyPipeline(ctx_->device(), refs_pipeline_, nullptr);
         refs_pipeline_ = VK_NULL_HANDLE;

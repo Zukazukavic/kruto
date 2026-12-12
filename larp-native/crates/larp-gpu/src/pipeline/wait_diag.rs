@@ -468,9 +468,20 @@ impl Waits {
         }
     }
 }
+// Completed waits, thread ns and budget misses. Sample at return rather
+// than when the last owner publishes an attempt, which may be frames later.
+static COMPLETED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn wait_totals() -> Option<[u64; 3]> {
+    enabled().then(|| COMPLETED.each_ref().map(|n| n.load(Relaxed)))
+}
+
 impl Waiter {
     pub(super) fn end(self, frame: u64, miss: bool) {
         let end = now();
+        COMPLETED[0].fetch_add(1, Relaxed);
+        COMPLETED[1].fetch_add(end - self.start, Relaxed);
+        COMPLETED[2].fetch_add(u64::from(miss), Relaxed);
         self.attempt.lock().unwrap().waits.push(Wait {
             frame,
             start: self.start,
@@ -798,6 +809,7 @@ mod tests {
             assert!(
                 first.is_none() && second.is_none() && slot.0.lock().unwrap().current.is_none()
             );
+            assert!(wait_totals().is_none());
             assert!(scope(PlanParams).start.is_none());
             slot.publish();
             assert_eq!(TOTAL.lock().unwrap().attempts, 0);
@@ -808,6 +820,7 @@ mod tests {
         // maker and the wake. Both must land in the same attempt and frame.
         std::thread::sleep(std::time::Duration::from_millis(51));
         first.unwrap().end(17, true);
+        assert!(matches!(wait_totals(), Some([1, ns, 1]) if ns >= LONG_NS));
         let second = second.unwrap();
         // An invalid container stops at the real parse seam; neither translation nor
         // device creation is required to exercise nested shader acquisition timers.
@@ -855,6 +868,7 @@ mod tests {
         assert_eq!(TOTAL.lock().unwrap().attempts, 0);
         let shared = second.attempt.clone();
         second.end(17, false);
+        assert!(matches!(wait_totals(), Some([2, ns, 1]) if ns >= 2 * LONG_NS));
         {
             let a = shared.lock().unwrap();
             let waits = a.waits_by_frame();

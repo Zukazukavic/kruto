@@ -237,6 +237,11 @@ struct DiagConfig {
     // fixup command buffers, disabling barrier narrowing, UAV barrier elision, tight indirect barriers, and
     // barrier-only segment CB elision.
     bool conservative_barriers = false;
+    // Recording-only probes. 0x400 refreshes arguments before their own draw. The
+    // separate late mode reproduces the reported workaround at pipeline selection.
+    uint32_t draw_reemit = 0;
+    bool late_draw_reset = false;
+    bool no_compute_batch = false;
     // The indirect-argument sentinel (indirect_sentinel.h, GFX_INDIRECT_SENTINEL): checks every ExecuteIndirect record
     // on the card before its consumer runs, clamps a runaway one to zero work and reports it. A diagnostic, off.
     bool indirect_sentinel = false;

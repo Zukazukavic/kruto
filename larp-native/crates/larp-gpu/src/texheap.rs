@@ -137,6 +137,13 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
     }
 }
 
+// The shim returns the successful placement's size (including a retry at
+// default alignment). Never round a small placement up to a 64 KiB page.
+fn placement_size(bytes: u64, query: impl FnOnce() -> u64) -> Option<u64> {
+    let valid = |n: &u64| *n != 0 && *n != u64::MAX;
+    Some(bytes).filter(valid).or_else(|| Some(query()).filter(valid))
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -146,7 +153,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     place(host, desc, state, false, |_| {})
 }
 
@@ -157,7 +164,7 @@ fn place(
     state: D3D12_RESOURCE_STATES,
     refuse_attach: bool,
     mut observe_failure: impl FnMut(&ID3D12Resource),
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u64)> {
     let allocator = ALLOCATOR.get_or_init(|| make_allocator(host)).as_ref()?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved, mut heap, mut offset) = (0u64, 0u32, 0u64, std::ptr::null_mut(), 0u64);
@@ -213,9 +220,13 @@ fn place(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
-    crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     let texture = unsafe { ID3D12Resource::from_raw(texture) };
+    // SAFETY: query only a live resource, using its actual alignment.
+    let bytes = placement_size(bytes, || unsafe {
+        host.device.GetResourceAllocationInfo(0, &[texture.GetDesc()]).SizeInBytes
+    })?;
+    crate::made::at("texture placed in a heap", bytes);
     // Its heap, held a while once the allocator lets it go (larp #1181): a
     // heap of the pools, or one of its own (the texture's size).
     crate::lifetime::backing::allocate(&texture, heap as usize, offset, bytes, if how & 3 == 2 { bytes } else { BLOCK });
@@ -224,7 +235,7 @@ fn place(
         // SAFETY: the caller's whole description.
         crate::heaphold::trace_placed(heap, &texture, offset, bytes, unsafe { &*desc });
     }
-    Some(texture)
+    Some((texture, bytes))
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -281,6 +292,17 @@ mod tests {
         assert_eq!(super::prepare(&failed, || panic!("demand failure is sticky")), None);
     }
 
+    #[test]
+    fn placement_size_uses_the_selected_alignment_and_only_queries_invalid_sizes() {
+        for size in [4096, 16384, 65536, 4 << 20] {
+            assert_eq!(super::placement_size(size, || panic!("redundant query")), Some(size));
+        }
+        for invalid in [0, u64::MAX] {
+            assert_eq!(super::placement_size(invalid, || 4096), Some(4096));
+            assert_eq!(super::placement_size(invalid, || invalid), None);
+        }
+    }
+
     fn desc(width: u64, height: u32, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -326,16 +348,20 @@ mod tests {
         // Small enough for 4 KiB placement where the host allows it (pool 2), larger (pool 0),
         // and a target (pool 1).
         let small_desc = desc(64, 64, D3D12_RESOURCE_FLAG_NONE);
-        let small = super::texture(host, &small_desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("a small texture placed");
+        let (small, small_bytes) = super::texture(host, &small_desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("a small texture placed");
         assert!(super::ALLOCATOR.get().is_some_and(Option::is_some), "D3D12 Memory Allocator's Init failed");
-        let large = super::texture(host, &desc(1024, 1024, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON)
+        let (large, large_bytes) = super::texture(host, &desc(1024, 1024, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COMMON)
             .expect("a large texture placed");
-        let target = super::texture(
+        let (target, target_bytes) = super::texture(
             host,
             &desc(256, 256, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
             D3D12_RESOURCE_STATE_RENDER_TARGET,
         )
         .expect("a target placed");
+        for (resource, bytes) in [(&small, small_bytes), (&large, large_bytes), (&target, target_bytes)] {
+            // SAFETY: compare the returned charge with the live resource's final description.
+            assert_eq!(bytes, unsafe { device.GetResourceAllocationInfo(0, &[resource.GetDesc()]).SizeInBytes });
+        }
         check("three textures placed");
         let [heaps, taken] = super::bytes().expect("the allocator's counts");
         let [blocks, pooled, all] = super::blocks().expect("the pools' heaps");

@@ -851,6 +851,51 @@ void Translator::flush_pending_indirect_draw() {
 }
 
 void Translator::prepare_graphics_draw_pipeline() {
+    // Diagnostic only. Invalidate the host command cache, never the guest state.
+    // Heap and argument refreshes are independent. Rebinding may also split an
+    // indirect draw run, so a change in output alone doesn't prove stale state.
+    if (const uint32_t mask = ctx_.config().diag.draw_reemit; __builtin_expect(mask != 0, 0)) {
+        if (mask & 0x001u)
+            heaps_bound_ = false;
+        if (mask & 0x002u)
+            bound_graphics_ = VK_NULL_HANDLE;
+        if (mask & 0x004u) {
+            pso_dyn_valid_ = false;
+            st_.dirty |= kDirtyPsoDyn;
+        }
+        if (mask & 0x008u) {
+            fo_dyn_valid_ = false;
+            fo_blend_en_count_ = fo_blend_eq_count_ = fo_write_mask_count_ = 0;
+            st_.dirty |= kDirtyPsoDyn;
+        }
+        if (mask & 0x010u) {
+            vp_valid_ = sc_valid_ = false;
+            st_.dirty |= kDirtyViewport | kDirtyScissor;
+        }
+        if (mask & 0x020u) {
+            topology_valid_ = false;
+            st_.dirty |= kDirtyTopology;
+        }
+        if (mask & 0x040u)
+            valid_vbs_ = bound_vb_valid_mask_ = 0;
+        if (mask & 0x080u) {
+            ib_valid_ = false;
+            st_.dirty |= kDirtyIndexBuffer;
+        }
+        if (mask & 0x100u) {
+            blend_const_valid_ = stencil_ref_valid_ = depth_bounds_valid_ = false;
+            st_.dirty |= kDirtyBlend | kDirtyStencil | kDirtyDepthBounds;
+        }
+        if ((mask & 0x200u) && ctx_.vrs()) {
+            applied_shading_rate_ = ~0u;
+            st_.dirty |= kDirtyShadingRate;
+        }
+        // Preserve the original report's timing as a separate positive control.
+        if (ctx_.config().diag.late_draw_reset) {
+            bind_flags_ |= kBindNoInitial;
+            known_push_bytes_ = 0;
+        }
+    }
     if (__builtin_expect(!heaps_bound_, 0))
         bind_descriptor_heaps();
     const bool stable_packet_pipeline = __builtin_expect(capturing_, 0) &&

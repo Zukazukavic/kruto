@@ -212,9 +212,8 @@ class Core:
         self.table = table or load_table()
         if table is None and (vendor := self.paths.detected.sole_vendor()):
             self.table.by_id(comp.CARD_ID).default = vendor
-        rtx50 = self.paths.detected.geforce_rtx_50(self.paths.card_name("nvidia"))
         self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings,
-                           default_engine="vkx" if rtx50 else "larp")
+                           default_engine="vkx" if self.paths.detected.has_nvidia() else "larp")
         # Each engine has its own profile list (once: a backup of today's files first).
         self.engine_backup = separate_engine_profiles(self.paths.config)
         self._presets: dict[str, Presets] = {}
@@ -254,7 +253,7 @@ class Core:
 
     def nvidia_present(self) -> bool:
         """An NVIDIA card: found by the card detection, or named in config.toml (card_nvidia)."""
-        found = any(d.vendor == "nvidia" for d in self.paths.detected.devices)
+        found = self.paths.detected.has_nvidia()
         return found or self.paths.cards.get("nvidia", CARD_LABELS["nvidia"]) != CARD_LABELS["nvidia"]
 
     def engine_available(self, engine: str) -> tuple[bool, str]:

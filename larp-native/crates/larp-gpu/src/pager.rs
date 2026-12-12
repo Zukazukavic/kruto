@@ -715,10 +715,11 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
-            refuse(REFUSED_BUDGET, asked);
+        let Some(next) = t.used().checked_add(PAGE as u64).filter(|&n| n <= t.budget()) else {
+            t.starve();
+            refuse(REFUSED_BUDGET, PAGE as u64);
             return None;
-        }
+        };
         self.settle();
         let Some(page) = self.buddy.take(0) else {
             refuse(REFUSED_ROOM, asked);
@@ -729,7 +730,7 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        t.set_used(next);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
@@ -825,30 +826,36 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
-    // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
-        } else {
-            blocks = blocks.wrapping_add(round64k(s));
-        }
-    }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    // Refuse at the normal retryable map admission point, before handing out any chunks.
-    if crate::slotfree::backpressure() || t.used().wrapping_add(total) > t.budget() {
+    // Reserve all block charges before the first slot lookup. Only a miss
+    // in the matching class's run index needs another page of budget.
+    let blocks = (0..count).try_fold(0u64, |sum, i| {
+        let bytes = size(i);
+        if bytes < BIG { return Some(sum); }
+        let mask = PAGE as u64 - 1;
+        sum.checked_add(bytes.checked_add(mask)? & !mask)
+    });
+    let before = t.used();
+    let Some(reserved) = blocks.and_then(|n| before.checked_add(n))
+        .filter(|&n| !crate::slotfree::backpressure() && n <= t.budget())
+    else {
         t.starve();
-        refuse(REFUSED_BUDGET, total);
+        // Under slot backpressure even a slots-only map is refused. Report
+        // the request, without treating its small chunks as new pages.
+        let requested = (0..count).fold(blocks.unwrap_or(u64::MAX), |sum, i| {
+            let bytes = size(i);
+            if bytes < BIG { sum.saturating_add(u64::from(slots_for(bytes)) * SLOT as u64) } else { sum }
+        });
+        refuse(REFUSED_BUDGET, requested);
         return false;
-    }
+    };
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
     };
+    t.set_used(reserved);
+    // Both counts are bytes. Publish destinations only once the entire map fits.
+    let mut destinations = [0usize; 2 * u8::MAX as usize];
     let mut done = 0;
     for i in 0..count {
         let s = size(i);
@@ -859,17 +866,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
         };
         let Some(at) = at else { break };
-        // SAFETY: as above.
-        unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
+        destinations[i] = at;
         done += 1;
     }
     if done < count {
-        // What was handed out goes back, the last first; the title's count
-        // keeps only what its small pages did.
+        // Undo page and run changes in reverse, then cancel the reservation.
         for i in (0..done).rev() {
             let s = size(i);
-            // SAFETY: as above.
-            let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
+            let at = destinations[i];
             if s < BIG {
                 st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
             } else {
@@ -877,14 +881,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
                 let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
+        t.set_used(before);
         add(REFUSED_MAPS, 1);
         return false;
     }
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
+        // SAFETY: as above.
+        unsafe { chunk(map, i).add(1).write_unaligned(destinations[i] as u64) };
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1062,7 +1068,9 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    let index = if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES };
+    #[allow(deprecated)] // try_update is newer than the workspace's Rust 1.88.
+    let _ = FRAME[index].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(bytes)));
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1263,6 +1271,95 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn map_admission_charges_actual_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // Install the fake title only in a fresh process, never in the test runner.
+        if std::env::var_os("LARP_TEST_PAGER").is_none() {
+            for case in ["reuse", "mixed", "overflow", "room"] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1"])
+                    .env("LARP_TEST_PAGER", case)
+                    .output().unwrap();
+                let output = String::from_utf8_lossy(&child.stdout);
+                assert!(child.status.success() && output.contains("1 passed;"),
+                    "{case}: {output}{}", String::from_utf8_lossy(&child.stderr));
+            }
+            return;
+        }
+        extern "win64" fn noop(_: usize) {}
+        const P: u64 = PAGE as u64;
+        const S: u64 = SLOT as u64;
+        let (mut used, mut budget, mut peak, mut starved) = (0u64, 2 * P, 0u64, 0u8);
+        install(Title {
+            lock: 0, lock_fn: noop as *const () as usize, unlock_fn: noop as *const () as usize,
+            used: (&raw mut used) as usize, budget: (&raw mut budget) as usize,
+            peak: (&raw mut peak) as usize, starved: (&raw mut starved) as usize, categories: 0,
+        }, |_, _| false, None);
+        // SAFETY: private reservation held until the last release below.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        *state() = Some(State::new(base as usize, 3));
+        let alloc = |cpu: usize, sizes: &[u64]| {
+            let mut map = vec![0u64; 2 + sizes.len() * 3];
+            map[0] = (cpu | ((sizes.len() - cpu) << 8)) as u64;
+            for (i, &size) in sizes.iter().enumerate() { map[4 + i * 3] = size; }
+            // SAFETY: header and all triples are live and writable.
+            if unsafe { alloc_map(map.as_mut_ptr().cast()) } { return Some(map); }
+            assert_eq!(map[1], 0);
+            assert!(map[3..].iter().step_by(3).all(|&dst| dst == 0));
+            None
+        };
+        let free = |mut map: Vec<u64>| unsafe { free_map(map.as_mut_ptr().cast()) };
+        match std::env::var("LARP_TEST_PAGER").unwrap().as_str() {
+            "reuse" => {
+                budget = P - 1;
+                assert!(alloc(1, &[S]).is_none());
+                assert_eq!((budget, used, peak, starved), (P - 1, 0, 0, 1));
+                budget = P;
+                let first = alloc(1, &[S]).unwrap();
+                let last = alloc(1, &[14 * S]).unwrap();
+                free(first); // Two holes, one at each end.
+                assert!(alloc(1, &[2 * S]).is_none());
+                assert!(alloc(1, &[S, S]).is_none()); // GPU cannot use the second CPU hole.
+                let holes = alloc(2, &[S, S]).unwrap();
+                assert_eq!((used, peak), (budget, P));
+                free(holes);
+                free(last);
+            }
+            "mixed" => {
+                assert!(alloc(2, &[P, S, S]).is_none());
+                assert_eq!((used, peak, starved), (0, 0, 1));
+                assert_eq!(state().as_ref().unwrap().counted, 0);
+                budget = 3 * P;
+                let map = alloc(2, &[S, P, S]).unwrap();
+                assert_eq!((used, peak), (budget, budget));
+                free(map);
+            }
+            "overflow" => {
+                budget = u64::MAX;
+                assert!(alloc(1, &[budget]).is_none());
+                assert!(alloc(2, &[budget - P + 1, P]).is_none());
+                used = budget - 1;
+                assert!(alloc(1, &[S]).is_none());
+                assert!(alloc(1, &[P]).is_none());
+                assert_eq!((used, peak), (budget - 1, 0));
+                used = 0;
+            }
+            "room" => {
+                budget = 4 * P;
+                assert!(alloc(2, &[S, 3 * P]).is_none());
+                assert_eq!((budget, peak), (4 * P, 0));
+            }
+            _ => unreachable!(),
+        }
+        let st = state().take().unwrap();
+        assert_eq!((used, st.counted), (0, 0));
+        assert!(st.blocks.is_empty() && st.small.is_empty());
+        assert_eq!(st.buddy.free, Buddy::new(3).free);
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {

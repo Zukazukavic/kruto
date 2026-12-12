@@ -119,6 +119,7 @@ struct VkBackendConfig {
     // Vulkan Synchronization Validation (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT +
     // syncval_submit_time_validation); implies validation. Off by default (zero overhead when off).
     bool enable_sync_validation = false;
+    bool log_probes = false;
     std::string window_title = "vkx-host";
     // Optional path to a PNG window icon (empty: none), loaded via SDL_LoadPNG + SDL_SetWindowIcon.
     std::string window_icon_path;

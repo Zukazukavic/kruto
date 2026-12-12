@@ -17,6 +17,24 @@ pub enum Window {
     Headless = 3,
 }
 
+/// Optional vkx.h 0.29 diagnostics. A zeroed tail retains F7-only capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Diagnostics {
+    pub fault_history: u32,
+    pub fault_checkpoints: u32,
+    pub sync_validation: u32,
+    pub log_probes: u32,
+    pub first_frame: u32,
+    pub frame_count: u32,
+    pub busy_relative: u32,
+    pub shader_count: u32,
+    pub packet_limit: u32,
+    /// vkx.h 0.30: graphics re-emission and independent command-recording controls.
+    pub recording_flags: u32,
+    pub shader_hashes: [u64; 8],
+}
+
 /// How [`start`] sets the device up.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -35,6 +53,7 @@ pub struct Config {
     pub checking: bool,
     /// Hang trace detail, an index into [`BREADCRUMB_MODES`].
     pub breadcrumbs: u32,
+    pub diagnostics: Diagnostics,
     /// Also read the `GFX_*` environment the shared port reads.
     pub read_env: bool,
     /// Built shader overrides (`<hash>.spv`, `<hash>.desc`); `None`: every program through the
@@ -219,6 +238,7 @@ impl Default for Config {
             read_env: false,
             checking: false,
             breadcrumbs: 0,
+            diagnostics: Diagnostics::default(),
             shader_overrides: None,
             dlss_feature_dir: dlss_model_dir(),
             dlss_data_dir: dlss_data_dir(),
@@ -275,9 +295,12 @@ struct StartConfig {
     capture_watch: *const c_char,
     checking: u32,
     breadcrumbs: u32,
+    diagnostics: Diagnostics,
 }
 
-const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208 && size_of::<StartConfig>() == 216);
+const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208
+    && std::mem::offset_of!(StartConfig, diagnostics) == 216
+    && std::mem::offset_of!(Diagnostics, shader_hashes) == 40 && size_of::<StartConfig>() == 320);
 
 /// `VkxDeviceInfo` of `vkx.h`.
 #[repr(C)]
@@ -386,6 +409,17 @@ pub fn claim_pipeline_cache(dir: &std::path::Path) -> Result<(std::path::PathBuf
 }
 
 pub fn start(config: &Config) -> Result<(), String> {
+    if (config.diagnostics.frame_count != 0 || config.diagnostics.shader_count != 0)
+        && config.capture_frames.as_ref().is_none_or(|(dir, _)| dir.as_os_str().is_empty())
+    {
+        return Err("vkx targeted capture needs a private capture directory; check XDG_STATE_HOME or HOME and write permissions".into());
+    }
+    if config.diagnostics.recording_flags != 0 && crate::abi_version().1 < 30 {
+        return Err("recording diagnostics require vkx ABI 0.30 or newer".into());
+    }
+    if config.diagnostics != Diagnostics::default() && crate::abi_version().1 < 29 {
+        return Err("targeted diagnostics require vkx ABI 0.29 or newer".into());
+    }
     let title = CString::new(config.title.as_str()).map_err(|e| e.to_string())?;
     let path = |p: &Option<std::path::PathBuf>| match p {
         Some(p) => CString::new(p.to_string_lossy().as_bytes())
@@ -472,6 +506,7 @@ pub fn start(config: &Config) -> Result<(), String> {
         capture_watch: capture_watch.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         checking: u32::from(config.checking),
         breadcrumbs: config.breadcrumbs,
+        diagnostics: config.diagnostics,
     };
     keep_default_stop_signals();
     // SAFETY: `c` and the strings it points at live across the call.
@@ -782,6 +817,20 @@ pub fn info() -> Option<Info> {
 mod tests {
 
     #[test]
+    fn targeted_capture_refuses_a_missing_folder_before_starting_vulkan() {
+        for (frame_count, shader_count) in [(1, 0), (0, 1)] {
+            let mut cfg = Config::default();
+            cfg.diagnostics.frame_count = frame_count;
+            cfg.diagnostics.shader_count = shader_count;
+            cfg.diagnostics.shader_hashes[0] = 123;
+            for dir in [None, Some((std::path::PathBuf::new(), None))] {
+                cfg.capture_frames = dir;
+                assert!(start(&cfg).unwrap_err().contains("private capture directory"));
+            }
+        }
+    }
+
+    #[test]
     fn a_pipeline_cache_folder_is_claimed_once() {
         let dir = std::env::temp_dir().join(format!("n64-vkx-pc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -857,10 +906,12 @@ mod tests {
         start(&Config {
             window: Window::Headless,
             title: "vkx test".into(),
-            device_name: settings.device_name.clone(),
-            // NATIV64_VKX_SHADERS: the shared port's shaders, as a run gets them.
-            shader_overrides: settings.shader_overrides.clone(),
-            ..Config::default()
+            diagnostics: settings.diagnostics,
+            capture_frames: settings.capture.then(|| {
+                let dir = std::env::var_os("NATIV64_VKX_TEST_CAPTURE_DIR").expect("provide a fresh test capture directory");
+                (dir.into(), settings.capture_watch())
+            }),
+            ..settings.device_base()
         })
         .unwrap();
         let took = t0.elapsed();

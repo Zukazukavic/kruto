@@ -2,12 +2,26 @@
 //! concurrent threads' totals can exceed wall time. Inline pipeline time
 //! includes its shader initializers. Never reset the periodic meter's counters.
 use std::sync::{
-    Once,
+    Once, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use std::time::Instant;
 
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// Positive milliseconds, including fractional frame budgets. Ignore invalid
+/// values rather than accidentally logging every present.
+fn parse_threshold(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|ms| (ms * 1000.0).round())
+        .filter(|us| (1.0..=u32::MAX as f64).contains(us))
+        .map_or(45_000, |us| us as u32)
+}
+
+pub(crate) fn threshold_us() -> u32 {
+    static US: OnceLock<u32> = OnceLock::new();
+    *US.get_or_init(|| parse_threshold(std::env::var("LARP_SLOW_FRAME_MS").ok().as_deref()))
+}
 
 pub(crate) fn configure() {
     static INIT: Once = Once::new();
@@ -136,6 +150,9 @@ pub(crate) struct Sample {
     stages: Stages,
     counts: [u64; N],
     mip: [u64; 2],
+    pipelines: [u64; 4],
+    waits: Option<[u64; 3]>,
+    writer: crate::pipeline::Pressure,
     idle: Option<u64>,
 }
 
@@ -147,6 +164,9 @@ impl Sample {
             stages: Stages::now(),
             counts: TOTAL.each_ref().map(|n| n.load(Relaxed)),
             mip: crate::mips::creation::submit_counts(),
+            pipelines: crate::pipeline::host_counts(),
+            waits: crate::pipeline::wait_totals(),
+            writer: crate::pipeline::pressure(),
             idle: crate::host::detail_gpu_idle(),
         }
     }
@@ -161,8 +181,21 @@ impl Sample {
                     .to_string()
             },
         );
+        let [compiled, loaded, making, waiting] = self.pipelines;
+        let waits = match (self.waits, before.waits) {
+            (Some([count, ns, misses]), Some([c, n, m])) => format!(
+                "pso_waits={} pso_wait_us={} pso_budget_misses={}", count - c, (ns - n) / 1000, misses - m
+            ),
+            _ => "pso_wait_diag=off".to_owned(),
+        };
+        let activity = format!(
+            "pso_compiled={} pso_loaded={} pso_making={making} pso_waiting={waiting} {waits} \
+             blob_queue_bytes={} blob_queue_waits={} blob_queue_drops={}",
+            compiled - before.pipelines[0], loaded - before.pipelines[1],
+            self.writer.bytes, self.writer.waits - before.writer.waits, self.writer.drops - before.writer.drops,
+        );
         format!(
-            "slow frame detail: submit_prepare_us={} mip_create_submit_us={} mip_created_submit={} gpu_busy_est_us={} present_us={} frame_wait_us={} full_buffer_pass_initial={} full_buffer_pass_change_overflow={} full_buffer_pass_release_overflow={} mips_lock_wait_us={} mips_lock_hold_us={} inline_shader_init_us={} inline_shader_inits={} inline_pipeline_us={} inline_pipelines={}{} {} {}",
+            "slow frame detail: submit_prepare_us={} mip_create_submit_us={} mip_created_submit={} gpu_busy_est_us={} present_us={} frame_wait_us={} full_buffer_pass_initial={} full_buffer_pass_change_overflow={} full_buffer_pass_release_overflow={} mips_lock_wait_us={} mips_lock_hold_us={} inline_shader_init_us={} inline_shader_inits={} inline_pipeline_us={} inline_pipelines={} {activity}{} {} {}",
             d(Submit),
             self.mip[0] - before.mip[0],
             self.mip[1] - before.mip[1],
@@ -189,6 +222,15 @@ impl Sample {
 mod tests {
     use super::*;
     #[test]
+    fn threshold_defaults_and_fractional_milliseconds() {
+        assert_eq!(parse_threshold(None), 45_000);
+        assert_eq!(parse_threshold(Some(" 16.67 ")), 16_670);
+        for bad in ["", "oops", "NaN", "inf", "-1", "0", "1e30"] {
+            assert_eq!(parse_threshold(Some(bad)), 45_000);
+        }
+    }
+
+    #[test]
     fn off_neither_reads_a_clock_nor_records() {
         assert_eq!(
             timed(false, || panic!("clock"), |_| panic!("record"), || 7),
@@ -203,6 +245,9 @@ mod tests {
             stages: Stages([n * 1000; STAGES]),
             counts: [n; N],
             mip: [n; 2],
+            pipelines: [n; 4],
+            waits: Some([n, n * 1000, n]),
+            writer: crate::pipeline::Pressure { bytes: n, waits: n, drops: n },
             idle,
         };
         let line = sample(7000, Some(112)).line(&sample(5000, Some(12)), 500);
@@ -223,11 +268,15 @@ mod tests {
             "inline_shader_inits",
             "inline_pipeline_us",
             "inline_pipelines",
+            "pso_compiled", "pso_loaded", "pso_waits", "pso_wait_us", "pso_budget_misses",
+            "blob_queue_waits", "blob_queue_drops",
         ] {
             assert!(line.contains(&format!("{field}=2000")), "{field}: {line}");
         }
         assert!(line.contains("mips_lock_wait_us=2 mips_lock_hold_us=2"));
         assert!(line.contains("gpu_busy_est_us=400"));
+        assert!(line.contains("pso_making=7000 pso_waiting=7000"));
+        assert!(line.contains("blob_queue_bytes=7000"));
         assert!(
             sample(0, None)
                 .line(&sample(0, None), 500)

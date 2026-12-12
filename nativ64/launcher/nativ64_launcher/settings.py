@@ -360,15 +360,17 @@ class Store:
         return {"values": values, "extra": self.extra()}
 
     def apply_snapshot(self, snap: dict, *, profile: str | None = None, engine: str | None = None) -> None:
-        """Sets the engine's switches (all without one) to the snapshot's values, the others it does
-        not name to their defaults; the other engine's switches keep their values."""
+        """Ordinary snapshots reset unspecified switches. A changes-only profile keeps
+        other choices and the extra line so the same scene can be compared."""
         switches = self.table.switches if engine is None else self.table.for_engine(engine)
-        vals: dict[str, str | None] = {s.id: None for s in switches}
-        for k, v in canonical(snap.get("values", {})).items():
+        partial = snap.get("changes_only") is True
+        choices = canonical(snap.get("values", {}))
+        vals: dict[str, str | None] = {s.id: None for s in switches if not partial or s.id in choices}
+        for k, v in choices.items():
             if k in vals:
                 vals[k] = str(v)
         own = self.own()
-        changed = self._update_choices(own, vals, str(snap.get("extra", "")))
+        changed = self._update_choices(own, vals, None if partial else str(snap.get("extra", "")))
         target = engine or own.engine or self.default_engine
         if changed:
             for e in {e for sid in vals for e in self.table.by_id(sid).engines} - {target}:
@@ -404,6 +406,7 @@ class Profile:
     base_profile: str | None = None  # another built-in profile
     base_preset: str | None = None  # the user's preset of this name, if there is one
     engine: str = "larp"  # the engine whose list it is in
+    changes_only: bool = False
 
 
 def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
@@ -429,7 +432,7 @@ def load_profiles(path: Path = PROFILES) -> dict[str, Profile]:
             raise ValueError(f"{path.name}: {name}: engine is one of {ENGINES}")
         out[name] = Profile(name, {str(k): str(v) for k, v in dict(e.get("values", {})).items()}, str(extra),
                             bool(e.get("played", False)), str(e.get("about", "")),
-                            base.get("profile"), base.get("preset"), engine)
+                            base.get("profile"), base.get("preset"), engine, e.get("changes_only") is True)
     return out
 
 
@@ -546,6 +549,8 @@ class Presets:
         values = {str(k): str(v) for k, v in dict(base.get("values", {})).items()}
         values.update(p.values)
         extra = " ".join(x for x in (str(base.get("extra", "")).strip(), p.extra) if x)
+        if p.changes_only:
+            return {"values": values, "extra": "", "changes_only": True}
         return {"values": values, "extra": extra}
 
     def all(self) -> dict[str, dict]:
@@ -594,6 +599,8 @@ class Presets:
         snap = self.get(name)
         data = {"format": EXPORT_FORMAT, "engine": self.engine, "name": name,
                 "values": dict(snap.get("values", {})), "extra": str(snap.get("extra", ""))}
+        if snap.get("changes_only") is True:
+            data["changes_only"] = True
         _atomic_write(file, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
     def import_from(self, file: Path) -> str:
@@ -615,8 +622,11 @@ class Presets:
         while name in self.user() or name in self.profiles():
             n += 1
             name = f"{base} ({n})"
-        self.save(name, {"values": {str(k): str(v) for k, v in dict(data.get("values", {})).items()},
-                         "extra": str(data.get("extra", ""))})
+        snap = {"values": {str(k): str(v) for k, v in dict(data.get("values", {})).items()},
+                "extra": str(data.get("extra", ""))}
+        if data.get("changes_only") is True:
+            snap["changes_only"] = True
+        self.save(name, snap)
         return name
 
     def delete(self, name: str) -> None:

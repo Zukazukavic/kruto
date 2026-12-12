@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 28
+#define VKX_ABI_MINOR 30
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -131,6 +131,19 @@ uint64_t vkx_mem_frame_at(uint64_t address);
 #define VKX_WINDOW_HIDDEN 2   /* an SDL3 window that is never shown */
 #define VKX_WINDOW_HEADLESS 3 /* no window, no surface: an offscreen target */
 
+/* 0.29. Optional diagnostics, zero keeps the host defaults. Frames start at first_frame,
+ * relative to the first busy frame if busy_relative. A zero frame_count waits for F7.
+ * Nonempty shader_hashes selects packet-only capture, limited per matching hash. */
+typedef struct VkxDiagnostics {
+    uint32_t fault_history, fault_checkpoints, sync_validation, log_probes;
+    uint32_t first_frame, frame_count, busy_relative, shader_count;
+    uint32_t packet_limit;
+    /* 0.30, formerly reserved. Low 11 bits: graphics state groups. Bit 11 reproduces
+     * the reported late push reset. Bits 12 and 13: no compute batching, indirect sentinel. */
+    uint32_t recording_flags;
+    uint64_t shader_hashes[8];
+} VkxDiagnostics;
+
 typedef struct VkxStartConfig {
     uint32_t struct_size; /* sizeof(VkxStartConfig) */
     uint32_t window_mode; /* VKX_WINDOW_* */
@@ -206,6 +219,7 @@ typedef struct VkxStartConfig {
      * tail keeps checking off and list breadcrumbs. */
     uint32_t checking;
     uint32_t breadcrumbs; /* VKX_BREADCRUMBS_* */
+    VkxDiagnostics diagnostics; /* 0.29: read only when the entire tail is present */
 } VkxStartConfig;
 
 #define VKX_BREADCRUMBS_LIST 0

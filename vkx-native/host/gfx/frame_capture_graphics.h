@@ -23,6 +23,8 @@ struct GraphicsPacketStage {
     uint32_t subgroup_size;
     bool full_subgroups;
     RootLayout root_signature;
+    std::vector<uint8_t> container;
+    uint32_t payload = 0; // requested index, resolved against the container when the packet is saved
 };
 
 struct GraphicsPacketPipeline {

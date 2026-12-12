@@ -121,9 +121,14 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     gpu_memory_.set_frame_arena_changed_hook(&VkDeviceContext::invalidate_frame_arena_cache_cb, this);
     gpu_memory_.slot2_checking().set_desc_image_resolver(&VkDeviceContext::resolve_slot2_desc_image_cb, this);
     render_sanity_sentinel_.configure(this, checking_mode());
+    cs_inst_.override_flag.store(config_.diag.no_compute_batch ? 0 : -1, std::memory_order_relaxed);
     if (config_.diag.indirect_sentinel)
         indirect_sentinel_.init(*this, config_.diag.indirect_sentinel_max_groups,
                                 config_.diag.indirect_sentinel_max_draw);
+    if (config_.diag.draw_reemit || config_.diag.no_compute_batch || config_.diag.indirect_sentinel)
+        DIAG_ALWAYS(gpu_device, "type=recording_probe reemit=0x%03x late_reset=%d compute_batch=%d indirect_sentinel=%d",
+                    config_.diag.draw_reemit, config_.diag.late_draw_reset, instance_compute_runs_enabled(),
+                    indirect_sentinel_.enabled());
     const bool dlss_requested = config_.dlss_sr_mode != DlssSrMode::Off || config_.dlss_fg_mode != DlssFgMode::Off ||
                                 config_.dlss_rr || config_.dlss_nr;
     dlss_hook_checker_.set_enabled(checking_mode() || dlss_requested);
@@ -535,8 +540,6 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
     }
     init_frame_profiler();
     frame_capture_.init(this);
-    if (!config_.diag.placed_census_path.empty())
-        placed_census_.configure(&gpu_memory_.card(), config_.diag.placed_census_path);
     completion_.stop = false;
     submit_q_.stop_worker.store(false, std::memory_order_release);
     present_->stop_worker.store(false, std::memory_order_release);
@@ -573,6 +576,22 @@ bool VkDeviceContext::initialize(const VkBackendConfig& cfg) {
             textures::TextureRegistry::instance().set_backend(streamed_textures_.get());
         }
     }
+    if (config_.log_probes) {
+        ensure_denormal_probe();
+        char uuid[VK_UUID_SIZE * 2 + 1]{};
+        for (unsigned i = 0; i < VK_UUID_SIZE; ++i)
+            std::snprintf(uuid + 2 * i, 3, "%02x", unsigned(phys_props_.pipelineCacheUUID[i]));
+        DIAG_ALWAYS(gpu_device, "type=translation_probes flushes_denormals=%d contracts_const_mul=%d f2i_saturates=%d "
+                    "log2_edges_exact=%d minmax_orders_zero=%d cache_uuid=%s gpl=%d eds3_fo_dynamic=%d "
+                    "vulkan_memory_model=%d raw_access_chains=%d subgroup_partitioned=%d max_push_data=%u "
+                    "history=%d checkpoints_requested=%d validation=%d sync_validation=%d",
+                    caps_.flushes_denormals, caps_.contracts_const_mul, caps_.f2i_saturates, caps_.log2_edges_exact,
+                    caps_.minmax_orders_zero, uuid, caps_.gpl, caps_.eds3_fo_dynamic, caps_.vulkan_memory_model_ok,
+                    caps_.raw_access_chains_ok, caps_.subgroup_partitioned_ok, native_buffer_caps().max_push_data_size,
+                    config_.fault.history, config_.fault.checkpoints, validation_enabled_, sync_validation_enabled_);
+    }
+    if (!config_.diag.placed_census_path.empty())
+        placed_census_.configure(&gpu_memory_.card(), config_.diag.placed_census_path);
     return true;
 }
 

@@ -83,12 +83,8 @@ class DetectedCards:
                 names[vendor] = best[0].model
         return names
 
-    def geforce_rtx_50(self, name: str) -> bool:
-        """Only default to vkx if the selected filter identifies 50-series GeForce cards."""
-        matches = [d for d in self.devices if d.vendor == "nvidia" and
-                   (name == LABELS["nvidia"] or name.casefold() in f"nvidia {d.model}".casefold())]
-        return bool(matches) and all(re.search(r"\bGeForce\s+RTX\s+50[0-9]{2}\b", d.model, re.I)
-                                     for d in matches)
+    def has_nvidia(self) -> bool:
+        return any(d.vendor == "nvidia" for d in self.devices)
 
     def amd_addresses(self, name: str) -> list[str]:
         matches = [d for d in self.devices if d.vendor == "amd" and d.render

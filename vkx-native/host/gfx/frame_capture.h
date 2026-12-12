@@ -379,6 +379,8 @@ struct FrameCaptureRecording {
 
 class FrameCapture {
   public:
+    // A compute packet must carry its own original shader, not a local corpus ID.
+    void remember_compute_program(uint64_t hash, const void* bytes, size_t size);
     FrameCapture() = default;
     ~FrameCapture() = default;
     FrameCapture(const FrameCapture&) = delete;
@@ -615,6 +617,7 @@ class FrameCapture {
     std::mutex source_mutex_;
     std::unordered_set<uint64_t> source_images_;
     std::mutex io_mutex_;
+    std::map<uint64_t, std::vector<uint8_t>> compute_programs_; // guarded by io_mutex_
     FILE* passes_file_ = nullptr;
     FILE* targets_file_ = nullptr;
     FILE* bursts_file_ = nullptr;

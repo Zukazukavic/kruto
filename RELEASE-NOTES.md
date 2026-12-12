@@ -1,5 +1,22 @@
 # Release notes
 
+## 1.5.5-rc1
+
+This is a test build. The launcher now selects vkx on all detected NVIDIA cards unless you
+already picked an engine. Other systems default to larp. You can change engines on Play.
+
+- **Square shadows:** Auto turns compute batching off for Translated shaders. With Custom
+  shaders, try **Compute batching > Disabled** or load **vkx Square shadows (disable batching)**.
+  This profile keeps your other choices. Compare the same scene after restarting.
+- **Black menus:** Try **vkx RTX 30/40 Compatibility (experimental)**. It uses 1080p SDR,
+  refreshes graphics state and checks indirect work counts. We have not verified it on a 4090.
+  If vkx won't start or the picture stays black, switch to larp.
+- **Diagnostics:** The vkx diagnostics profile now records resource history and checkpoints.
+  These checks can affect timing. Switch back to a normal play profile afterwards.
+- **Smooth Motion:** Built-in play profiles leave it off. Saved settings keep your choice.
+- **larp:** Fixed streaming memory accounting and unnecessary GPU startup on CPU-only fence
+  waits. Limited queued pipeline writes by size and reduced repeated work during texture streaming.
+
 ## 1.5.4
 
 - Fixed a vkx startup allocation failure reported in #9 on an RTX 5070 Ti with 16 GB of system

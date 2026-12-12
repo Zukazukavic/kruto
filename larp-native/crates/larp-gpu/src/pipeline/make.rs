@@ -499,8 +499,7 @@ fn keep_drawn_pipelines_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        !preloading() && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
 
@@ -614,6 +613,15 @@ pub fn configure_graphics_pipeline_residency(keep: bool) {
 
 fn keep_graphics_pipelines() -> bool {
     KEEP_GRAPHICS_PIPELINES.get().copied().unwrap_or(false)
+}
+
+pub(super) fn blob_headroom() -> Option<u64> {
+    SystemCommit::sample().map(|commit| commit.headroom())
+}
+
+pub(super) fn preloading() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
 }
 
 struct SystemCommit {
@@ -1653,7 +1661,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
-                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+                    if preloading() {
                         preload_done(made);
                     }
                 }
@@ -3155,6 +3163,10 @@ fn preload_done(made: u64) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = super::blobs::queued_writes();
+    let dropped = super::blobs::pressure().drops;
+    if dropped != 0 || not_written != 0 {
+        tracing::warn!(dropped, pending = not_written, "pipelines: preload left blobs to compile on next use");
+    }
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
     std::process::exit(0);
 }

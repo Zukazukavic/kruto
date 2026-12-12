@@ -480,14 +480,31 @@ void start_diagnostics_checks() {
     auto config = [&] {
         translator = {};
         host::gfx::VkBackendConfig vk;
-        vkx::apply_start_diagnostics(start, vk, translator);
+        if (!vkx::apply_start_diagnostics(start, vk, translator)) std::abort();
         return vk;
     };
-    static_assert(offsetof(VkxStartConfig, checking) == 208 && sizeof(VkxStartConfig) == 216);
+    static_assert(offsetof(VkxStartConfig, checking) == 208 && offsetof(VkxStartConfig, diagnostics) == 216);
+    static_assert(sizeof(VkxStartConfig) == 320 && offsetof(VkxDiagnostics, shader_hashes) == 40);
     start.struct_size = sizeof(start);
     auto vk = config();
     check("zeroed_start_keeps_list_without_checking", vk.diag.breadcrumb_mode == BreadcrumbMode::List &&
           !vk.memory_write_guard && !vk.fault.compact && !translator.sampler_faults);
+    check("recording_probes_off", !vk.diag.draw_reemit && !vk.diag.late_draw_reset &&
+          !vk.diag.no_compute_batch && !vk.diag.indirect_sentinel);
+    for (uint32_t m = 1; m <= 0x400; m <<= 1) {
+        start.diagnostics.recording_flags = m;
+        auto one = config();
+        check("one_recording_group", one.diag.draw_reemit == m && !one.diag.late_draw_reset &&
+              !one.diag.no_compute_batch && !one.diag.indirect_sentinel);
+    }
+    start.diagnostics.recording_flags = 0xfff;
+    vk = config();
+    check("reported_late_reset", vk.diag.draw_reemit == 0x7ff && vk.diag.late_draw_reset);
+    start.diagnostics.recording_flags = 0x37ff;
+    vk = config();
+    check("current_draw_and_compute_controls", vk.diag.draw_reemit == 0x7ff && !vk.diag.late_draw_reset &&
+          vk.diag.no_compute_batch && vk.diag.indirect_sentinel);
+    start.diagnostics.recording_flags = 0;
     start.breadcrumbs = VKX_BREADCRUMBS_OFF;
     check("start_can_disable_breadcrumbs", config().diag.breadcrumb_mode == BreadcrumbMode::Off);
     start.checking = 1;
@@ -496,6 +513,50 @@ void start_diagnostics_checks() {
     check("start_selects_per_op_breadcrumbs", vk.diag.breadcrumb_mode == BreadcrumbMode::Full);
     check("start_enables_device_checking", !vk.use_explicit_memory_options && vk.memory_write_guard && vk.fault.compact);
     check("checking_translations_report_unwritten_samplers", translator.sampler_faults);
+    start.capture_dir = "capture";
+    start.capture_watch = "1920x1080:960,540:4";
+    auto& d = start.diagnostics;
+    d.fault_history = d.fault_checkpoints = d.sync_validation = d.log_probes = 1;
+    d.first_frame = 2;
+    d.frame_count = 9;
+    d.busy_relative = 1;
+    vk = config();
+    check("startup_capture_keeps_watch", vk.capture_hotkey && vk.capture.frame_spec == "busy+2-10" &&
+          vk.capture.watch_draws && vk.capture.watch_x == 960 && vk.capture.capture_images);
+    check("start_forwards_gpu_diagnostics", vk.fault.history && vk.fault.checkpoints && vk.log_probes &&
+          vk.enable_sync_validation && vk.fault.compact);
+    d.shader_count = 2;
+    d.shader_hashes[0] = 123;
+    d.shader_hashes[1] = 456;
+    d.packet_limit = 2;
+    vk = config();
+    check("packet_filters_and_budget", vk.capture.dispatch_packet && vk.capture.packet_max_dispatches == 2 &&
+          !vk.capture.watch_draws && !vk.capture.capture_images && vk.capture.matches_focus_hash(123) &&
+          vk.capture.builds_graphics_packet({789, 456}) && !vk.capture.builds_graphics_packet({789}));
+    start.struct_size = 216;
+    vk = config();
+    check("v028_preserves_f7_only", vk.capture_hotkey && vk.capture.watch_draws && vk.capture.frame_spec.empty() &&
+          !vk.capture.dispatch_packet && !vk.fault.history && !vk.enable_sync_validation && !vk.log_probes);
+    start.struct_size = sizeof(start);
+    auto refused = [&] {
+        host::gfx::VkBackendConfig invalid;
+        return !vkx::apply_start_diagnostics(start, invalid, translator);
+    };
+    d.recording_flags = 0x800;
+    check("reject_late_without_full_mask", refused());
+    d.recording_flags = 0x80000000u;
+    check("reject_unknown_recording_bit", refused());
+    d.recording_flags = 0;
+    d.shader_count = 9;
+    check("reject_oversize_focus", refused());
+    d.shader_count = 2;
+    d.shader_hashes[1] = 123;
+    check("reject_duplicate_focus", refused());
+    d.shader_hashes[1] = 0;
+    check("reject_zero_focus", refused());
+    d.shader_count = 1;
+    start.capture_dir = nullptr;
+    check("reject_packet_without_directory", refused());
     start.struct_size = offsetof(VkxStartConfig, checking);
     vk = config();
     check("old_start_ignores_diagnostic_tail", vk.diag.breadcrumb_mode == BreadcrumbMode::List &&

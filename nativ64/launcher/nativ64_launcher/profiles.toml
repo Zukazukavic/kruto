@@ -115,8 +115,6 @@ NATIV64_GI_CADENCE = ""  # GI probe budgets follow frame time: On
 NATIV64_FENCE_WAIT = ""  # Render thread wakes on GPU signal: On
 NATIV64_CLWB = ""  # Per-frame cache flush: Skip
 NATIV64_TITLE_FIXES = "1"  # Game bug fixes: On
-# The NVIDIA driver supplies Smooth Motion. AMD uses the common settings without it.
-NVPRESENT_ENABLE_SMOOTH_MOTION = "1"
 # Output size; the title controls its own render scale.
 LARP_RESOLUTION = "1920x1080"
 # A custom size forces a floating window, even in fullscreen mode.
@@ -404,10 +402,37 @@ LARP_UPSCALER_SCALE = "1"
 NATIV64_VKX_DLSS_NR = "on"
 
 [[profile]]
+name = "vkx RTX 30/40 Compatibility (experimental)"
+engine = "vkx"
+played = false
+about = "Try this for a black menu or missing graphics. Uses Custom shaders at 1080p SDR, refreshes graphics state and checks indirect work. This can reduce performance. If vkx cannot start, select larp on Play."
+
+[profile.values]
+# Keep the interface at output size and remove HDR and upscaling from the comparison.
+LARP_RESOLUTION = "1920x1080"
+LARP_FRAME_RATE = "60"
+NATIV64_VKX_HDR = "off"
+NATIV64_VKX_INTERFACE_PLANE = "off"
+# Reproduce the reported draw timing. The indirect checker is a separate diagnostic.
+NATIV64_VKX_REEMIT = "reported"
+NATIV64_VKX_INDIRECT_SENTINEL = "on"
+
+[[profile]]
+name = "vkx Square shadows (disable batching)"
+engine = "vkx"
+changes_only = true
+played = false
+about = "Changes only Compute batching to Disabled. Try it for square shadow patches with Custom shaders. Keep the same view to compare, then set Compute batching back to Auto to undo. Extra variables still take priority."
+
+[profile.values]
+# The translated-shader comparison changed only batching. Keep other settings intact.
+NATIV64_VKX_NO_COMPUTE_BATCH = "on"
+
+[[profile]]
 name = "vkx diagnostics"
 engine = "vkx"
 played = false
-about = "Use this to report a crash or freeze under vkx. It adds GPU memory checks, full breadcrumbs, frame timing and a hang watcher to vkx 1440p DLSS. These checks slow the game down. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
+about = "Use this to report a crash or freeze under vkx. It adds GPU memory checks, resource history, checkpoints, full breadcrumbs, frame timing and a hang watcher to vkx 1440p DLSS. These checks slow the game down. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
 base = { profile = "vkx 1440p DLSS" }
 
 [profile.values]
@@ -418,3 +443,6 @@ NATIV64_VKX_HUD = "frame"
 # Record individual operations in the GPU hang dump.
 NATIV64_VKX_BREADCRUMBS = "full"
 NATIV64_VKX_CHECKING = "on"
+# Collect resource history and progress markers for the same run.
+NATIV64_VKX_FAULT_HISTORY = "on"
+NATIV64_VKX_FAULT_CHECKPOINTS = "on"

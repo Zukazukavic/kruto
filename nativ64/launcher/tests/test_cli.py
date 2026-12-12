@@ -60,7 +60,7 @@ class Cli(TempHome):
         r = subprocess.run([sys.executable, str(SCRIPT), "--version"], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.5.4")
+        self.assertEqual(r.stdout.strip(), "nativ64 launcher 1.5.5-rc1")
 
     def test_retired_engine_is_rejected_before_changing_settings(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--engine", "larp", "--card", "amd"],
@@ -74,7 +74,7 @@ class Cli(TempHome):
         # The script checks the selected binary even when it only prints the environment.
         binary = self.fake_larp_binary()
         store = Core(self.paths).store
-        # larp's environment: on a GeForce RTX 50-series card the default engine is vkx.
+        # larp's environment: on a detected NVIDIA card the default engine is vkx.
         store.set_engine("larp")
         store.set_many({}, extra=f"NATIV64_RUN={shlex.quote(str(binary))}")
         r = subprocess.run([sys.executable, str(SCRIPT), "--print-env"], env=self.env, capture_output=True, text=True)

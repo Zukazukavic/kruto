@@ -660,7 +660,7 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let texture = crate::texheap::texture(gpu.host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("a large texture");
+        let (texture, _) = crate::texheap::texture(gpu.host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("a large texture");
         let before = HEAPS.lock().unwrap().as_ref().map_or([0; 3], Heaps::counts);
         assert!(before[0] >= 1, "its heap is known: {before:?}");
         assert_eq!(HEAPS.lock().unwrap().as_mut().unwrap().look(1, Heap::alone), 0, "the allocator has it");
@@ -698,7 +698,7 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        let texture = crate::texheap::texture(gpu.host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("a texture");
+        let (texture, _) = crate::texheap::texture(gpu.host, &desc, D3D12_RESOURCE_STATE_COMMON).expect("a texture");
         // (A heap of its own number: no other test traces it.)
         let heap = 0x5eed_0000usize as *mut c_void;
         trace_placed(heap, &texture, 0x23_0000, 0x2_0000, &desc);

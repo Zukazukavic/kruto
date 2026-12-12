@@ -604,16 +604,13 @@ impl Hosted {
 
     fn allocate(&self, by: Maker) -> Option<(Arc<crate::lifetime::backing::Image>, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let host = crate::host::host()?;
-        let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+        let Some((texture, bytes)) = crate::resource::placed_host_texture(&self.title) else {
             NOT_MADE.fetch_add(1, Relaxed);
             return None;
         };
-        // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
+        // SAFETY: a plain query on a live resource. The placement already
+        // supplied its allocation size, at the alignment actually used.
+        let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
         let d = &self.desc;
         let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -2653,10 +2650,44 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>, last_io: Option<std
     }
 }
 
-/// The title slots whose host slot shows a texture of the entry at
-/// `address` (a mip handle's, `crate::mips`).
-pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
-    with_registry(|r| r.by_address.get(&address).map(|v| v.iter().map(|(h, _)| *h).collect()).unwrap_or_default())
+/// Snapshot the final bindings once, then release the registry before any
+/// descriptor work. `remake` reads the live slot, not a saved texture, so
+/// a release or rebind after this snapshot cannot reinstall an old view.
+pub(crate) fn slots_showing(handles: impl Iterator<Item = u64>) -> Vec<u64> {
+    with_registry(|r| final_slots(handles, &r.by_address))
+}
+
+fn final_slots<T>(handles: impl Iterator<Item = u64>, by_address: &BTreeMap<u64, Vec<(u64, T)>>) -> Vec<u64> {
+    let mut seen = crate::host::FastSet::default();
+    let mut slots = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    for handle in handles.filter(|h| seen.insert(*h)) {
+        if let Some(bindings) = by_address.get(&handle) {
+            for &(slot, _) in bindings {
+                if slots.insert(slot) { out.push(slot); }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn final_mip_remakes_follow_first_seen_handles_and_slots() {
+    let mut bindings = BTreeMap::from([
+        (7, vec![(40, ()), (10, ())]),
+        (1, vec![(10, ()), (20, ()), (40, ())]),
+    ]);
+    let shows = [7, 7, 1, 7, 3, 1];
+    assert_eq!(final_slots(shows.into_iter(), &bindings), [40, 10, 20]);
+    bindings.remove(&7); // Released before the drain.
+    bindings.insert(1, vec![(20, ())]);
+    bindings.insert(3, vec![(10, ())]); // Rebound to a later handle.
+    assert_eq!(final_slots(shows.into_iter(), &bindings), [20, 10]);
+}
+
+#[cfg(test)]
+pub(crate) fn shows_texture(handle: u64, texture: &Arc<Hosted>) -> bool {
+    with_registry(|r| r.entries.get(&handle).is_some_and(|e| Arc::ptr_eq(&e.hosted, texture)))
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the

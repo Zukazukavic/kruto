@@ -237,6 +237,17 @@ fn device_mip_shrink_copies_the_published_texture_after_trim_panics() {
         assert!(Arc::ptr_eq(&r.shown.as_ref().unwrap().2, shrink));
         assert!(r.changes.is_empty());
     });
+    // One drain, two exchanges. The grow must become visible first even
+    // though the final descriptors are rebuilt only for the shrink.
+    for op in &ops {
+        if let Op::Shows { handle: h, hosted, last_io } = op {
+            hosted.set_sent(1);
+            crate::texevents::handle_sent(*h, hosted, *last_io);
+            sent(*h);
+            assert!(crate::texevents::shows_texture(*h, hosted));
+        }
+    }
+    assert!(crate::texevents::shows_texture(handle, shrink));
     release(handle);
     crate::gputest::check("shrink after a trim panic");
 }

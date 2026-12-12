@@ -1002,7 +1002,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use blobs::{Pressure, WindowsIdentity, pressure, set_windows_identity};
+pub(crate) use wait_diag::wait_totals;
 mod created;
 pub(crate) mod host;
 mod make;

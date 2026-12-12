@@ -1,5 +1,6 @@
 #include "gfx/frame_capture_internal.h"
 #include "gfx/root_binding.h"
+#include "gfx/translator/src/container.h"
 #include "gfx/vk_backend.h"
 
 #include <algorithm>
@@ -240,7 +241,25 @@ void FrameCapture::write_graphics_packet(FILE* f, const DispatchPacketData& pkt,
             }
             std::fputs("]}", f);
         }
-        std::fputs("]}}", f);
+        std::fputs("]}", f);
+        if (!s.container.empty()) {
+            // Like the translation provider, a VS without a GS requests payload 1, but
+            // single-payload containers use 0. Check only packets we actually save.
+            xlat::Container parsed;
+            std::string why;
+            const std::string container = name + ".dxbc";
+            if (!xlat::parse_container(s.container, parsed, why)) {
+                missing.push_back("graphics:" + name + ":invalid_container");
+            } else if (!write_binary_file(dir + "/" + container, s.container.data(), s.container.size())) {
+                missing.push_back("graphics:" + name + ":container_write_failed");
+            } else {
+                const uint32_t payload = s.payload < parsed.fssm.size() ? s.payload : 0u;
+                std::fprintf(f, ",\"container_file\":\"%s\",\"payload\":%u", container.c_str(), payload);
+            }
+        } else if (s.hash) {
+            missing.push_back("graphics:" + name + ":container_unavailable");
+        }
+        std::fputc('}', f);
     }
     if (!write_binary_file(dir + "/push.bin", g.push.data(), sizeof(g.push)))
         missing.push_back("graphics:push_write_failed");

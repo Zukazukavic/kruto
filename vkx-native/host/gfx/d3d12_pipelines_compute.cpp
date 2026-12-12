@@ -557,6 +557,7 @@ std::shared_ptr<PipelineEntry> create_lazy_compute(XsDevice* dev, const ComputeP
         }
         if (__builtin_expect(dev->ctx && dev->ctx->frame_capture().config().dispatch_packet, 0) && desc.cs.guest_ptr &&
             desc.cs.size_bytes > 0) {
+            dev->ctx->frame_capture().remember_compute_program(desc.cs.hash_fnv1a, desc.cs.guest_ptr, desc.cs.size_bytes);
             const auto& fc_cfg = dev->ctx->frame_capture().config();
             if ((entry->own_directly_indexed || (key & kRootHeapDirectlyIndexed)) &&
                 (!fc_cfg.has_focus_shader() || fc_cfg.matches_focus_hash(entry->hash) ||

@@ -375,7 +375,7 @@ fn vkx_patches(source_pe: &[u8]) -> Option<nativ64_loader::patch::Provider> {
     }))
 }
 
-/// F7's frame capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
+/// Frame or packet capture under vkx (`NATIV64_VKX_CAPTURE=on`): a new folder under nativ64's state
 /// folder, named in the log, and the display's centre as the watched pixel.
 #[cfg(feature = "vkx")]
 fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
@@ -387,20 +387,18 @@ fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))?;
-    let secs = std::time::SystemTime::now()
+    let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let dir = state.join("nativ64/vkx-captures").join(secs.to_string());
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+        .map_or(0, |d| d.as_nanos());
+    let parent = state.join("nativ64/vkx-captures");
+    let dir = parent.join(format!("{stamp}-{}", std::process::id()));
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(e) = std::fs::create_dir_all(&parent).and_then(|_| std::fs::DirBuilder::new().mode(0o700).create(&dir)) {
         eprintln!("nativ64-vkx: no frame capture: {}: {e}", dir.display());
         return None;
     }
     let watch = s.capture_watch();
-    eprintln!(
-        "nativ64-vkx: frame capture: F7 takes two frames into {}, the draws under pixel {} one by one",
-        dir.display(),
-        watch.as_deref().unwrap_or("(none: no display size)")
-    );
+    eprintln!("nativ64-vkx: capture {} into {}", s.capture_summary(), dir.display());
     Some((dir, watch))
 }
 
@@ -521,6 +519,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         hdr: vkx_settings().hdr,
         output: vkx_settings().output.clone(),
         capture_frames: vkx_capture_frames(),
+        diagnostics: vkx_settings().diagnostics,
         // The window's keyboard, mouse, focus and close go through nativ64's own input path.
         input: true,
         ..vkx_settings().device_base()

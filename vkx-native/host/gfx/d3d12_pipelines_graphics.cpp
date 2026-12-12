@@ -902,6 +902,12 @@ std::shared_ptr<PipelineEntry> build_graphics(XsDevice* dev, const GraphicsPipel
                     saved->stages.push_back({stage.stage, generated ? 0 : it->ref->hash_fnv1a, *code, description.str(),
                                              spec ? *spec : std::vector<std::pair<uint32_t, uint32_t>>{},
                                              stage.required_subgroup_size, stage.full_subgroups, std::move(own)});
+                    if (!generated) {
+                        auto& captured = saved->stages.back();
+                        const auto* bytes = static_cast<const uint8_t*>(it->ref->guest_ptr);
+                        captured.container.assign(bytes, bytes + it->ref->size_bytes);
+                        captured.payload = it->stage == ProgramStage::Vertex && !desc.gs.present() ? 1u : 0u;
+                    }
                 }
                 std::ranges::sort(saved->used_slots.slots, {},
                                   [](const auto& s) { return std::pair(s.param, s.slot); });

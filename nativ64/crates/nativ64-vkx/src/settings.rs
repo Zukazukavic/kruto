@@ -72,6 +72,8 @@ pub struct Settings {
     /// F7 takes two frames' passes into a capture folder, the draws under the screen's centre one
     /// by one (`NATIV64_VKX_CAPTURE`, vkx.h 0.26).
     pub capture: bool,
+    /// Play-only diagnostics, never applied by Prepare.
+    pub diagnostics: crate::device::Diagnostics,
     /// The shared port's built shaders (`<hash>.spv` and `.desc`, phase 2's override builder);
     /// None: every program goes through the translator.
     pub shader_overrides: Option<std::path::PathBuf>,
@@ -189,6 +191,63 @@ fn ultrawide_size((w, h): (u32, u32)) -> bool {
     u64::from(w) * 9 > u64::from(h) * 16 + u64::from(h)
 }
 
+// Numeric 1 is heaps alone, not an alias for the full mask. The reported
+// workaround resets pushes *after* binding. Keep that timing a separate control.
+const DRAW_GROUPS: u32 = 0x7ff;
+const LATE_RESET: u32 = 0x800;
+const NO_COMPUTE_BATCH: u32 = 0x1000;
+const INDIRECT_SENTINEL: u32 = 0x2000;
+
+fn reemit_mask(value: &str) -> Option<u32> {
+    match value.trim() {
+        "off" | "" => Some(0),
+        "all" => Some(DRAW_GROUPS),
+        "reported" => Some(DRAW_GROUPS | LATE_RESET),
+        s => {
+            let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => s.parse::<u32>().ok()?,
+            };
+            (n <= DRAW_GROUPS).then_some(n)
+        }
+    }
+}
+
+// A single bounded range. Never interpret a bad hash list as a request for all programs.
+fn capture_options(get: &impl Fn(&str) -> Option<String>, d: &mut crate::device::Diagnostics) -> Result<(), &'static str> {
+    if let Some(hashes) = get("NATIV64_VKX_CAPTURE_SHADERS") {
+        for item in hashes.split(',') {
+            let item = item.trim();
+            let text = item.strip_prefix("0x").unwrap_or(item);
+            let err = "NATIV64_VKX_CAPTURE_SHADERS needs 1 to 8 distinct nonzero hex hashes";
+            if text.len() > 16 || !text.bytes().all(|c| c.is_ascii_hexdigit()) { return Err(err); }
+            let h = u64::from_str_radix(text, 16).map_err(|_| err)?;
+            if d.shader_hashes.contains(&h) { return Err(err); }
+            *d.shader_hashes.get_mut(d.shader_count as usize).ok_or(err)? = h;
+            d.shader_count += 1;
+        }
+        d.packet_limit = match get("NATIV64_VKX_CAPTURE_LIMIT") {
+            Some(v) => v.trim().parse::<u32>().ok().filter(|n| (1..=4).contains(n))
+                .ok_or("NATIV64_VKX_CAPTURE_LIMIT needs 1 to 4 packets per shader")?,
+            None => 1,
+        };
+    } else if get("NATIV64_VKX_CAPTURE_LIMIT").is_some() {
+        return Err("NATIV64_VKX_CAPTURE_LIMIT needs NATIV64_VKX_CAPTURE_SHADERS");
+    }
+    if let Some(spec) = get("NATIV64_VKX_CAPTURE_FRAMES") {
+        let spec = spec.trim();
+        let range = spec.strip_prefix("busy+").unwrap_or(spec);
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        let err = "NATIV64_VKX_CAPTURE_FRAMES needs N, N-M or busy+N-M (max 60 frames or 900 for packets)";
+        let number = |s: &str| s.parse::<u32>().ok().filter(|_| s.bytes().all(|c| c.is_ascii_digit())).ok_or(err);
+        d.first_frame = number(a)?;
+        let max = if d.shader_count == 0 { 60 } else { 900 };
+        d.frame_count = number(b)?.checked_sub(d.first_frame).filter(|n| *n < max).ok_or(err)? + 1;
+        d.busy_relative = u32::from(range != spec);
+    }
+    Ok(())
+}
+
 /// The settings of a vkx run from the environment the launcher composed.
 pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Settings {
     from_env_at(get, None)
@@ -299,6 +358,24 @@ pub fn from_env_at(
     }
     s.checking = on("NATIV64_VKX_CHECKING");
     s.capture = on("NATIV64_VKX_CAPTURE");
+    if s.capture {
+        if let Err(why) = capture_options(&get, &mut s.diagnostics) {
+            s.notes.push(format!("capture disabled: {why}"));
+            s.diagnostics = Default::default();
+            s.capture = false;
+        }
+    }
+    s.diagnostics.fault_history = on("NATIV64_VKX_FAULT_HISTORY").into();
+    s.diagnostics.fault_checkpoints = on("NATIV64_VKX_FAULT_CHECKPOINTS").into();
+    s.diagnostics.sync_validation = on("NATIV64_VKX_SYNC_VALIDATION").into();
+    s.diagnostics.log_probes = on("NATIV64_VKX_PROBES").into();
+    if let Some(value) = get("NATIV64_VKX_REEMIT") {
+        match reemit_mask(&value) {
+            Some(mask) => s.diagnostics.recording_flags = mask,
+            None => s.notes.push("NATIV64_VKX_REEMIT needs off, all, reported or a mask up to 0x7ff; disabled".into()),
+        }
+    }
+    if on("NATIV64_VKX_INDIRECT_SENTINEL") { s.diagnostics.recording_flags |= INDIRECT_SENTINEL; }
     // The frame-rate cap (larp's variable; under vkx their --fps-limit): 0 the game's pacing.
     s.fps_limit = number_in(&get, "LARP_FRAME_RATE", 0, 1000, &mut s.notes).unwrap_or(0) as u32;
     // The camera (their --fov, --fov-scale).
@@ -345,6 +422,14 @@ pub fn from_env_at(
             }
         }
     }
+    // The launcher requests auto. Resolve it after the shader directory lookup so a
+    // missing pack also gets the translated-shader workaround. Unset keeps CLI behaviour.
+    let disable_batch = match get("NATIV64_VKX_NO_COMPUTE_BATCH").as_deref().map(str::trim) {
+        Some("auto") => s.shader_overrides.is_none(),
+        Some("on" | "1" | "yes") => true,
+        _ => false,
+    };
+    if disable_batch { s.diagnostics.recording_flags |= NO_COMPUTE_BATCH; }
     s.pipeline_cache = pipeline_cache_dir(&get);
     // The performance overlay: its level and corner, and the shader-building line.
     let pick = |var: &str, names: &[&str], notes: &mut Vec<String>| -> u32 {
@@ -452,15 +537,31 @@ impl Settings {
     /// of every image the scene draws at that size or a half, quarter or eighth of it. None
     /// without a display size.
     pub fn capture_watch(&self) -> Option<String> {
+        if self.diagnostics.shader_count != 0 { return None; }
         let (w, h) = self.display?;
         Some(format!("{w}x{h}:{},{}:4", w / 2, h / 2))
+    }
+
+    pub fn capture_summary(&self) -> String {
+        let d = self.diagnostics;
+        let when = if d.frame_count == 0 { "F7".to_string() } else {
+            format!("{}{}-{}", if d.busy_relative != 0 { "busy+" } else { "" },
+                    d.first_frame, u64::from(d.first_frame) + u64::from(d.frame_count) - 1)
+        };
+        if d.shader_count == 0 {
+            format!("frames {when} watch {}", self.capture_watch().as_deref().unwrap_or("off"))
+        } else {
+            let hashes = d.shader_hashes.iter().take(d.shader_count as usize)
+                .map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+            format!("packets {when} limit {} per shader {hashes}", d.packet_limit)
+        }
     }
 
     /// One line per setting in effect, for `--check` and the run log.
     pub fn lines(&self) -> Vec<String> {
         let sw = self.switches();
         let preset = self.graphics_preset.as_deref().unwrap_or("medium");
-        vec![
+        let mut lines = vec![
             format!(
                 "device {}",
                 self.device_name
@@ -543,7 +644,20 @@ impl Settings {
                         .join(", ")
                 }
             ),
-        ]
+        ];
+        if self.capture { lines.push(format!("capture {}", self.capture_summary())); }
+        let d = self.diagnostics;
+        let flags = d.recording_flags;
+        if flags != 0 {
+            lines.push(format!("recording probe reemit=0x{:03x} late_reset={} no_compute_batch={} indirect_sentinel={}",
+                               flags & DRAW_GROUPS, flags & LATE_RESET != 0, flags & NO_COMPUTE_BATCH != 0,
+                               flags & INDIRECT_SENTINEL != 0));
+        }
+        if d != Default::default() {
+            lines.push(format!("probes {} history {} checkpoints {} sync validation {}",
+                               d.log_probes, d.fault_history, d.fault_checkpoints, d.sync_validation));
+        }
+        lines
     }
 }
 
@@ -886,6 +1000,75 @@ mod tests {
         assert_eq!(s.output.as_deref(), Some("HDMI-A-1"));
         assert!(s.fullscreen);
         assert!(s.lines().iter().any(|l| l == "window fullscreen on HDMI-A-1"), "{:?}", s.lines());
+    }
+
+    #[test]
+    fn automatic_batching_follows_the_shader_source_and_keeps_other_probes() {
+        for (shaders, setting, disabled) in [("off", "auto", true), ("custom-dir", "auto", false),
+                                              ("off", "off", false), ("custom-dir", "on", true)] {
+            let s = env(&[("NATIV64_VKX_SHADERS", shaders), ("NATIV64_VKX_NO_COMPUTE_BATCH", setting),
+                          ("NATIV64_VKX_REEMIT", "reported")]);
+            assert_eq!(s.diagnostics.recording_flags & NO_COMPUTE_BATCH != 0, disabled);
+            assert_eq!(s.diagnostics.recording_flags & !NO_COMPUTE_BATCH, DRAW_GROUPS | LATE_RESET);
+            assert_eq!(s.device_base().diagnostics, Default::default());
+        }
+        let missing = env(&[("NATIV64_VKX_SHADERS", ""), ("NATIV64_VKX_NO_COMPUTE_BATCH", "auto")]);
+        assert!(missing.shader_overrides.is_none());
+        assert_eq!(missing.diagnostics.recording_flags, NO_COMPUTE_BATCH);
+    }
+
+    #[test]
+    fn recording_probes_preserve_each_group_and_do_not_change_prepare() {
+        for n in 0..=DRAW_GROUPS {
+            assert_eq!(reemit_mask(&format!("0x{n:03x}")), Some(n));
+            assert_eq!(reemit_mask(&n.to_string()), Some(n));
+        }
+        assert_eq!(reemit_mask("all"), Some(0x7ff));
+        assert_eq!(reemit_mask("reported"), Some(0xfff));
+        for bad in ["0x800", "0xffffffff", "0x", "-1", "all!", "2048", "2foo"] {
+            let s = env(&[("NATIV64_VKX_REEMIT", bad)]);
+            assert_eq!(s.diagnostics.recording_flags, 0);
+            assert!(s.notes.iter().any(|l| l.contains("REEMIT")));
+        }
+        let s = env(&[("NATIV64_VKX_REEMIT", "0X001"), ("NATIV64_VKX_NO_COMPUTE_BATCH", "on"),
+                      ("NATIV64_VKX_INDIRECT_SENTINEL", "on")]);
+        assert_eq!(s.diagnostics.recording_flags, 0x3001);
+        assert!(!s.capture && !s.checking);
+        assert_eq!(s.device_base().diagnostics.recording_flags, 0);
+        assert!(!s.device_base().read_env);
+        assert!(s.lines().iter().any(|l| l.contains("recording probe reemit=0x001")));
+    }
+
+    #[test]
+    fn packet_capture_is_targeted_bounded_and_play_only() {
+        let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "1920x1080"),
+                      ("NATIV64_VKX_CAPTURE_FRAMES", "busy+0-10"), ("NATIV64_VKX_CAPTURE_SHADERS", "0xabc, 123"),
+                      ("NATIV64_VKX_FAULT_HISTORY", "on"), ("NATIV64_VKX_FAULT_CHECKPOINTS", "on"),
+                      ("NATIV64_VKX_PROBES", "on"), ("NATIV64_VKX_SYNC_VALIDATION", "on")]);
+        assert_eq!(s.capture_summary(), "packets busy+0-10 limit 1 per shader 0000000000000abc,0000000000000123");
+        assert_eq!(s.capture_watch(), None);
+        assert!(s.lines().contains(&"probes 1 history 1 checkpoints 1 sync validation 1".to_owned()));
+        assert_eq!(s.device_base().diagnostics, Default::default());
+        assert!(!s.device_base().read_env);
+        let off = env(&[("GFX_CAPTURE_PACKET", "1"), ("NATIV64_VKX_CAPTURE_FRAMES", "1-60"),
+                        ("GFX_FAULT_HISTORY", "1"), ("NATIV64_VKX_CAPTURE_SHADERS", "aa")]);
+        assert!(!off.capture);
+        assert_eq!(off.diagnostics, Default::default());
+        let frame = env(&[("NATIV64_VKX_CAPTURE", "on"), ("NATIV64_VKX_CAPTURE_FRAMES", "1-60")]);
+        assert_eq!(frame.capture_summary(), "frames 1-60 watch off");
+    }
+
+    #[test]
+    fn invalid_capture_never_expands_to_all_shaders() {
+        for (k, v) in [("FRAMES", "all"), ("FRAMES", "9-8"), ("FRAMES", "busy+0-60"),
+                       ("FRAMES", "0-4294967295"), ("SHADERS", "1,2,3,4,5,6,7,8,9"),
+                       ("SHADERS", "aa,0xaa"), ("SHADERS", "0"), ("SHADERS", "ab,,c"), ("LIMIT", "2")] {
+            let key = format!("NATIV64_VKX_CAPTURE_{k}");
+            let s = env(&[("NATIV64_VKX_CAPTURE", "on"), (&key, v)]);
+            assert!(!s.capture, "{k}={v}");
+            assert_eq!(s.diagnostics, Default::default());
+            assert!(s.notes.iter().any(|l| l.contains("capture disabled")));
+        }
     }
 
     #[test]

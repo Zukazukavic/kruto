@@ -48,7 +48,11 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 14] = [
+const RUNTIME_ONLY: [&str; 18] = [
+    "LARP_SLOW_FRAME_DETAIL",
+    "LARP_SLOW_FRAME_MS",
+    "LARP_PSO_WAIT_DIAG",
+    "LARP_KEPT_MIPS_MB",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -508,6 +512,24 @@ mod tests {
             let mut p = parts();
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
+        }
+    }
+
+    #[test]
+    fn runtime_diagnostics_and_mip_retention_preserve_the_warm_identity() {
+        let identity = |key: &str, value: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((key.into(), value.into())));
+            p.identity()
+        };
+        let plain = identity("PATH", "");
+        for key in ["LARP_SLOW_FRAME_DETAIL", "LARP_SLOW_FRAME_MS", "LARP_PSO_WAIT_DIAG", "LARP_KEPT_MIPS_MB"] {
+            assert_eq!(identity(key, "1"), plain, "{key}");
+            assert_eq!(identity(key, "200"), plain, "{key}");
+        }
+        for key in ["LARP_SLOW_FRAME_MS_X", "LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "VKD3D_CONFIG"] {
+            assert_ne!(identity(key, "1"), plain, "{key}");
+            assert_ne!(identity(key, "1"), identity(key, "2"), "{key}");
         }
     }
 

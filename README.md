@@ -4,7 +4,7 @@ This repository builds a native Linux port of an Xbox Series title from source. 
 own x86-64 code runs as a Linux process. Wine, Proton and virtual machines are not involved.
 This repository does not hold game files and it does not explain how to get or decrypt them.
 
-The port has been tested on one machine with two graphics cards (see [Tested on](#tested-on)).
+**1.5.5-rc1 is a test build.** See [Tested on](#tested-on) and [Known issues](#known-issues).
 
 ## Quick start
 
@@ -15,22 +15,22 @@ The AppImage includes glibc, Python, PySide6 and the Vulkan loader. Install your
 driver and FUSE (`fuse3`), then download the AppImage and its `.sha256` file. Run:
 
 ```sh
-sha256sum -c nativ64-linux-1.5.4-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.5.4-x86_64.AppImage
-./nativ64-linux-1.5.4-x86_64.AppImage
+sha256sum -c nativ64-linux-1.5.5-rc1-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.5.5-rc1-x86_64.AppImage
+./nativ64-linux-1.5.5-rc1-x86_64.AppImage
 ```
 
 It opens the launcher. Skip to **Choose game folder** below. Every option of `run.sh` works on the AppImage
-too, for example `./nativ64-linux-1.5.4-x86_64.AppImage --self-check`.
+too, for example `./nativ64-linux-1.5.5-rc1-x86_64.AppImage --self-check`.
 
 The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distribution:
 
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.5.4-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.4-x86_64.tar.zst
-   cd nativ64-linux-1.5.4-x86_64
+   sha256sum -c nativ64-linux-1.5.5-rc1-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.5-rc1-x86_64.tar.zst
+   cd nativ64-linux-1.5.5-rc1-x86_64
    ```
 
 2. Run `./run.sh` to open the launcher. It opens on **Play**. Use the sidebar for settings.
@@ -38,7 +38,7 @@ The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distrib
      `MicrosoftGame.config`. The launcher remembers it (it writes `game_dir` to
      `~/.config/nativ64-launcher/config.toml` for you).
    - Choose a profile for your card and screen, then **Load**. The launcher defaults to **vkx**
-     on GeForce RTX 50-series cards and **larp** on everything else. If you already chose an
+     on detected NVIDIA cards and **larp** otherwise. If you already chose an
      engine on **Play**, the launcher keeps your choice. See [Two engines](#two-engines).
    - **Prepare** (Settings > Advanced) builds the shader cache ahead of play — optional, and it
      reduces first-run stutter. Prepare again after changing cards.
@@ -63,7 +63,7 @@ flowchart TD
     loader --> title["Title code<br/>as a Linux process"]
     title --> host["System services<br/>sound, input, files, threads"]
     title --> engine{"Engine"}
-    engine -->|"vkx (GeForce RTX 50 default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
+    engine -->|"vkx (NVIDIA default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
     engine -->|"larp (all other cards)"| larp["larp<br/>Xbox D3D12 to D3D12"]
     larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
     vkx --> gpu["Vulkan driver and GPU"]
@@ -81,7 +81,7 @@ its version of Direct3D 12 and its GPU.
 3. **Renderer.** The title draws with the console's Direct3D 12 and ships shaders compiled for
    the console's AMD GPU. Two renderers handle this. **vkx** (in `vkx-native/`, donated by the
    shared port's author) translates the console's commands and shaders straight to Vulkan; it
-   is the default on GeForce RTX 50-series cards. **larp** (in `larp-native/`) turns them into
+   is the default on detected NVIDIA cards. **larp** (in `larp-native/`) turns them into
    standard Direct3D 12. It is the default elsewhere. See [Two engines](#two-engines).
 4. **Direct3D 12 on Vulkan (larp).** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
    is built as an ordinary Linux library with a few patches of ours (`patches/vkd3d-proton/`)
@@ -95,23 +95,33 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 
 The port has two renderers. Choose the engine on **Play**; the choice is saved.
 
-- **vkx** (default on GeForce RTX 50-series cards) is a direct-Vulkan renderer adapted from a C++ port its author
-  donated. It runs the title's console D3D12 without vkd3d-proton and uses the custom shader
-  pack in `lib/vkx-shaders/`. It needs an NVIDIA card; the launcher offers it only with a
-  vkx-capable runner and an NVIDIA card, and falls back to larp otherwise. **It currently
-  black-screens on RTX 30- and 40-series cards** (only the 50-series has been played); on those,
-  choose larp. Its profiles are
-  `vkx 1440p DLSS`, `vkx 1080p DLSS`, `vkx 4K DLSS`, `vkx 1440p DLSS 5` and `vkx diagnostics`.
-  Under vkx, **Settings > Graphics > vkx** holds the engine's options: Shaders (Custom /
-  Translated), DLSS and ray reconstruction, Neural rendering (DLSS 5), HDR, FOV and the game
-  settings. F9 steps the performance overlay; a corner indicator shows shaders building.
-- **larp** (default on all other cards) turns the console's D3D12 into standard D3D12
-  and runs it on vkd3d-proton. Its profiles are the NVIDIA/AMD presets below. Most of this
-  guide's settings (upscaler, render scale, holds, pipeline options) are larp's.
+- **vkx** translates console D3D12 directly to Vulkan. On a system with a detected NVIDIA
+  card and a runner that includes vkx, the launcher selects it by default. This includes
+  laptops and cards whose model name the launcher cannot identify. A default is not a
+  guarantee that the card or driver supports every feature.
+- **larp** runs standard D3D12 through vkd3d-proton. It remains the default on systems without
+  a detected NVIDIA card. To switch back, choose **larp** on Play and load a profile for your card.
 
-If the launcher cannot identify the model, it starts on larp. You can still select vkx on
-other NVIDIA cards. If you previously selected vkx on an RTX 30 or 40 and see a black screen,
-choose **larp** on Play and load an NVIDIA profile.
+The launcher remembers your explicit choice. For normal play, choose `vkx 1080p DLSS`,
+`vkx 1440p DLSS` or `vkx 4K DLSS` to match your screen. `vkx 1440p DLSS 5` needs the
+[neural rendering library](#dlss-5-neural-rendering-drop-in).
+
+Under **Settings > Graphics > vkx (experimental)**:
+
+- **Shaders** defaults to Custom. **Compute batching** defaults to Auto, which allows batching
+  with Custom shaders and disables it with Translated. If you see square shadows with Custom,
+  try **Disabled** and restart in the same scene. The `vkx Square shadows (disable batching)`
+  profile makes only this change. It keeps your Extra variables, which take priority over the
+  dropdown. You don't need to rerun Prepare for this test.
+- **Graphics state refresh** defaults to Off. For black menus or missing objects, try
+  **Compatibility**. **Full** refreshes shader parameters before the current draw. Both can
+  reduce performance.
+- **Indirect dispatch validation** skips and logs excessive work counts. It can affect batching
+  and leave objects missing. Leave it off for normal play.
+
+The `vkx RTX 30/40 Compatibility (experimental)` profile combines Compatibility refresh and
+indirect validation with Custom shaders at 1080p SDR. It turns off the 4K interface and sets a
+60 fps cap. Save your current settings as a preset before loading it. If vkx cannot start, try larp.
 
 At resolutions other than 3840x2160, vkx draws menus and the HUD at 4K and scales them to fit.
 If the interface disappears, turn off **4K interface** under **Graphics > vkx**. To try HDR on
@@ -139,7 +149,7 @@ both vkx and larp — no drop-in and no system model folder needed.
 
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.5.4 in their titles. Load a hardware
+The launcher and the game window show version 1.5.5-rc1 in their titles. Load a hardware
 preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
@@ -269,8 +279,8 @@ fills the screen and the HUD stays in a centered 16:9 area at its normal size. R
 placement **Screen edge** moves the HUD out to the screen edges instead. It is experimental:
 now and then a piece of the HUD comes out stretched for a frame.
 
-The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. All NVIDIA
-presets enable the driver's Smooth Motion. The AMD presets leave it off.
+The DLSS and FSR presets use Native scale at 1080p and Quality at 1440p and 4K. The built-in play
+profiles leave NVIDIA Smooth Motion off. You can enable it under Graphics.
 
 ### Why there is no 4K native profile
 
@@ -426,8 +436,8 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 ## Reporting a problem
 
 On **Play**, load `vkx diagnostics` for vkx, or `NVIDIA diagnostics` or `AMD diagnostics` for
-larp. Try to reproduce the problem. The vkx profile turns on GPU memory checking and full
-breadcrumbs, shows frame timing and writes thread stacks if the game stops responding. These
+larp. Try to reproduce the problem. The vkx profile turns on memory checks, resource history, checkpoints and full
+breadcrumbs. It shows frame timing and writes thread stacks if the game stops responding. These
 checks slow the game down. The larp profiles use `prefix-diag2` for more detailed logs.
 
 Send the run's `title.log` or use `./run.sh --zip-logs` to pack the logs without saves or
@@ -435,8 +445,10 @@ screenshots. Load your play profile again afterwards.
 
 ## Known issues
 
-- **vkx gives a black screen on NVIDIA RTX 30- and 40-series cards.** vkx has only been played
-  on the RTX 5090 (50-series). On a 30- or 40-series card, keep **larp** selected on Play. See [Two engines](#two-engines).
+- **Black menus or missing graphics on some RTX 30/40 cards.** The compatibility profile is
+  experimental. If it doesn't help, select **larp** on Play. See [Two engines](#two-engines).
+- **ReBAR placement failed at startup.** We reproduced this on an RTX 4090 with driver 595.84
+  before the first frame. Graphics state refresh cannot fix this startup error. Use larp.
 - FSR 4 (experimental) builds its fixed model pipelines during loading instead of on the
   first upscaled frame. Occasional hitches remain. Select FSR 3.1 to skip the sidecar.
 - The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
