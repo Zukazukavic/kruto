@@ -178,6 +178,8 @@ set(VKX_GLSL
     "im_depth_downsample.frag|im_depth_downsample_m3_frag.inc|-DMODE=3"
     "perf_hud.vert|perf_hud_vert.inc|"
     "perf_hud.frag|perf_hud_frag.inc|"
+    "interface_plane.vert|interface_plane_vert.inc|"
+    "interface_plane.frag|interface_plane_frag.inc|"
     "rt_patch_instances.comp|rt_patch_instances_comp.inc|"
     "rt_patch_instances.comp|rt_patch_instances_check_comp.inc|-DRT_CHECK_INVARIANTS"
     "rt_unpack_rage.comp|rt_unpack_rage_comp.inc|"
@@ -266,6 +268,18 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_hooks_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# SDL backend preference without opening a window.
+add_executable(vkx_hdr_wayland_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/hdr_wayland_test.cpp)
+target_link_libraries(vkx_hdr_wayland_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_hdr_wayland_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# PresentX interface failures with test Vulkan entry points, no device.
+add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
+target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
+target_link_libraries(vkx_interface_plane_test PRIVATE vkx)
+
 # The custom shaders vkx skips stay out of a loaded folder.
 add_executable(vkx_custom_shader_skip_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/custom_shader_skip_test.cpp)
 target_include_directories(vkx_custom_shader_skip_test PRIVATE ${H})
@@ -301,10 +315,15 @@ foreach(t ${VKX_HANDLER_TESTS})
 endforeach()
 
 # Phase 1's offline census: the title's whole shader corpus through the translator (no device, no title code).
-pkg_check_modules(LIBBLAKE3 REQUIRED IMPORTED_TARGET libblake3)
-pkg_check_modules(SPIRV_TOOLS REQUIRED IMPORTED_TARGET SPIRV-Tools)
-add_executable(vkx_census ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkx_census.cpp
-    $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>)
-target_include_directories(vkx_census PRIVATE ${G}/translator/include)
-target_link_libraries(vkx_census PRIVATE PkgConfig::LIBBLAKE3 PkgConfig::SPIRV_TOOLS ZLIB::ZLIB Threads::Threads
-                                         Vulkan::Headers)
+# A developer tool: built only when libblake3 and SPIRV-Tools are installed, so the vkx archive needs neither.
+pkg_check_modules(LIBBLAKE3 IMPORTED_TARGET libblake3)
+pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
+if(LIBBLAKE3_FOUND AND SPIRV_TOOLS_FOUND)
+    add_executable(vkx_census ${CMAKE_CURRENT_SOURCE_DIR}/tools/vkx_census.cpp
+        $<TARGET_OBJECTS:vkx_translator> $<TARGET_OBJECTS:vkx_xlat_offline>)
+    target_include_directories(vkx_census PRIVATE ${G}/translator/include)
+    target_link_libraries(vkx_census PRIVATE PkgConfig::LIBBLAKE3 PkgConfig::SPIRV_TOOLS ZLIB::ZLIB Threads::Threads
+                                             Vulkan::Headers)
+else()
+    message(STATUS "vkx_census not built: it needs libblake3 and SPIRV-Tools")
+endif()

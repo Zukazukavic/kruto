@@ -23,4 +23,9 @@ os::Fd open_card_lock(VkPhysicalDevice device);
 // checkout default; an empty path returns to them.
 void set_card_lock_path(std::string path);
 
+// No Radeon lock in this process unless set_card_lock_path names one: neither GFX_RADEON_PREBUILD_LOCK nor the checkout
+// default applies. For a host that reads no environment (nativ64 runs the game on the card alone, and the lock would
+// cut it to one queue).
+void set_card_lock_off();
+
 } // namespace host::gfx::memory

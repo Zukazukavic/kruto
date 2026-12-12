@@ -1,5 +1,22 @@
 # Release notes
 
+## 1.5.2
+
+- **Engine selection.** The launcher now defaults to vkx only on detected GeForce RTX 50-series
+  cards. Other cards and unknown models start on larp. Saved choices still win. If you chose vkx
+  on an RTX 30 or 40 and see a black screen, switch to larp on Play. This release changes the
+  default, not the underlying rendering problem.
+- **vkx diagnostics.** Load this profile to record individual GPU operations, check GPU memory,
+  show frame timing and collect thread stacks on a hang. Switch back to a play profile afterwards.
+- **4K interface, PR #7.** At other output sizes, vkx scales the menus and HUD from a separate
+  3840x2160 image. Turn off **4K interface** in Graphics to restore the previous behaviour.
+- **Wayland HDR, PR #8.** With HDR set to On, vkx prefers a native Wayland window on Wayland
+  desktops. Auto and Off keep SDL's default. Thanks to craftycorvid for both changes.
+- **Linux packages.** The AppImage includes glibc, Python, PySide6 and the Vulkan loader.
+  The tarball now bundles generic x86-64 runtime libraries. The runner no longer needs
+  libcrypto for hashing. Source builds no longer require libblake3 or SPIRV-Tools for vkx.
+- This build runs the base game only. It does not install or read offline add-on IDs.
+
 ## 1.5.1
 
 - **Game-folder picker.** Play gains a **Choose game folder…** button: pick the folder with
@@ -51,14 +68,6 @@ it, place your own copy — the unmodified 310.9.16.0 build from a game you own 
 loads only that known build (it checks the SHA-256) and refuses any other file. Turn on
 **Neural rendering** under Graphics > vkx, or load `vkx 1440p DLSS 5`. Without the file the
 launcher says so and the other DLSS features still work.
-
-### Offline add-ons
-
-The edition's offline add-ons are on by default. On first start `run.sh` seeds
-`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
-store reports them owned. To play without them, choose **Base game only** under
-**Settings > Advanced > Add-ons > Offline add-ons**. The switch appears only when the IDs file
-exists.
 
 ### Launcher
 

@@ -9,12 +9,7 @@ fn probe_reports_the_compiled_policy_without_renderer_setup() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    #[cfg(not(feature = "owner-durables"))]
     assert!(out.stdout.is_empty());
-    // private build only: begin
-    #[cfg(feature = "owner-durables")]
-    assert_eq!(out.stdout, b"NATIV64_PRIVATE_BUILD=1\nowner-durables\n");
-    // private build only: end
 }
 
 /// The launcher asks before it offers vkx: one line, nothing initialised, no title.

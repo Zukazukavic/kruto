@@ -407,7 +407,7 @@ NATIV64_VKX_DLSS_NR = "on"
 name = "vkx diagnostics"
 engine = "vkx"
 played = false
-about = "Use this to report a crash or freeze under vkx. It plays as vkx 1440p DLSS, shows the frame timing and writes thread stacks if the game stops. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
+about = "Use this to report a crash or freeze under vkx. It adds GPU memory checks, full breadcrumbs, frame timing and a hang watcher to vkx 1440p DLSS. These checks slow the game down. Send the run's title.log or use nativ64-launcher --zip-logs to pack the latest run's logs."
 base = { profile = "vkx 1440p DLSS" }
 
 [profile.values]
@@ -415,3 +415,6 @@ base = { profile = "vkx 1440p DLSS" }
 hang-watch = "on"
 # The frame-rate and timing overlay, so a screenshot of a problem shows it. F9 steps it.
 NATIV64_VKX_HUD = "frame"
+# Record individual operations in the GPU hang dump.
+NATIV64_VKX_BREADCRUMBS = "full"
+NATIV64_VKX_CHECKING = "on"

@@ -22,6 +22,7 @@ namespace {
 struct AtomicConfig {
     std::atomic<uint32_t> seq{0}; // even = stable, odd = update in progress
     std::atomic<uint8_t> active{0};
+    std::atomic<bool> interface_plane{false};
     std::atomic<uint32_t> display_w{0};
     std::atomic<uint32_t> display_h{0};
     std::atomic<uint32_t> pillar_left{0};
@@ -129,7 +130,7 @@ void compute_ultrawide_16_9_pillarbox(uint32_t width, uint32_t height, uint32_t&
     out_ndc_x_scale = static_cast<float>((16.0 / 9.0) / (double(width) / double(height)));
 }
 
-void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h) noexcept {
+void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool interface_plane) noexcept {
     const bool active = is_ultrawide_resolution(display_w, display_h);
     uint32_t left = 0u, right = display_w;
     float ndc_x_scale = 1.0f;
@@ -142,6 +143,7 @@ void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h) noexcept
     g_cfg.seq.store(s + 1u, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
     g_cfg.active.store(active ? 1u : 0u, std::memory_order_relaxed);
+    g_cfg.interface_plane.store(interface_plane, std::memory_order_relaxed);
     g_cfg.display_w.store(display_w, std::memory_order_relaxed);
     g_cfg.display_h.store(display_h, std::memory_order_relaxed);
     g_cfg.pillar_left.store(left, std::memory_order_relaxed);
@@ -159,6 +161,7 @@ UltrawideLayoutConfig ultrawide_layout_config() noexcept {
             continue;
         UltrawideLayoutConfig out{};
         out.active = g_cfg.active.load(std::memory_order_relaxed) != 0u;
+        out.interface_plane = g_cfg.interface_plane.load(std::memory_order_relaxed);
         out.display_w = g_cfg.display_w.load(std::memory_order_relaxed);
         out.display_h = g_cfg.display_h.load(std::memory_order_relaxed);
         out.pillar_left = g_cfg.pillar_left.load(std::memory_order_relaxed);
@@ -396,7 +399,8 @@ void __attribute__((ms_abi)) ultrawide_safezone_layout_children(uint8_t* self, c
 }
 
 // 4. Replaces sub_1422b1860 (0x1422b1860, 266 B): initializes Scaleform viewport descriptor with centered Left/Top
-//    from fwuiDisplayInfo_GetDisplayRect and full BufferWidth = display_w on ultrawide displays.
+//    from fwuiDisplayInfo_GetDisplayRect and full BufferWidth = display_w on ultrawide displays, where the interface
+//    is drawn at the display's size.
 void __attribute__((ms_abi)) ultrawide_scaleform_init_viewport(uint8_t* out_vp, uint32_t param2) {
     using namespace host::app;
     void* const svc = *g_sf_init_render_service_ptr;
@@ -411,9 +415,18 @@ void __attribute__((ms_abi)) ultrawide_scaleform_init_viewport(uint8_t* out_vp, 
     const float view_h = valid_rect ? static_cast<float>(int64_t(bottom) - int64_t(top)) : 2160.0f;
 
     const UltrawideLayoutConfig cfg = ultrawide_layout_config();
-    const float vp_left = (cfg.active && valid_rect) ? static_cast<float>(left) : 0.0f;
-    const float vp_top = (cfg.active && valid_rect) ? static_cast<float>(top) : 0.0f;
-    const float buf_w = (cfg.active && valid_rect) ? static_cast<float>(cfg.display_w) : view_w;
+    bool pillarboxed = cfg.active && valid_rect;
+    // In-picture UI keeps the original display-sized viewport. With the plane, only widen the main display.
+    if (pillarboxed && cfg.interface_plane) {
+        void** vtbl = *reinterpret_cast<void***>(svc);
+        const uint32_t svc_h = reinterpret_cast<GetDimFn>(vtbl[5])(svc);
+        vtbl = *reinterpret_cast<void***>(svc);
+        const uint32_t svc_w = reinterpret_cast<GetDimFn>(vtbl[4])(svc);
+        pillarboxed = svc_w == cfg.display_w && svc_h == cfg.display_h;
+    }
+    const float vp_left = pillarboxed ? static_cast<float>(left) : 0.0f;
+    const float vp_top = pillarboxed ? static_cast<float>(top) : 0.0f;
+    const float buf_w = pillarboxed ? static_cast<float>(cfg.display_w) : view_w;
 
     const float zero = 0.0f;
     std::memcpy(out_vp + 0x00, &vp_left, 4);

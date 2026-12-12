@@ -1934,6 +1934,13 @@ bool NgxDlss::query_feature_support(VkInstance instance, VkPhysicalDevice physic
             *diag = "no Vulkan instance or physical device";
         return false;
     }
+    // NGX answers "supported" for an AMD card too (RX 9070 XT on RADV, 2026-12-11): only NVIDIA's cards run it.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(physical_device, &props);
+    if (props.vendorID != 0x10de) {
+        out_sr = out_fg = out_rr = static_cast<uint32_t>(NVSDK_NGX_FeatureSupportResult_AdapterUnsupported);
+        return true;
+    }
     std::lock_guard<std::mutex> lk(ngx_static_mutex());
     NgxCommonStorage storage;
     storage.setup(feature_search_path, data_path);

@@ -65,7 +65,7 @@ class Default(LarpHome):
         self.assertEqual(c.set["__GL_SHADER_DISK_CACHE_PATH"],
                          str(self.paths.state / "larp-cache" / "nvidia-glcache"))
         self.assertEqual(c.set["LD_PRELOAD"], f"{lib}/libvkd3d-proton-d3d12core.so {lib}/libvkd3d-proton-d3d12.so")
-        self.assertEqual(c.unset, [*compose.INPUT_VARS, "NATIV64_XG_CONSOLE_DEFAULTS", "LARP_OWNED_DURABLES"])
+        self.assertEqual(c.unset, [*compose.INPUT_VARS, "NATIV64_XG_CONSOLE_DEFAULTS"])
         self.assertEqual(core.differences(c), [])
 
     def test_the_default_prepare_is_in_larp_cache_for_the_larp_binary(self):

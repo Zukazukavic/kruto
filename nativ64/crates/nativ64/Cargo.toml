@@ -15,7 +15,6 @@ libc = "0.2"
 tracing = "0.1.44"
 
 [features]
-owner-durables = []
 # VirtualFree and VirtualProtect forward to another memory manager for the addresses it owns
 # (`api_ms_win_core_memory::set_foreign_memory`): the vkx backend's. Off in every shipped runner.
 foreign-memory = []

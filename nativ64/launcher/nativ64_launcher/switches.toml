@@ -1124,17 +1124,6 @@ choices = [
 ]
 
 [[switch]]
-id = "owner-durables"
-group = "gameplay"
-page = "advanced"
-section = "Add-ons"
-label = "Offline add-ons"
-description = "Shown once owned-addons.txt exists in the launcher's config folder. Owned add-ons (the default) reads comma-separated store IDs from it. Base game only shows what other players see."
-apply = "local-file"
-default = "owned"
-choices = [{value = "owned", label = "Owned add-ons"}, {value = "base", label = "Base game only"}]
-
-[[switch]]
 var = "NATIV64_VKX_HDR"
 engines = ["vkx"]
 group = "engine"
@@ -1145,6 +1134,20 @@ description = "Auto uses HDR when the screen has it turned on in the system sett
 default = "auto"
 choices = [
   { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INTERFACE_PLANE"
+engines = ["vkx"]
+group = "engine"
+page = "graphics"
+section = "vkx (experimental)"
+label = "4K interface"
+description = "Draws menus and the HUD at 4K and scales them to fit the picture. Turn this off if the interface is missing."
+default = "on"
+choices = [
   { value = "on", label = "On" },
   { value = "off", label = "Off" },
 ]
@@ -1647,6 +1650,21 @@ default = "off"
 choices = [
   { value = "off", label = "Off" },
   { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BREADCRUMBS"
+engines = ["vkx"]
+group = "engine"
+page = "developer"
+section = "vkx (experimental)"
+label = "GPU breadcrumbs"
+description = "How much progress to record for a GPU hang. List marks segment ends. Full tracks individual operations and can slow the game down."
+default = "list"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "list", label = "List" },
+  { value = "full", label = "Full" },
 ]
 
 [[switch]]

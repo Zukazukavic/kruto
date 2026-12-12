@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "gfx/interface_plane_draw.h"
 #include "gfx/perf_hud_draw.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_present_timing.h"
@@ -31,6 +32,7 @@ struct VkDeviceContext::PresentState {
     bool swapchain_colorspace_ext = false;
     bool hdr_metadata_ext = false;
     std::atomic<bool> surface_supports_hdr10{false};
+    int surface_hdr10_said = -1; // the last surface_supports_hdr10 said (gpu.present_info what=surface), -1: none yet
     bool swapchain_want_hdr10 = false;
     std::atomic<bool> display_hdr_enabled{false};
     std::atomic<float> display_sdr_white_nits{203.0f};
@@ -50,6 +52,7 @@ struct VkDeviceContext::PresentState {
     VkDeviceContext::PresentHudSource hud;   // guarded by config_mutex
     std::atomic<bool> hud_ever_used{false};  // set once when a non-empty HUD source is registered
     PerfHudDraw perf_hud_draw;               // owned by gfx_submit
+    InterfacePlaneDraw interface_plane_draw; // owned by gfx_submit
     std::mutex retired_hud_images_mutex;
     // Bare VkImage handles whose memory/views were retired asynchronously while HUD views may still reference the old
     // handle values; destroyed once perf_hud_draw.drop_views() runs on an idle q0 or at shutdown (prevents handle ABA).

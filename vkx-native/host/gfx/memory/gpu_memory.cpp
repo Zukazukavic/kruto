@@ -679,6 +679,25 @@ bool GpuMemory::initialize(const DeviceContext& ctx, const Options& options) {
                 m.bar_cap_explicit = false;
             }
         }
+        {
+            // One line naming the card, its driver and the heaps below, before any requirement check can stop the
+            // run: a player's log then says which driver and whether Resizable BAR was on.
+            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+            vkGetPhysicalDeviceProperties2(ctx.physical_device, &p2);
+            const uint64_t bar_mib = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)
+                                         ? m.mem_props.memoryHeaps[m.rebar_heap].size >> 20
+                                         : 0;
+            DIAG(gpu_device,
+                 "name=\"%s\" vendor=%#06x device=%#06x driver=\"%s %s\" api=%u.%u.%u vram_mib=%llu bar_mib=%llu "
+                 "bar_type=%d unified=%d",
+                 props.deviceName, props.vendorID, props.deviceID, drv.driverName, drv.driverInfo,
+                 VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                 VK_API_VERSION_PATCH(props.apiVersion),
+                 static_cast<unsigned long long>(m.mem_props.memoryHeaps[m.device_local_heap].size >> 20),
+                 static_cast<unsigned long long>(bar_mib),
+                 m.rebar_type == UINT32_MAX ? -1 : static_cast<int>(m.rebar_type), m.unified_memory ? 1 : 0);
+        }
         if (!m.unified_memory) {
             const uint64_t rebar_sz = (m.rebar_type != UINT32_MAX && m.rebar_heap != UINT32_MAX)
                                           ? m.mem_props.memoryHeaps[m.rebar_heap].size

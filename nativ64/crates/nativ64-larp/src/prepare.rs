@@ -1125,7 +1125,7 @@ pub fn run_for_host(options: Options, host: Host) -> u8 {
     if stop_asked() {
         return finish(&mut out, Status::Stopped, &counts, Some(stop_why()));
     }
-    let binary = std::env::current_exe().unwrap_or_default();
+    let binary = nativ64::self_exe().unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (size, mtime) = std::fs::metadata(&binary).map_or((0, 0), |m| {
         use std::os::unix::fs::MetadataExt;

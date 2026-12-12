@@ -33,6 +33,9 @@ enum class VsyncMode : uint8_t { Auto, On, Off };
 // HDR10 output mode: Auto enables HDR10 only when both the Vulkan surface and Wayland monitor report HDR active.
 enum class HdrMode : uint8_t { Auto, On, Off };
 
+// Whether to hint Wayland before SDL video init, given the requested HDR mode and this session's WAYLAND_DISPLAY.
+bool prefer_wayland_for_hdr(HdrMode mode) noexcept;
+
 // NVIDIA Reflex low-latency mode (VK_NV_low_latency2): off/on/boost (DisplayConfig::low_latency defaults to On).
 enum class LowLatencyMode : uint8_t { Off = 0, On = 1, Boost = 2 };
 

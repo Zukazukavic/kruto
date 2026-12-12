@@ -13,7 +13,13 @@ namespace host::gfx::memory {
 namespace {
 std::mutex g_path_mu;
 std::string g_path; // set_card_lock_path; empty: not configured
+bool g_off = false;  // set_card_lock_off: no lock at all, whatever the environment or the checkout says
 } // namespace
+
+void set_card_lock_off() {
+    std::lock_guard lk(g_path_mu);
+    g_off = true;
+}
 
 void set_card_lock_path(std::string path) {
     std::lock_guard lk(g_path_mu);
@@ -28,6 +34,8 @@ os::Fd open_card_lock(VkPhysicalDevice device) {
     std::string path;
     {
         std::lock_guard lk(g_path_mu);
+        if (g_off && g_path.empty())
+            return os::kNoFd;
         path = g_path;
     }
     if (path.empty()) {

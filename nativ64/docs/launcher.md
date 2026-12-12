@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.1`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.2`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -156,15 +156,15 @@ gamepad layout. To use SDL directly with a physical Steam Controller instead, se
 Choose the engine on the Play page, above the profile list. It can't change while a run is up.
 
 - **larp** draws Direct3D 12 through vkd3d-proton.
-- **vkx (experimental)** is the shared port's Vulkan renderer, and the default. It needs an NVIDIA card and a
+- **vkx (experimental)** is the shared port's Vulkan renderer. It needs an NVIDIA card and a
   runner built with vkx. Without either, the launcher greys the choice out and shows why next
   to it, for example "needs an NVIDIA graphics card". It asks the runner with
   `nativ64-run --check --engines` once at start. For the card it uses the same detection as
   Graphics card, and a `card_nvidia` name in `config.toml` counts too.
 
 The launcher remembers the engine you pick across launches. It is not part of any profile. Until
-you pick one, vkx is used where it can run and larp everywhere else, with no note. Launchers
-before 1.5.0 saved no choice for larp, so an upgrade on an NVIDIA card starts on vkx. If you
+you pick one, the launcher defaults to vkx only if it detects a GeForce RTX 50-series card
+matching the NVIDIA filter and the runner supports vkx. Other cards and unknown models start on larp. If you
 picked vkx and it can't run, for example after the NVIDIA card was removed, that session uses
 larp. A line on the Play page says so, and the saved choice stays.
 
@@ -197,6 +197,7 @@ turns the launcher's settings into vkx's device setup and its rule switches.
 | DLSS preset | The same render preset |
 | DLSS model folders | The same NGX model folders |
 | Output resolution | vkx's display size. A wide size also turns on its ultrawide layout, with the HUD centred in 16:9 |
+| 4K interface (`NATIV64_VKX_INTERFACE_PLANE`) | On by default. At resolutions other than 3840x2160, vkx scales the 4K menus and HUD to fit the picture. Choose Off to draw them directly into the picture instead. |
 | Frame-rate cap | The game's frame-rate limit, paced through Reflex. Above 30 it also turns on the shared port's high frame-rate fixes: the game clock keeps its carried milliseconds, and motion, AI, rope, water and lighting steps follow time |
 | Window, Window size, Screen | Fullscreen, or the window's size. A named screen means full screen on it |
 | DSP sound level, DSP sound computed | The same. vkx runs use larp's XMA decoder and DSP convolutions for nativ64's sound, as larp runs do |
@@ -217,7 +218,13 @@ it is being compared; it needs Upscaler set to DLSS. Graphics > vkx game setting
 the game's own settings on top of the preset: global illumination, shadows, ray-traced shadows,
 reflections, hair, tessellation, volumetric lighting, ray-tracing detail, texture streaming,
 terrain, trees, grass, water, particles, population density, AI, physics, motion blur,
-sharpening and level of detail. Developer > vkx (experimental) holds vkx's GPU memory checking.
+sharpening and level of detail.
+
+Under Developer > vkx (experimental), **GPU breadcrumbs** (`NATIV64_VKX_BREADCRUMBS`) controls what
+vkx records for a GPU hang. List, the default, marks segment ends. Choose Full to see which operation
+the GPU last reached, or Off to disable breadcrumbs. Full can slow the game down. **GPU memory checking**
+(`NATIV64_VKX_CHECKING`) turns on write guards and checks for bad render data. Leave it off for play.
+The render checks log warnings or errors when they find a problem.
 
 HDR (Graphics > vkx) is Auto by default: the game draws HDR when the system has HDR turned on for its screen.
 On asks for HDR whenever the driver offers it, Off keeps SDR. The game's own HDR option still applies.
@@ -517,8 +524,8 @@ come with NVIDIA's DLSS SDK (github.com/NVIDIA/DLSS, folder `lib/Linux_x86_64/re
 `/usr/share/nvidia/ngx`, or to a folder of your own and type that folder into **DLSS model search path**.
 Without them vkx turns DLSS off for the run, says so in the log, and the game's own upscaler runs.
 
-vkx diagnostics plays as vkx 1440p DLSS and adds the hang watcher and the frame-timing overlay.
-Use it to report a problem under vkx.
+The vkx diagnostics profile adds GPU memory checking, full GPU breadcrumbs, the hang watcher and
+frame timing to vkx 1440p DLSS. Load a play profile again after collecting the logs.
 
 ### Reporting a problem
 

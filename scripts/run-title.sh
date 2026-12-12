@@ -23,7 +23,7 @@ exe=${NATIV64_TITLE_EXE:-}
 if [[ -z $exe ]]; then
     config=$(find "$game" -maxdepth 1 -iname 'MicrosoftGame.config' -print -quit)
     [[ -n $config ]] || { printf 'run-title.sh: %s has no MicrosoftGame.config: is it the game folder?\n' "$game" >&2; exit 1; }
-    exe=$(python3 -I -c '
+    exe=$("${NATIV64_PYTHON:-python3}" -I -c '
 import re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 m = re.search(r"<Executable\b[^>]*\bName\s*=\s*\"([^\"]+)\"", text)

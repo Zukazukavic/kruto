@@ -14,6 +14,7 @@ struct PatchSite;
 
 struct UltrawideLayoutConfig {
     bool active = false;                 // true when is_ultrawide_resolution(display_w, display_h)
+    bool interface_plane = false;        // separate 4K UI buffer enabled at hook placement
     uint32_t display_w = 0;              // full native display width (e.g. 2560, 3440, 5120)
     uint32_t display_h = 0;              // full native display height (e.g. 1080, 1440)
     uint32_t pillar_left = 0;            // centered 16:9 left edge in pixels (e.g. 320, 440, 1280)
@@ -27,7 +28,7 @@ bool is_ultrawide_resolution(uint32_t width, uint32_t height) noexcept;
 void compute_ultrawide_16_9_pillarbox(uint32_t width, uint32_t height, uint32_t& out_left, uint32_t& out_right,
                                       float& out_ndc_x_scale) noexcept;
 
-void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h) noexcept;
+void ultrawide_layout_configure(uint32_t display_w, uint32_t display_h, bool interface_plane = false) noexcept;
 UltrawideLayoutConfig ultrawide_layout_config() noexcept;
 
 // CodePatchFunction entry points & on_applied binders (view.cpp kPatchFunctions).

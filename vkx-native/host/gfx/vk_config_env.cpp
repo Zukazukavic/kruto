@@ -588,6 +588,10 @@ void apply_standalone_env(GfxRuntimeConfig& cfg) {
     cfg.pacing.aim_at_refreshes = (cfg.vk.display.vsync != VsyncMode::Off);
 }
 
+bool prefer_wayland_for_hdr(HdrMode mode) noexcept {
+    return mode == HdrMode::On && env("WAYLAND_DISPLAY");
+}
+
 bool standalone_env_flag(const VkBackendConfig& cfg, const char* name, bool configured) {
     bool v = configured;
     if (cfg.read_standalone_env)

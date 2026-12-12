@@ -4,15 +4,21 @@
 // xmm is checked (the harness is the shared port's, app/tests/test_game_events.cpp): stream.release_small_slab and
 // stream.free_mip_block. Prints one PASS or FAIL line per check; exit 0 when all pass.
 #include "game_events.h"
+#include "gfx/gfx_abi.h"
+#include "gfx/vk_swapchain_maint.h"
 #include "guest_hook.h"
 #include "patch_site.h"
+#include "preset_overrides.h"
 #include "vkx.h"
+#include "../abi/vkx_start_diag.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
+extern "C" __attribute__((ms_abi)) void host_preset_overrides_on_applied(uint8_t*);
 extern "C" int32_t vkx_hooks_test_find(const uint8_t*, size_t, const int16_t*, size_t, uint32_t*);
 extern "C" int32_t vkx_hooks_test_decode(const uint8_t*, size_t, uint32_t, uint32_t*);
 extern "C" int32_t vkx_hooks_test_functions(const char* groups);
@@ -253,6 +259,134 @@ void preset_fields_checks() {
     check("preset_fields_refuses_no_equals", bind("sharpen") == -2);
 }
 
+// The interface plane at native display sizes (preset_overrides.h): asked for at every size but 3840x2160, with the
+// UI pool sized for its two 3840x2160 buffers and two targets at the display's size.
+void interface_plane_checks() {
+    using namespace host::app;
+    using namespace host::gfx;
+    D3D12XboxPresentPlaneParams planes[2]{};
+    check("present_sdr_picture_first", present_picture_plane(2, planes) == 0);
+    planes[1].color_space = 0xc;
+    check("present_hdr_picture_second", present_picture_plane(2, planes) == 1 && present_picture_plane(1, planes) == 0);
+    planes[0].color_space = 0xc;
+    planes[1].color_space = 0;
+    check("present_hdr_picture_first", present_picture_plane(2, planes) == 0);
+    const auto wide = fit_aspect_rect(3840, 2160, 0, 0, 5120, 1440);
+    check("interface_5120_fits_centered", wide.x0 == 1280 && wide.x1 == 3840 && wide.y0 == 0 && wide.y1 == 1440);
+    check("interface_plane_wanted_but_at_4k", interface_plane_wanted(3440, 1440) && interface_plane_wanted(2560, 1440) &&
+                                                  interface_plane_wanted(1920, 1080) &&
+                                                  !interface_plane_wanted(3840, 2160) && !interface_plane_wanted(0, 0));
+    // The console's own sizes: 64 MiB is two 3840x2160 targets, 82 MiB (Series S) adds two 1920x1080 ones.
+    check("interface_plane_pool_matches_the_console", interface_plane_ui_pool_bytes(1920, 1080) == 0x5200000u &&
+                                                          interface_plane_ui_pool_bytes(3840, 2160) == 0x8000000u &&
+                                                          interface_plane_ui_pool_bytes(3440, 1440) == 0x6a00000u &&
+                                                          interface_plane_ui_pool_bytes(2560, 1440) == 94u << 20 &&
+                                                          interface_plane_ui_pool_bytes(5120, 1440) == 124u << 20);
+    auto settings = [](uint32_t w, uint32_t h, uint8_t* fw) {
+        PresetOverrideConfig cfg;
+        cfg.display_width = w;
+        cfg.display_height = h;
+        cfg.interface_plane = true;
+        std::memset(fw, 0xee, 0x1000);
+        preset_overrides_apply_to_struct(fw, cfg);
+    };
+    auto u32 = [](const uint8_t* fw, size_t at) {
+        uint32_t v = 0;
+        std::memcpy(&v, fw + at, 4);
+        return v;
+    };
+    using namespace fw_settings_offset;
+    static uint8_t fw[0x1000];
+    settings(3440, 1440, fw);
+    const bool plane = fw[kUiOverlay] == 1 && u32(fw, kUiOverlayWidth) == 3840u && u32(fw, kUiOverlayHeight) == 2160u &&
+                       u32(fw, kResolutionWidth) == 3440u && u32(fw, kResolutionHeight) == 1440u;
+    settings(3840, 2160, fw);
+    const bool at_4k = fw[kUiOverlay] == 0 && u32(fw, kUiOverlayWidth) == 0xeeeeeeeeu &&
+                       u32(fw, kResolutionWidth) == 3840u;
+    check("interface_plane_settings", plane && at_4k);
+}
+
+// A single synthetic .text section. Exercise the real binder and finish path, including a host that
+// declines the budget writes after a successful match. No stub or image code runs.
+void interface_budget_checks() {
+    using namespace host::app::fw_settings_offset;
+    constexpr uint32_t budget = 0x700, pool = budget - 0x1cf;
+    constexpr uint8_t sizes[] = {0xb8, 0, 0, 0x20, 5, 0xb9, 0, 0, 0, 4, 0x48, 0x8d, 0x15, 1, 2, 3, 4,
+                                 0x49, 0x89, 0xf8, 0x48, 0x0f, 0x45, 0xc8, 0x48, 0x89, 0x4f, 8};
+    constexpr uint8_t slack[] = {72, 139, 68, 36, 120, 72, 43, 68, 36, 112, 72, 3, 5, 1, 2, 3, 4,
+                                 72, 61, 255, 255, 31, 0, 118, 1, 204};
+    constexpr uint8_t preset[] = {73, 139, 87, 8, 72, 137, 241, 73, 137, 192, 73, 137, 249, 198, 68, 36, 32, 0,
+                                  232, 225, 141, 48, 2, 72, 139, 124, 36, 64, 137, 198, 235, 2, 49, 246, 76, 137, 116, 36, 40};
+    VkxHookSwitches sw{sizeof(sw)};
+    vkx_hooks_default_switches(&sw);
+    sw.display_width = 2560;
+    sw.display_height = 1440;
+    auto run = [&](std::initializer_list<uint32_t> offsets, bool extended, bool place = true) {
+        uint8_t pe[0x1000]{};
+        auto put = [&](size_t at, uint32_t v) { std::memcpy(pe + at, &v, 4); };
+        put(0, 0x5a4d);
+        put(0x3c, 0x80);
+        put(0x80, 0x4550);
+        put(0x86, 1);
+        std::memcpy(pe + 0x98, ".text", 5);
+        put(0x98 + 12, 0x100);
+        put(0x98 + 16, sizeof(pe) - 0x100);
+        put(0x98 + 20, 0x100);
+        std::memcpy(pe + budget, slack, sizeof slack);
+        std::memcpy(pe + 0x900, preset, sizeof preset);
+        for (auto off : offsets)
+            std::memcpy(pe + off, sizes, sizeof sizes);
+        const int n = vkx_hooks_bind(pe, sizeof pe, "graphics", &sw);
+        bool budget_ok = false, preset_ok = false;
+        for (int i = 0; i < n; ++i) {
+            VkxHookSite site{sizeof(site)};
+            if (vkx_hooks_site(i, &site) || !site.bound || !site.wanted)
+                continue;
+            if (!std::strcmp(site.name, "graphics.native-display-resolution"))
+                preset_ok = vkx_hooks_applied(i, 0x140000000, 0x140000000, nullptr, 0) == 1;
+            if (std::strcmp(site.name, "graphics.native-display-buffer-budget"))
+                continue;
+            auto write = [&](int k, uint32_t at, const char* bytes, size_t len) {
+                const auto& w = site.writes[k];
+                return w.rva == at && w.expect_len == len && !std::memcmp(w.expect, pe + at, len) &&
+                       w.bytes_len == len && !std::memcmp(w.bytes, bytes, len);
+            };
+            budget_ok = site.write_count == (extended ? 3u : 1u) && write(0, budget + 23, "\x90\x90\x90", 3) &&
+                        (!extended || (write(1, pool + 1, "\0\0\xe0\x05", 4) && write(2, pool + 6, "\0\0\xe0\x05", 4))) &&
+                        (!place || vkx_hooks_applied(i, 0x140000000, 0x140000000, nullptr, 0) == 2);
+        }
+        if (!budget_ok || !preset_ok || vkx_hooks_finish(0x140000000, nullptr, 0))
+            return false;
+        uint8_t fw[0x1000];
+        std::memset(fw, 0xee, sizeof fw);
+        host_preset_overrides_on_applied(fw);
+        return fw[kUiOverlay] == (extended && place) &&
+               (extended && place ? fw[kUiOverlayWidth + 1] == 15 : fw[kUiOverlayWidth + 1] == 0xee);
+    };
+    check("interface_budget_three_writes", run({pool}, true));
+    check("interface_budget_not_placed", run({pool}, true, false));
+    check("interface_budget_missing", run({}, false));
+    check("interface_budget_ambiguous", run({pool, pool + 64}, false));
+    check("interface_budget_after_assert", run({budget + 64}, false));
+    check("interface_budget_out_of_reach", run({budget - 0x401}, false));
+    check("interface_plane_default_on", sw.interface_plane == 1 && VKX_ABI_MINOR >= 28);
+    sw.interface_plane = 0;
+    check("interface_budget_off_original_only", run({pool}, false));
+    static_assert(offsetof(VkxHookSwitches, interface_plane) == 96 && sizeof(VkxHookSwitches) == 104);
+    sw.struct_size = offsetof(VkxHookSwitches, interface_plane);
+    sw.fov_scale_pct = 0;
+    vkx_hooks_default_switches(&sw);
+    check("interface_old_caller_canary", sw.interface_plane == 0 && sw.fov_scale_pct == 100);
+    sw.display_width = 2560;
+    sw.display_height = 1440;
+    check("interface_old_caller_defaults_on", run({pool}, true));
+    sw.struct_size = sizeof(sw);
+    sw.interface_plane = 1;
+    sw.display_width = 3840;
+    sw.display_height = 2160;
+    check("interface_budget_4k_original_only", run({pool}, false));
+}
+
 // The shared port's check (test_game_events.cpp 3c): physical entries (R14 >= RAX) retire [RCX, RCX + R9), virtual
 // ones nothing; the replayed cmov selects the size, stored at rdi+0xbc20, with the stock flags; everything else kept.
 void release_small_slab() {
@@ -339,12 +473,44 @@ void free_mip_block() {
     check("free_mip_block_observes_guest_address_and_replays_bucket_selection", ok && seen.calls == 4);
 }
 
+void start_diagnostics_checks() {
+    using host::gfx::BreadcrumbMode;
+    VkxStartConfig start{};
+    host::app::TranslatorConfig translator;
+    auto config = [&] {
+        translator = {};
+        host::gfx::VkBackendConfig vk;
+        vkx::apply_start_diagnostics(start, vk, translator);
+        return vk;
+    };
+    static_assert(offsetof(VkxStartConfig, checking) == 208 && sizeof(VkxStartConfig) == 216);
+    start.struct_size = sizeof(start);
+    auto vk = config();
+    check("zeroed_start_keeps_list_without_checking", vk.diag.breadcrumb_mode == BreadcrumbMode::List &&
+          !vk.memory_write_guard && !vk.fault.compact && !translator.sampler_faults);
+    start.breadcrumbs = VKX_BREADCRUMBS_OFF;
+    check("start_can_disable_breadcrumbs", config().diag.breadcrumb_mode == BreadcrumbMode::Off);
+    start.checking = 1;
+    start.breadcrumbs = VKX_BREADCRUMBS_FULL;
+    vk = config();
+    check("start_selects_per_op_breadcrumbs", vk.diag.breadcrumb_mode == BreadcrumbMode::Full);
+    check("start_enables_device_checking", !vk.use_explicit_memory_options && vk.memory_write_guard && vk.fault.compact);
+    check("checking_translations_report_unwritten_samplers", translator.sampler_faults);
+    start.struct_size = offsetof(VkxStartConfig, checking);
+    vk = config();
+    check("old_start_ignores_diagnostic_tail", vk.diag.breadcrumb_mode == BreadcrumbMode::List &&
+          !vk.memory_write_guard && !vk.fault.compact && !translator.sampler_faults);
+}
+
 } // namespace
 
 int main() {
+    start_diagnostics_checks();
     host::app::guest_hook_configure();
     binder_checks();
     preset_fields_checks();
+    interface_plane_checks();
+    interface_budget_checks();
     release_small_slab();
     free_mip_block();
     std::printf("%s: %d failed\n", failures ? "FAIL" : "PASS", failures);

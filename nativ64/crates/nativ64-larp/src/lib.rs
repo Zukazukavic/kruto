@@ -111,10 +111,6 @@ pub fn preinit() {
     default_env("NATIV64_WINDOW_TITLE", nativ64_gpu::wsi::DEFAULT_WINDOW_TITLE);
     default_env("NATIV64_WINDOW_ICON", "applications-games");
     logging();
-    // private build only: begin
-    #[cfg(feature = "owner-durables")]
-    nativ64::xstore::init_durables();
-    // private build only: end
     default_env("LARP_UPSCALER", "off");
     if !SHADER_REPLACE.is_empty() {
         default_env("LARP_SHADER_REPLACE", SHADER_REPLACE);

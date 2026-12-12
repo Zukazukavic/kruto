@@ -232,13 +232,9 @@ fn world_lod_rva(hash: &str, exact_source: bool) -> Option<usize> {
 }
 
 /// SHA-256 of the file supplied to `Image::load`, not a reopened path or
-/// relocated memory. Use the host OpenSSL implementation, no subprocess.
+/// relocated memory.
 pub fn source_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
-    #[link(name = "crypto")]
-    unsafe extern "C" { fn SHA256(input: *const u8, len: usize, out: *mut u8) -> *mut u8; }
-    let mut digest = [0; 32];
-    let result = unsafe { SHA256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
-    (!result.is_null()).then_some(digest)
+    Some(nativ64::sha256::sha256(bytes))
 }
 
 pub const REVIEWED_SHA256: [u8; 32] = [

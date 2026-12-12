@@ -338,10 +338,6 @@ def compose(paths: Paths, table: Table, values: dict[str, str],
         if k not in c.set and k not in seen:
             seen.append(k)
     c.unset = seen
-    # private build only: begin
-    from . import owner_addons
-    owner_addons.apply(c, paths, table, values)
-    # private build only: end
     # Keep the overrides unresolved until the caller supplies the child's environment.
     return c
 

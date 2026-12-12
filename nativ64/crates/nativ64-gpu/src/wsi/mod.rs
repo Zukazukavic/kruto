@@ -20,7 +20,7 @@ pub mod wayland;
 pub mod x11;
 
 /// Default title for renderer-backed runs. Keep in sync with `nativ64_launcher.WINDOW_TITLE`.
-pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.5.1";
+pub const DEFAULT_WINDOW_TITLE: &str = "nativ64 launcher 1.5.2";
 
 /// What a backend's keyboard does, as the key observer is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

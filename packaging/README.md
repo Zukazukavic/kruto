@@ -5,7 +5,8 @@ with no Wine or Proton, from game files you supply. This folder holds no game fi
 
 ## Requirements
 
-- The tarball needs glibc 2.44 or newer. `ldd --version` shows your version.
+- The tarball needs glibc 2.44 or newer. `ldd --version` shows your version. The release's
+  AppImage holds the same port with its own glibc, Python and PySide6, for older systems.
 - Python 3.11 or newer for the launcher.
 - PySide6 for the launcher window. Install it with the command for your distribution:
   - Arch/CachyOS: `sudo pacman -S pyside6`
@@ -19,22 +20,13 @@ with no Wine or Proton, from game files you supply. This folder holds no game fi
 
 You do not need `build.sh`. From this unpacked folder:
 
-1. Create `~/.config/nativ64-launcher/` if needed and write `config.toml` there:
-
-   ```toml
-   game_dir = "/path/to/the/game"   # the folder containing MicrosoftGame.config
-   ```
-
-   This is the only file you need to edit.
-2. Run `./run.sh` to open the launcher. **Everything else is set here** — no environment
-   variables and no other file to edit. It opens on **Play**; Settings are sidebar pages.
-   - On **Play**, choose the **Engine** and a profile for your card and screen, then **Load**.
-     The default engine is **vkx** on NVIDIA and **larp** on AMD. The launcher starts on NVIDIA
-     even on an AMD-only machine: set **Graphics card** to **AMD** (Settings) and load an AMD
-     profile first.
+1. Run `./run.sh` to open the launcher. On **Play**, click **Choose game folder…** and select
+   the folder containing `MicrosoftGame.config`.
+2. Choose a profile for your card and screen, then **Load**. The default engine is **vkx** on
+   GeForce RTX 50-series cards and **larp** elsewhere. A saved engine choice takes precedence.
    - **Prepare** (Settings > Advanced) builds the shader cache — optional, less first-run stutter.
    - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
-   - Graphics card, upscaler, render scale, frame cap and the add-ons are under **Settings**.
+   - Graphics card, upscaler, render scale and frame cap are under **Settings**.
    - Press **Play**.
 
    Optionally run `./run.sh --self-check` first: it checks the package without reading game
@@ -49,14 +41,10 @@ settings menu. See GUIDE.md's [Two engines](GUIDE.md#two-engines).
 The launcher keeps settings in `~/.config/nativ64-launcher/`, run logs and caches in
 `~/.local/state/nativ64-launcher/` and saves in `~/.local/share/nativ64/`.
 
-The edition's offline add-ons are on by default: on first start `run.sh` seeds
-`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
-store reports them owned. To play without them, choose **Base game only** under
-**Settings > Advanced > Add-ons > Offline add-ons**.
-
 ## Reporting a problem
 
-For crash or freeze reports, load `NVIDIA diagnostics` or `AMD diagnostics` first.
+For vkx, load `vkx diagnostics` to enable GPU memory checks, full breadcrumbs, frame timing
+and the hang watcher. For larp, load `NVIDIA diagnostics` or `AMD diagnostics`.
 See [Reporting a problem](GUIDE.md#reporting-a-problem).
 `./run.sh --zip-logs` packs the newest run's logs for a bug report. `./run.sh --help` lists
 every option.
@@ -75,7 +63,6 @@ every option.
 - `lib/dlss-nr/`: drop-in folder for your own `nvngx_dlssnr.dll` (DLSS 5 neural rendering; not
   bundled — NVIDIA's binary, no redistribution licence). See GUIDE.md.
 - `nativ64/launcher/`: the launcher; `scripts/run-title.sh`: what it starts
-- `owned-addons.txt`: the edition's add-on store IDs, seeded into the launcher's config by `run.sh`
 - `LICENSE`, `LICENSES.md`, `licenses/`: the licences. NGX has separate NVIDIA terms.
 
 See `GUIDE.md` for display, input and save settings. The sources and build scripts are in the repository.

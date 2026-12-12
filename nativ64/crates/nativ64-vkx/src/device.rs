@@ -31,6 +31,10 @@ pub struct Config {
     pub set_event: Option<SetEvent>,
     /// The Vulkan validation layers.
     pub validation: bool,
+    /// Device write guards and checking-mode auditors (vkx.h 0.27).
+    pub checking: bool,
+    /// Hang trace detail, an index into [`BREADCRUMB_MODES`].
+    pub breadcrumbs: u32,
     /// Also read the `GFX_*` environment the shared port reads.
     pub read_env: bool,
     /// Built shader overrides (`<hash>.spv`, `<hash>.desc`); `None`: every program through the
@@ -95,6 +99,9 @@ pub const HUD_LEVELS: [&str; 4] = ["off", "fps", "frame", "full"];
 pub const HUD_CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
 /// `NATIV64_VKX_HDR`'s values, in vkx.h's `VKX_HDR_*` order.
 pub const HDR_MODES: [&str; 3] = ["auto", "on", "off"];
+
+/// `NATIV64_VKX_BREADCRUMBS` in vkx.h's `VKX_BREADCRUMBS_*` order (zero is the default).
+pub const BREADCRUMB_MODES: [&str; 3] = ["list", "off", "full"];
 
 /// The overlay now (`vkx_hud`): its level and corner, the presents it drew on, the presents the
 /// shader-building line was on, whether that line is on, and the compiles running at the last
@@ -210,6 +217,8 @@ impl Default for Config {
             set_event: None,
             validation: false,
             read_env: false,
+            checking: false,
+            breadcrumbs: 0,
             shader_overrides: None,
             dlss_feature_dir: dlss_model_dir(),
             dlss_data_dir: dlss_data_dir(),
@@ -264,7 +273,11 @@ struct StartConfig {
     output_name: *const c_char,
     capture_dir: *const c_char,
     capture_watch: *const c_char,
+    checking: u32,
+    breadcrumbs: u32,
 }
+
+const _: () = assert!(std::mem::offset_of!(StartConfig, checking) == 208 && size_of::<StartConfig>() == 216);
 
 /// `VkxDeviceInfo` of `vkx.h`.
 #[repr(C)]
@@ -457,6 +470,8 @@ pub fn start(config: &Config) -> Result<(), String> {
         output_name: output.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_dir: capture_dir.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         capture_watch: capture_watch.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+        checking: u32::from(config.checking),
+        breadcrumbs: config.breadcrumbs,
     };
     keep_default_stop_signals();
     // SAFETY: `c` and the strings it points at live across the call.

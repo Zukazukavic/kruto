@@ -505,7 +505,8 @@ class VkDeviceContext {
     ImageView* get_view(Image* img, const ViewKey& key, std::string& why);
     // Lazily creates ImageView::view on first RTV/DSV/DLSS attachment use (SRV/UAV views encode directly from
     // VkImageViewCreateInfo under VK_EXT_descriptor_heap and never create a VkImageView).
-    VkImageView ensure_image_view(ImageView* v);
+    // Optional views can supply why to report creation failure instead of stopping the run.
+    VkImageView ensure_image_view(ImageView* v, std::string* why = nullptr);
     StableTable<ImageView>& views() noexcept { return views_; }
     // The view's index in the bindless heap as a sampled (storage = false) or storage image, made on first use.
     // Stops loudly when the view's usage does not allow the kind.

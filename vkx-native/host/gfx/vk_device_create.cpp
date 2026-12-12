@@ -109,8 +109,15 @@ bool VkDeviceContext::create_instance_and_device() {
         // A named screen goes first in SDL's list, so the primary display, where the new window goes full screen.
         if (!config_.output_name.empty())
             SDL_SetHint(SDL_HINT_VIDEO_DISPLAY_PRIORITY, config_.output_name.c_str());
+        // X11/XWayland surfaces commonly lack HDR10. Prefer Wayland only for explicit HDR On; Auto and Off
+        // leave the choice to SDL. A user's SDL_VIDEO_DRIVER takes precedence over this default hint.
+        if (prefer_wayland_for_hdr(config_.display.hdr_mode))
+            SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "wayland,x11", SDL_HINT_DEFAULT);
         if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             window_state_.sdl_initialized = true;
+            // SDL's driver query is main-thread-only; swapchain recreation can run on the present worker.
+            const char* driver = SDL_GetCurrentVideoDriver();
+            window_state_.video_driver = driver ? driver : "none";
             // Create the toplevel as a normal resizable Vulkan window first and request fullscreen via
             // SDL_SetWindowFullscreen immediately after: on wlroots/Hyprland, creating directly with
             // SDL_WINDOW_FULLSCREEN races initial xdg_toplevel mapping and often stalls on a pre-map tiled configure.
@@ -448,6 +455,16 @@ bool VkDeviceContext::create_instance_and_device() {
         DIAG(gpu_init_failed, "type=no_compatible_queue");
         return false;
     }
+    // DLSS (SR, FG, RR, NR) runs on NVIDIA's cards only: on any other card the settings go off here, before NGX's
+    // device extensions are asked for and before init_ngx_dlss.
+    if (phys_props_.vendorID != 0x10de && (config_.dlss_sr_mode != DlssSrMode::Off ||
+                                           config_.dlss_fg_mode != DlssFgMode::Off || config_.dlss_nr)) {
+        DIAG(gpu_degraded, "type=dlss_needs_nvidia gpu=%s", gpu_name_.c_str());
+        config_.dlss_sr_mode = DlssSrMode::Off;
+        config_.dlss_fg_mode = DlssFgMode::Off;
+        config_.dlss_rr = false;
+        config_.dlss_nr = false;
+    }
     // Latch the real Vulkan surface target extent now (after SDL sync + surface creation, before init_ngx_dlss()
     // and create_swapchain()) so DLSS SR/FG, swapchain creation, and native_display_mode share one source of truth.
     if (surface_) {
@@ -496,6 +513,12 @@ bool VkDeviceContext::create_instance_and_device() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR};
     ul.unifiedImageLayouts = VK_TRUE;
     // The bindless store (descriptor_heap.h): VK_EXT_descriptor_heap, and null descriptors for index 0.
+    // RADV has it from Mesa 26.1; vkx asks for Mesa 26.2 (the memory calls it makes were checked there).
+    if (!has_device_extension(phys_, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)) {
+        DIAG(gpu_init_failed, "type=missing_extension ext=VK_EXT_descriptor_heap gpu=%s hint=%s", gpu_name_.c_str(),
+             phys_props_.vendorID == 0x1002 ? "Mesa_26.2_or_newer" : "update_the_graphics_driver");
+        return false;
+    }
     dev_exts.push_back(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
     dev_exts.push_back(VK_KHR_ROBUSTNESS_2_EXTENSION_NAME);
     // Compute programs whose lanes talk are translated convergent (translator design, section 3): quad derivatives
@@ -1615,7 +1638,9 @@ bool VkDeviceContext::create_instance_and_device() {
                              &image_reaper_);
     submitter_.start(queue_, device_, card_lock, [this](const char* op) { stop_device_lost(op); });
     present_->swapchain_maint.init(device_, swapchain_maint_ok);
-    low_latency_.init(device_, config_.display.low_latency, low_latency_ext);
+    // Reflex is NVIDIA's (VK_NV_low_latency2): asked of another card it only warns that it is missing.
+    low_latency_.init(device_, phys_props_.vendorID == 0x10de ? config_.display.low_latency : LowLatencyMode::Off,
+                      low_latency_ext);
     procs_.set_hdr_metadata =
         present_->hdr_metadata_ext
             ? reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(device_, "vkSetHdrMetadataEXT"))

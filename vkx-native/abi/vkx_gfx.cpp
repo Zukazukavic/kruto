@@ -3,7 +3,9 @@
 #include "vkx.h"
 #include "vkx_host.h"
 #include "vkx_hud.h"
+#include "vkx_start_diag.h"
 
+#include "gfx/memory/card_lock.h"
 #include "gfx/memory/heavy_compile_lock.h"
 #include "gfx/d3d12_xs.h"
 #include "gfx/desc/pipeline_desc.h"
@@ -24,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <string>
@@ -222,11 +225,12 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
             ? config->shader_override_dir
             : nullptr;
     // The provider first, as the shared port's main does: the graphics layer keys its pipeline store on its version.
+    host::gfx::GfxRuntimeConfig cfg;
     host::app::TranslatorConfig tc;
+    vkx::apply_start_diagnostics(*config, cfg.vk, tc);
     tc.shader_override_dir = overrides && overrides[0] ? overrides : "";
     g_translator_line = host::app::register_translation_provider(tc);
     host::app::runlog_line(false, "%s", g_translator_line.c_str());
-    host::gfx::GfxRuntimeConfig cfg;
     cfg.vk.window_mode = static_cast<host::gfx::WindowMode>(config->window_mode);
     cfg.vk.width = config->width ? config->width : 1280;
     cfg.vk.height = config->height ? config->height : 720;
@@ -235,6 +239,29 @@ extern "C" int32_t vkx_start(const VkxStartConfig* config) {
     cfg.vk.read_standalone_env = config->read_env != 0;
     cfg.pipeline_cache_path =
         config->pipeline_cache_path && config->pipeline_cache_path[0] ? config->pipeline_cache_path : "-";
+    if (!config->read_env) {
+        // A host that reads no environment configures the process-wide locks itself (gfx/memory/README.md). The
+        // Radeon lock is the shared port's, for test suites sharing one card: off, or it cuts a run to one queue.
+        host::gfx::memory::set_card_lock_off();
+        // The heavy compile lock beside the pipeline store (the run's own, claimed with the run's lock): without a
+        // path it stops the process at the first module of 750,000 words, which RADV reaches before NVIDIA does.
+        // Such a compile may take minutes there, so the deadline is long.
+        if (config->pipeline_cache_path && config->pipeline_cache_path[0]) {
+            const std::filesystem::path lock = std::filesystem::path(config->pipeline_cache_path).parent_path() / "heavy.lock";
+            bool existed = false;
+            int err = 0;
+            const host::os::Fd fd =
+                host::os::open_file(lock, host::os::OpenMode::read_write, host::os::OpenDisp::open_always, existed, err);
+            if (fd != host::os::kNoFd) {
+                host::os::close(fd);
+                host::gfx::memory::HeavyCompileLockConfig hc;
+                hc.lock_path = lock.string();
+                hc.front = false;
+                hc.limit_s = 600;
+                host::gfx::memory::HeavyCompileLock::configure(std::move(hc));
+            }
+        }
+    }
     cfg.set_event = config->set_event;
     if (config->struct_size >= offsetof(VkxStartConfig, on_window_event)) {
         if (config->dlss_feature_dir && config->dlss_feature_dir[0])

@@ -212,11 +212,9 @@ class Core:
         self.table = table or load_table()
         if table is None and (vendor := self.paths.detected.sole_vendor()):
             self.table.by_id(comp.CARD_ID).default = vendor
-        self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings)
-        # private build only: begin
-        from .owner_addons import visible_table
-        self.table = self.store.table = visible_table(self.table, self.paths)
-        # private build only: end
+        rtx50 = self.paths.detected.geforce_rtx_50(self.paths.card_name("nvidia"))
+        self.store = Store(self.table, self.paths.victory_settings, self.paths.own_settings,
+                           default_engine="vkx" if rtx50 else "larp")
         # Each engine has its own profile list (once: a backup of today's files first).
         self.engine_backup = separate_engine_profiles(self.paths.config)
         self._presets: dict[str, Presets] = {}

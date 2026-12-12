@@ -30,6 +30,7 @@
 #include "range_e_publish_gpu_flag.h"
 #include "rt_local_shadows_resolve.h"
 #include "rt_pool_hooks.h"
+#include "runlog.h"
 #include "slot2_demand.h"
 #include "smallblock_check.h"
 #include "sr_spatial_filter_fullres.h"
@@ -882,10 +883,54 @@ void size_slot2_heap(Bound& b, const VkxHookSwitches& sw) {
     std::memcpy(&g_slot2_heap_bytes, b.write_bytes[0].data(), 8);
 }
 
+// The UI memory pool's two sizes (preset_overrides.h interface_plane_ui_pool_bytes): `mov eax, 0x5200000` (with a
+// Series S), `mov ecx, 0x4000000`, the pool's name, then the pick and its store into the pool's descriptor. The same
+// function asserts the pool's slack a little further on: graphics.native-display-buffer-budget.
+constexpr int16_t kUiPoolSizes[] = {0xb8, 0x00, 0x00, 0x20, 0x05, 0xb9, 0x00, 0x00, 0x00, 0x04, 0x48, 0x8d, 0x15, -1,
+                                    -1,   -1,   -1,   0x49, 0x89, 0xf8, 0x48, 0x0f, 0x45, 0xc8, 0x48, 0x89, 0x4f, 0x08};
+constexpr uint8_t kUiPoolSeriesS[] = {0x00, 0x00, 0x20, 0x05};
+constexpr uint8_t kUiPoolSeriesX[] = {0x00, 0x00, 0x00, 0x04};
+// How far before the budget assert the sizes may lie and still be the same function's (0x1cf bytes in the title).
+constexpr uint32_t kUiPoolReach = 0x400;
+std::string g_ui_pool_why; // optional extension only; failure must not unbind the budget assert
+
+// With the interface plane (preset_overrides.h interface_plane_wanted) the UI pool holds its two 3840x2160 buffers
+// as well as the display size's targets: both of the pool's sizes become what that takes, written with the budget
+// rule, whose slack assert stands in the same function.
+void size_ui_pool(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
+    if (!sw.interface_plane || !host::app::interface_plane_wanted(sw.display_width, sw.display_height))
+        return;
+    uint32_t rva = 0;
+    const uint8_t* m = nullptr;
+    size_t left = 0;
+    if (!find_unique(image, ".text", kUiPoolSizes, std::size(kUiPoolSizes), rva, m, left, g_ui_pool_why))
+        return;
+    if (rva >= b.match_rva || b.match_rva - rva > kUiPoolReach) {
+        g_ui_pool_why = "the sizes are not within reach before the budget assert";
+        return;
+    }
+    const uint32_t bytes = host::app::interface_plane_ui_pool_bytes(sw.display_width, sw.display_height);
+    for (const auto& [at, expect] : {std::pair{rva + 1u, kUiPoolSeriesS}, std::pair{rva + 6u, kUiPoolSeriesX}}) {
+        VkxHookWrite vw{};
+        vw.rva = at;
+        vw.expect_len = 4;
+        vw.expect = expect;
+        b.write_bytes.emplace_back(reinterpret_cast<const uint8_t*>(&bytes),
+                                   reinterpret_cast<const uint8_t*>(&bytes) + 4);
+        b.writes.push_back(vw);
+        b.stub_rvas.emplace_back();
+        b.functions.push_back(nullptr);
+    }
+    for (size_t i = 0; i < b.writes.size(); ++i) {
+        b.writes[i].bytes = b.write_bytes[i].data();
+        b.writes[i].bytes_len = uint32_t(b.write_bytes[i].size());
+    }
+}
+
 // The bytes their feature code writes in place of a rule's own (feature_patches.cpp): the native display mode table's
 // packed width | height << 32 (apply_native_display_mode_patches), the preset select key
-// (apply_preset_override_patches).
-void feature_bytes(Bound& b, const VkxHookSwitches& sw) {
+// (apply_preset_override_patches); and the UI pool's sizes with the budget rule (size_ui_pool).
+void feature_bytes(const std::vector<Section>& image, Bound& b, const VkxHookSwitches& sw) {
     const std::string_view n = b.rule->name;
     auto put = [&](const void* v, size_t len, const char* what) {
         if (b.writes.size() != 1 || b.writes[0].expect_len != len || b.write_bytes[0].size() != len) {
@@ -901,13 +946,20 @@ void feature_bytes(Bound& b, const VkxHookSwitches& sw) {
     } else if (n == "graphics.preset-select") {
         const uint32_t key = preset_overrides_base_key(preset_config(sw).preset);
         put(&key, 4, "4-byte");
+    } else if (n == "graphics.native-display-buffer-budget") {
+        size_ui_pool(image, b, sw);
     }
 }
 
+constexpr size_t kHookSwitchesV17 = offsetof(VkxHookSwitches, interface_plane);
+constexpr size_t kInterfacePlaneEnd = kHookSwitchesV17 + sizeof(VkxHookSwitches::interface_plane);
+
 // Their host's defaults for a run with graphics (host_config.h and main.cpp; phase4.md lists each source line).
 extern "C" void vkx_hooks_default_switches(VkxHookSwitches* out) {
-    if (!out || out->struct_size < sizeof(VkxHookSwitches))
+    if (!out || out->struct_size < kHookSwitchesV17)
         return;
+    if (out->struct_size >= kInterfacePlaneEnd)
+        out->interface_plane = 1;
     out->checking = 0;           // host_config.h:133 `bool checking = false`
     out->demand_slot2 = 1;       // host_config.h:158 `bool demand_slot2 = true`, main.cpp:764 (with graphics)
     out->range_e = 1;            // main.cpp:1302 `/*range_e_rebar=*/true`
@@ -947,6 +999,7 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
     std::lock_guard lk(g_mu);
     g_bound.clear();
     g_refusal.clear();
+    g_ui_pool_why.clear();
     g_page_pool_used = g_arena_size = 0;
     g_slot2_heap_bytes = g_slot2_heap_stock = 0;
     g_page_pool_used_why.clear();
@@ -955,7 +1008,7 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
     vkx_hooks_default_switches(&g_switches);
     if (switches) {
         const uint32_t n = std::min<uint32_t>(switches->struct_size, sizeof(VkxHookSwitches));
-        std::memcpy(&g_switches, switches, n);
+        std::memcpy(&g_switches, switches, n < kInterfacePlaneEnd ? std::min<size_t>(n, kHookSwitchesV17) : n);
         g_switches.struct_size = sizeof(VkxHookSwitches);
     }
     const VkxHookSwitches& sw = g_switches;
@@ -1001,7 +1054,7 @@ extern "C" int32_t vkx_hooks_bind(const void* pe_file, uint64_t size, const char
             if (when == When::gpu_heap && b.bound)
                 size_slot2_heap(b, sw);
             if (b.bound)
-                feature_bytes(b, sw);
+                feature_bytes(image, b, sw);
             g_bound.push_back(std::move(b));
         }
     // Their native display mode's size check (apply_native_display_mode_patches): even, within the 64 MiB display block.
@@ -1184,10 +1237,24 @@ extern "C" int32_t vkx_hooks_finish(uint64_t image_base, char* why, uint64_t why
         const uint64_t us = sw.frame_generation ? 0u : (1'000'000ull + sw.fps_limit - 1ull) / sw.fps_limit;
         host::app::player_hooks_set_reflex_interval_us(static_cast<uint32_t>(std::min<uint64_t>(us, UINT32_MAX)));
     }
+    // The host applies a rule's writes all or none. A pattern match alone says nothing about placement.
+    bool plane = false;
+    if (sw.interface_plane && placed("graphics.native-display-resolution") &&
+        host::app::interface_plane_wanted(sw.display_width, sw.display_height)) {
+        for (const Bound& b : g_bound)
+            if (std::string_view(b.rule->name) == "graphics.native-display-buffer-budget")
+                plane = b.told && b.writes.size() == b.rule->write_count + 2;
+        if (!plane)
+            host::app::runlog_line(true, "vkx: interface plane off: UI pool: %s",
+                                   g_ui_pool_why.empty() ? "budget writes not placed" : g_ui_pool_why.c_str());
+    }
     if (placed("graphics.ultrawide-aspect-ratio"))
-        host::app::ultrawide_layout_configure(sw.display_width, sw.display_height);
-    if (placed("graphics.preset-select") || placed("graphics.native-display-resolution"))
-        host::app::preset_overrides_configure(preset_config(sw));
+        host::app::ultrawide_layout_configure(sw.display_width, sw.display_height, plane);
+    if (placed("graphics.preset-select") || placed("graphics.native-display-resolution")) {
+        auto cfg = preset_config(sw);
+        cfg.interface_plane = plane;
+        host::app::preset_overrides_configure(cfg);
+    }
     if (placed("graphics.dlss-hudless-capture")) {
         if (!g_display_count_rva)
             return refuse("graphics.dlss-hudless-capture: gfx_display_buffer_count unbound: " + g_display_buffers_why);
@@ -1590,7 +1657,7 @@ extern "C" uint64_t vkx_hooks_wrap_import(const char* module, const char* name, 
                                          const VkxHookSwitches* switches) {
     void* wrap = nullptr;
     // The loader binds imports before the rules are placed: the switches come with each import.
-    const bool dlss = switches && switches->struct_size >= sizeof(VkxHookSwitches) && switches->dlss_sr;
+    const bool dlss = switches && switches->struct_size >= kHookSwitchesV17 && switches->dlss_sr;
     g_import_dlss = dlss;
     if (same_module(module, "Bink2Scarlett.dll")) {
         wrap = host::app::video_events_wrap_import(name, reinterpret_cast<void*>(real));

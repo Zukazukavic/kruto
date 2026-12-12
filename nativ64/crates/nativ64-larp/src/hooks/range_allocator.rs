@@ -31,15 +31,7 @@ const SHA256: [u8; 32] = [
 
 /// Hash the file buffer passed to Image::load, not relocated memory or a reopened path.
 pub(crate) fn matches_source(source: &[u8]) -> bool {
-    #[link(name = "crypto")]
-    unsafe extern "C" {
-        #[link_name = "SHA256"]
-        fn sha256(data: *const u8, len: usize, digest: *mut u8) -> *mut u8;
-    }
-    let mut digest = [0; 32];
-    // SAFETY: OpenSSL reads `len` input bytes and writes SHA256_DIGEST_LENGTH bytes.
-    let out = unsafe { sha256(source.as_ptr(), source.len(), digest.as_mut_ptr()) };
-    !out.is_null() && digest == SHA256
+    nativ64::sha256::sha256(source) == SHA256
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);

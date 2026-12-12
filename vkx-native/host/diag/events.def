@@ -330,6 +330,8 @@ EV(gfx_hitch_dropped, "gfx.hitch_dropped", W, "-", "The asynchronous hitch repor
 EV(gpu_frame_dropped, "gpu.frame_dropped", W, "-", "The presentation surface changed before the frame could be displayed.", "Check swapchain recreation and the next present.")
 EV(gpu_hdr_pq_to_sdr, "gpu.hdr_pq_to_sdr", W, "-", "The game presented HDR10 ST2084 PQ output to a non-HDR10 (SDR) swapchain: visuals will look washed out without transfer conversion.", "Monitor left HDR mid-run or the surface lacks VK_COLOR_SPACE_HDR10_ST2084_EXT; re-enable HDR or restart in SDR.")
 EV(gpu_native_display_mismatch, "gpu.native_display_mismatch", W, "-", "The swapchain pixel size diverged from the boot-patched native display resolution (e.g., after window resize or HiDPI scale change); frames are scaled or letterboxed to fit.", "patched= and swapchain= name both pixel sizes; restore the window to the patched size or restart for 1:1 native presentation.")
+EV(gpu_device, "gpu.device", I, "-", "The card in use: name, PCI ids, driver, and the memory heaps vkx relies on.",
+                                                            "driver= is the driver's own version string; vram_mib= is the device-local heap; bar_mib= is the heap of the DEVICE_LOCAL|HOST_VISIBLE type (full Resizable BAR when it matches vram_mib=, 256 MiB without it).")
 EV(gpu_init_failed, "gpu.init_failed", E, "-", "Graphics initialization failed or could not honor the requested configuration.", "Inspect the component, required feature and driver.")
 EV(gpu_resource_failed, "gpu.resource_failed", E, "-", "The graphics layer could not create a requested resource.", "Inspect the resource type, size and calling site.")
 EV(gpu_dlss_failed, "gpu.dlss_failed", E, "-", "A requested DLSS operation failed or could not run.", "Inspect the NGX operation, feature and driver.")
@@ -355,8 +357,16 @@ EV(gpu_dlss_hook_stale, "gpu.dlss_hook_stale", W, "-",
 EV(gpu_dlss_hook_anomaly, "gpu.dlss_hook_anomaly", E, "-",
    "DLSS hook invariant checker detected invalid DLSS hook or evaluation parameters (non-finite jitter/MV/camera/HDR values, degenerate camera basis, out-of-range HDR params, or buffer dimension mismatch).",
    "hook= (rr_capture|sr_eval|rr_eval|fg_hudless|fg_eval), kind= (nonfinite|dim_mismatch|bad_camera|out_of_range), frame=, detail=; trace the offending hook or FFX dispatch parameter.")
-EV(gpu_present_info, "gpu.present_info", I, "-", "Presentation milestone (PNG screenshot saved or Blackwell hardware Flip Metering activated).", "-")
+EV(gpu_present_info, "gpu.present_info", I, "-",
+   "Presentation milestone (PNG screenshot saved, Blackwell hardware Flip Metering activated, or window surface capabilities reported).",
+   "For what=surface, hdr10=1 means the surface advertises HDR10 ST2084, not that HDR output is active. X11 or XWayland surfaces (driver=x11) commonly offer no HDR10.")
 EV(gpu_present_metering_rejected, "gpu.present_metering_rejected", W, "-", "The display driver rejected VK_NV_present_metering (non-zero presentConfigFeedback); hardware Flip Metering was disabled and pacing fell back to software targetTime.", "batch=, feedback=, and code= report the rejected batch size and driver feedback bits.")
+EV(gpu_interface_plane, "gpu.interface_plane", I, "-",
+   "The title presents its interface on a plane of its own (PresentX's second plane, preset_overrides.h) and vkx lays it over the picture: said for each new size, format or placement.",
+   "size=, format=, colour_space=, src= (the plane's rectangle), dst= (where it goes on the target), target=.")
+EV(gpu_interface_plane_skipped, "gpu.interface_plane_skipped", E, "-",
+   "The interface plane could not be laid over the picture, so the frame shows no interface (start screen, menus, HUD): said once per reason.",
+   "reason= (uninitialized|empty_destination|not_sampled|no_view|no_unorm_view|pipeline|target_view), format=, usage=, text=; no_unorm_view: cannot read the encoded values of an sRGB image.")
 EV(gpu_degraded, "gpu.degraded", W, "-", "A graphics feature fell back to a slower or less precise host path.", "Inspect the fallback type and driver capabilities.")
 EV(gpu_rt_local_shadow_unpack_failed, "gpu.rt_local_shadow_unpack_failed", W, "-",
    "The host RT local shadowmask 6-bit-to-8-bit unpack compute pass failed to resolve or dispatch.",

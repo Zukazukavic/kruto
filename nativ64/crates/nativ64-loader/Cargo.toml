@@ -17,7 +17,6 @@ nativ64-larp = { path = "../nativ64-larp", optional = true }
 nativ64-vkx = { path = "../nativ64-vkx", optional = true }
 
 [features]
-owner-durables = ["larp", "nativ64-larp/owner-durables"]
 larp = ["dep:nativ64-larp"]
 # Links the vkx renderer (phase 2: its memory manager, used only once started; the runner still
 # uses larp and starts nothing of vkx).

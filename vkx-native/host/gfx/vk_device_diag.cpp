@@ -295,7 +295,7 @@ void VkDeviceContext::report_breadcrumbs(FILE* out, bool lost, DeviceFaultAddres
                 continue;
             std::fprintf(
                 out, "  breadcrumbs q%u vk_serial=%llu%s:", qi, static_cast<unsigned long long>(entry.vk_serial),
-                breadcrumb_mode() == BreadcrumbMode::List ? " (GFX_BREADCRUMBS=list: segment ends, no op trace)" : "");
+                breadcrumb_mode() == BreadcrumbMode::List ? " (list mode: segment ends, no op trace)" : "");
             for (const Recording* rec : entry.recordings) {
                 if (rec->breadcrumb_slot == UINT32_MAX)
                     continue;

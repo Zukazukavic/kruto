@@ -810,6 +810,7 @@ void VkDeviceContext::shutdown() {
         destroy_nr_resources();
         destroy_rt_local_shadow_unpack_resources();
         present_->perf_hud_draw.destroy(*this);
+        present_->interface_plane_draw.destroy(*this);
         destroy_present_ring();
         destroy_swapchain();
         if (present_->offscreen_image)

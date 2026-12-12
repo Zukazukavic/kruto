@@ -112,7 +112,7 @@ fn main() -> ExitCode {
         // launcher shows it (one search, the runner's).
         #[cfg(feature = "vkx")]
         {
-            let exe = std::env::current_exe().ok();
+            let exe = nativ64::self_exe();
             let get = |k: &str| std::env::var(k).ok();
             match nativ64_vkx::trust::dlssnr_path(None, exe.as_deref(), get) {
                 Some(p) => println!("vkx dlss-nr: {}", p.display()),
@@ -129,10 +129,6 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args == ["--check", "--build-features"] {
-        // private build only: begin
-        #[cfg(feature = "owner-durables")]
-        println!("NATIV64_PRIVATE_BUILD=1\nowner-durables");
-        // private build only: end
         return ExitCode::SUCCESS;
     }
     // Standalone connection diagnostic: never load a title. Play scripts do
@@ -407,7 +403,7 @@ fn vkx_capture_frames() -> Option<(std::path::PathBuf, Option<String>)> {
 fn vkx_settings() -> &'static nativ64_vkx::settings::Settings {
     static S: std::sync::OnceLock<nativ64_vkx::settings::Settings> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let exe = std::env::current_exe().ok();
+        let exe = nativ64::self_exe();
         nativ64_vkx::settings::from_env_at(|k| std::env::var(k).ok(), exe.as_deref())
     })
 }
@@ -505,13 +501,11 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         set_event,
         // One owner: the launcher's settings (vkx_settings); vkx's GFX_* environment stays unread.
         read_env: false,
-        device_name: vkx_settings().device_name.clone(),
         fullscreen: vkx_settings().fullscreen,
         width: vkx_settings().width,
         height: vkx_settings().height,
         dlss: vkx_settings().dlss.clone(),
         hud: vkx_settings().hud,
-        shader_overrides: vkx_settings().shader_overrides.clone(),
         capture,
         // The launcher's themed icon as a PNG (larp's window names it to the compositor instead).
         icon: std::env::var_os("NATIV64_WINDOW_ICON_PNG")
@@ -522,7 +516,7 @@ fn vkx_run(img: &Image, path: &str, timeout: u32) -> ExitCode {
         capture_frames: vkx_capture_frames(),
         // The window's keyboard, mouse, focus and close go through nativ64's own input path.
         input: true,
-        ..Default::default()
+        ..vkx_settings().device_base()
     };
     if let Err(e) = nativ64_vkx::device::start(&device) {
         eprintln!("nativ64-run: {e}");

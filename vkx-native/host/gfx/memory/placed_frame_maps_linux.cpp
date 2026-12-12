@@ -18,7 +18,7 @@ std::string GpuMemory::check_discrete_requirements(const char* device_name, bool
     if (!has_placed_ext) {
         return std::string("discrete GPU '") + name +
                "' does not expose VK_EXT_map_memory_placed (memoryMapPlaced + memoryUnmapReserve): "
-               "required for FrameArena and HostHeap";
+               "required for FrameArena and HostHeap (on AMD: Mesa 26.2 or newer)";
     }
     const uint64_t min_full_bar = std::min<uint64_t>(device_local_bytes, 1ull << 30);
     if (rebar_bytes == 0 || rebar_bytes < min_full_bar) {

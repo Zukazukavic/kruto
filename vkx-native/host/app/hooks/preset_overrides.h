@@ -88,6 +88,8 @@ inline constexpr size_t kTimecycleQuality = kAdvancedGraphics + 0x13c;          
 
 // video (0xb8861789)
 inline constexpr size_t kUiOverlay = kVideo + 0x10;        // 0x638 (uint8)
+inline constexpr size_t kUiOverlayWidth = kVideo + 0x14;   // 0x63c (uint32)
+inline constexpr size_t kUiOverlayHeight = kVideo + 0x18;  // 0x640 (uint32)
 inline constexpr size_t kResolutionWidth = kVideo + 0x2c;  // 0x654 (uint32)
 inline constexpr size_t kResolutionHeight = kVideo + 0x30; // 0x658 (uint32)
 inline constexpr size_t kFrameRateLimit = kVideo + 0x38;   // 0x660 (uint32)
@@ -118,8 +120,9 @@ enum class QualityLevel : int32_t {
 struct PresetOverrideConfig {
     std::string preset = "medium"; // low|medium|high|very_high|ultra|safe_mode (console aliases accepted)
     uint32_t fps_limit = 0;        // 0 = leave preset's frameRateLimit untouched
-    uint32_t display_width = 0;    // non-zero: override resolutionFullscreen & clear uiOverlay
+    uint32_t display_width = 0;    // non-zero: override resolutionFullscreen & set uiOverlay (interface_plane_wanted)
     uint32_t display_height = 0;
+    bool interface_plane = false;  // set at hooks_finish only after both UI pool sizes were written
 
     // Individual PC graphics overrides applied on top of `preset` ("preset" / 0 = leave base preset untouched).
     std::string gi_quality = "preset";          // preset|low|medium|high|ultra
@@ -146,6 +149,21 @@ struct PresetOverrideConfig {
 
 // Base preset hash key in presets.zmt for CSystemSettings_SelectConsolePreset (0x145b56bd5).
 uint32_t preset_overrides_base_key(std::string_view preset) noexcept;
+
+// The title's interface plane (video.uiOverlay with its size, as its Series S preset has it): the start screen,
+// menus, map and HUD are drawn into a 3840x2160 buffer of their own, presented as PresentX's second plane and laid over
+// the picture by vkx (gfx/interface_plane_draw.h). Its layout and Scaleform movies are made for 3840x2160 and drawn at
+// their pixel sizes, so drawn into a smaller display buffer they come out too large (1.5x at 1440 lines). Wanted at
+// every native display size but the console's own 3840x2160, where the interface is drawn into the picture.
+inline constexpr uint32_t kInterfacePlaneWidth = 3840u;
+inline constexpr uint32_t kInterfacePlaneHeight = 2160u;
+bool interface_plane_wanted(uint32_t display_width, uint32_t display_height) noexcept;
+
+// The title's UI memory pool (0x14247ad45: 82 MiB with a Series S, 0x14247ad4a: 64 MiB otherwise) holds two interface
+// targets at the display size, and with the interface plane its two 3840x2160 buffers as well: RGBA8 in 64 KiB tiles
+// of 128x128 pixels, the whole rounded up to 2 MiB (the stock sizes are exactly that: two 4K targets in 64 MiB, two 4K
+// buffers and two 1920x1080 targets in 82 MiB). The size the pool takes with the interface plane at this display size.
+uint32_t interface_plane_ui_pool_bytes(uint32_t display_width, uint32_t display_height) noexcept;
 
 // True if any field override needs to run after CSystemSettings_ApplyNamedPreset deserializes.
 bool preset_overrides_needed(const PresetOverrideConfig& cfg) noexcept;

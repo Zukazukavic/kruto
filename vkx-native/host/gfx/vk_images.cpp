@@ -247,7 +247,7 @@ using vk_init_detail::depth_held_format;
 
 // The format an unordered-access view of an image in `f` uses: an sRGB format's linear sibling (no device stores to
 // sRGB, and a D3D12 UAV of an sRGB resource is its UNORM form), else `f`.
-VkFormat storage_view_format(VkFormat f) {
+VkFormat unorm_view_format(VkFormat f) {
     switch (f) {
     case VK_FORMAT_R8G8B8A8_SRGB:
         return VK_FORMAT_R8G8B8A8_UNORM;
@@ -508,7 +508,7 @@ bool VkDeviceContext::prepare_image(const D3D12ResourceDesc& game_desc, Image& i
     // checked against its own format when it is made (heap_index).
     VkFormatFeatureFlags2 storage_feat = feat;
     if (!is_depth) {
-        storage_feat |= format_features(storage_view_format(format));
+        storage_feat |= format_features(unorm_view_format(format));
         const FormatMetrics fm = format_metrics(desc.format);
         if (!fm.is_bc)
             if (const VkFormat u = uint_format_of_size(fm.bytes_per_element); u != VK_FORMAT_UNDEFINED)
@@ -733,7 +733,7 @@ bool VkDeviceContext::prepare_image(const D3D12ResourceDesc& game_desc, Image& i
                 add_fmt(VK_FORMAT_R16_UINT);
             // Fallback UAV formats where the image's own format lacks STORAGE_IMAGE_BIT.
             if ((cur_usage & VK_IMAGE_USAGE_STORAGE_BIT) && !(feat & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) {
-                const VkFormat sv = storage_view_format(format);
+                const VkFormat sv = unorm_view_format(format);
                 if (sv != format && (format_features(sv) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
                     add_fmt(sv);
                 else if (!compressed)
@@ -1562,7 +1562,7 @@ ImageView* VkDeviceContext::get_view(Image* img, const ViewKey& key, std::string
     }
 }
 
-VkImageView VkDeviceContext::ensure_image_view(ImageView* v) {
+VkImageView VkDeviceContext::ensure_image_view(ImageView* v, std::string* why) {
     if (!v || !v->image || !v->image->image || v->key.empty_mip_range)
         return VK_NULL_HANDLE;
     VkImageView cur = __atomic_load_n(&v->view, __ATOMIC_ACQUIRE);
@@ -1599,8 +1599,14 @@ VkImageView VkDeviceContext::ensure_image_view(ImageView* v) {
     vci.components = key.vk_components();
     vci.subresourceRange = {key.aspect, key.base_mip, key.mip_count, key.base_layer, key.layer_count};
     VkImageView created = VK_NULL_HANDLE;
-    if (vkCreateImageView(device_, &vci, nullptr, &created) != VK_SUCCESS)
+    const VkResult result = vkCreateImageView(device_, &vci, nullptr, &created);
+    if (result != VK_SUCCESS) {
+        if (why) {
+            *why = "vkCreateImageView failed: " + std::to_string(int(result));
+            return VK_NULL_HANDLE;
+        }
         stop_loudly("lazy vkCreateImageView failed for attachment/DLSS view", 0);
+    }
     VkImageView expected = VK_NULL_HANDLE;
     if (!__atomic_compare_exchange_n(&v->view, &expected, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         vkDestroyImageView(device_, created, nullptr);

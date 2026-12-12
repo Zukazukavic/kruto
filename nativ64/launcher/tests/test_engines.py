@@ -12,7 +12,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from helpers import close_window  # noqa: E402
 from PySide6 import QtWidgets  # noqa: E402
-from test_card import CARDS_HERE, CardHome  # noqa: E402
+from test_card import CARDS_HERE, PCI_IDS, CardHome  # noqa: E402
 
 from nativ64_launcher import compose  # noqa: E402
 from nativ64_launcher import core as core_mod  # noqa: E402
@@ -154,11 +154,62 @@ class Fallback(EngineHome):
         with self.assertRaises(ValueError):
             c.set_engine("vkx")
 
-    def test_vkx_is_the_default_where_it_can_run(self):
+    def test_vkx_is_the_default_on_a_detected_geforce_rtx_50(self):
         c = self.machine(CARDS_HERE, engine=None)
         self.assertFalse(c.store.engine_chosen)
         self.assertEqual((c.engine, c.engine_note()), ("vkx", ""))
         self.assertEqual(c.compose(RUN).set["NATIV64_D3D12"], "vkx")
+
+    def test_default_engine_uses_the_detected_model_not_just_the_vendor(self):
+        for i, (name, expected) in enumerate((
+            ("GeForce RTX 5070 Ti", "vkx"), ("GeForce RTX 5060 Laptop GPU", "vkx"),
+            ("GeForce RTX 5090 D", "vkx"), ("GeForce RTX 5050", "vkx"),
+            ("GeForce RTX 4090", "larp"), ("GeForce RTX 3080 Ti", "larp"),
+            ("RTX 5000 Ada Generation", "larp"), ("RTX PRO 5000 Blackwell", "larp"),
+            ("GeForce RTX 50900", "larp"), ("", "larp"),
+        )):
+            with self.subTest(name=name):
+                self.fake_machine(NVIDIA_ONLY, where=f"model{i}", ids=PCI_IDS.replace("GeForce RTX 5090", name))
+                c, _ = self.core(engine=None)
+                self.fake_larp_binary(VKX_RUNNER)
+                self.assertEqual((c.engine, c.engine_note()), (expected, ""))
+                self.assertEqual(c.compose(RUN).set["NATIV64_D3D12"], expected)
+                self.assertTrue(c.engine_available("vkx")[0])
+                self.assertFalse(c.store.engine_chosen)
+
+    def test_driver_model_fills_in_a_missing_pci_name_by_address(self):
+        from nativ64_launcher.cards import detect_cards
+        self.fake_machine(NVIDIA_ONLY, where="no-ids", ids="")
+        gpus = self.root / "gpus"
+        gpu = gpus / NVIDIA_ONLY[0][1]
+        gpu.mkdir(parents=True)
+        (gpu / "information").write_text("Model:\t NVIDIA GeForce RTX 5080 Laptop GPU\n")
+        cards = detect_cards(self.drm, self.ids, nvidia_gpus=gpus)
+        self.assertEqual(cards.names()["nvidia"], "GeForce RTX 5080 Laptop GPU")
+        self.assertTrue(cards.geforce_rtx_50(cards.names()["nvidia"]))
+
+    def test_older_nvidia_keeps_an_explicit_vkx_choice(self):
+        self.fake_machine(NVIDIA_ONLY, where="older", ids=PCI_IDS.replace("5090", "4090"))
+        c, _ = self.core(engine=None)
+        self.fake_larp_binary(VKX_RUNNER)
+        self.assertEqual(c.engine, "larp")
+        c.set_engine("vkx")
+        self.assertEqual(Core(self.paths).engine, "vkx")
+
+    def test_config_alone_does_not_make_an_undetected_card_the_default(self):
+        self.machine((), engine=None)
+        self.config('card_nvidia = "RTX 5090"\n')
+        c = Core(self.paths)
+        self.assertEqual(c.engine, "larp")
+        self.assertTrue(c.engine_available("vkx")[0])
+
+    def test_nvidia_filter_selects_which_model_sets_the_default(self):
+        nodes = NVIDIA_ONLY + (("renderD131", "0000:03:00.0", 0x10de, 0x2684),)
+        self.fake_machine(nodes, where="two-nv", ids=PCI_IDS + "\t2684  AD102 [GeForce RTX 4090]\n")
+        self.fake_larp_binary(VKX_RUNNER)
+        for card, expected in (("RTX 4090", "larp"), ("RTX 5090", "vkx"), ("NVIDIA", "larp")):
+            self.config(f'card_nvidia = "{card}"\n')
+            self.assertEqual(Core(self.paths).engine, expected)
 
     def test_without_nvidia_the_default_runs_larp_without_a_note(self):
         c = self.machine(AMD_ONLY, engine=None)
@@ -229,6 +280,41 @@ class Compose(EngineHome):
         # The larp values are still saved.
         self.assertEqual(self.c.store.values()["LARP_FRAME_RATE"], "60")
 
+    def test_vkx_interface_defaults_on_and_can_be_switched_off(self):
+        var = "NATIV64_VKX_INTERFACE_PLANE"
+        self.c.set_engine("vkx")
+        self.assertEqual(self.c.compose(RUN).environ({})[var], "on")
+        self.c.store.set(var, "off")
+        self.assertEqual(self.c.compose(RUN).environ({})[var], "off")
+        self.c.set_engine("larp")
+        self.assertNotIn(var, self.c.compose(RUN).environ({}))
+
+    def test_vkx_breadcrumbs_reach_only_vkx_runs(self):
+        var = "NATIV64_VKX_BREADCRUMBS"
+        self.c.set_engine("vkx")
+        self.assertEqual(self.c.compose(RUN).environ({})[var], "list")
+        for value in ("off", "full"):
+            self.c.store.set(var, value)
+            self.assertEqual(self.c.compose(RUN).environ({})[var], value)
+        self.c.set_engine("larp")
+        self.assertNotIn(var, self.c.compose(RUN).environ({}))
+
+    def test_vkx_diagnostics_profile_records_each_operation(self):
+        self.c.set_engine("vkx")
+        self.c.load_preset("vkx diagnostics")
+        run = self.c.compose(RUN)
+        env = run.environ({})
+        self.assertTrue(run.hang_watch)
+        self.assertEqual(env["NATIV64_VKX_BREADCRUMBS"], "full")
+        self.assertEqual(env["NATIV64_VKX_CHECKING"], "on")
+        self.assertEqual(env["NATIV64_VKX_HUD"], "frame")
+        self.assertFalse(any(k.startswith("GFX_") for k in env))
+        self.c.load_preset("vkx 1440p DLSS")
+        play = self.c.compose(RUN)
+        self.assertFalse(play.hang_watch)
+        self.assertEqual(play.set.get("NATIV64_VKX_CHECKING", "off"), "off")
+        self.assertEqual(play.set.get("NATIV64_VKX_BREADCRUMBS", "list"), "list")
+
     def test_the_screen_goes_to_both_engines(self):
         self.c.store.set("NATIV64_OUTPUT", "HDMI-A-1")
         self.assertEqual(self.c.compose(RUN).environ({})["NATIV64_OUTPUT"], "HDMI-A-1")
@@ -270,7 +356,7 @@ class Migration(EngineHome):
                                                                   "extra": "FOO=1"}})
         self.assertEqual(c.presets_for("vkx").user(), {})
         self.assertEqual(c.store.own().loaded_profiles, {"larp": "Mine"})
-        self.assertEqual(c.store.engine, "vkx", "an upgrade on an NVIDIA card moves to vkx")
+        self.assertEqual(c.store.engine, "vkx", "an upgrade on an RTX 5090 moves to vkx")
         self.assertEqual((self.paths.config / "presets.json").read_bytes(), before["presets.json"], "not moved")
         # Once.
         c2 = Core(self.paths, runner=c.runner, preparer=c.preparer)

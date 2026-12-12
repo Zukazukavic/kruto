@@ -11,7 +11,7 @@ extern "C" {
 
 /* The ABI version this library implements; nativ64 refuses a library whose major differs. */
 #define VKX_ABI_MAJOR 0
-#define VKX_ABI_MINOR 26
+#define VKX_ABI_MINOR 28
 
 /* (major << 16) | minor. */
 uint32_t vkx_abi_version(void);
@@ -202,7 +202,15 @@ typedef struct VkxStartConfig {
      * that size (or a half, quarter, eighth) as its own pass with the patch around that pixel read after it. */
     const char* capture_dir;
     const char* capture_watch;
+    /* 0.27. Device diagnostics, applied before recording starts. A shorter struct or a zeroed
+     * tail keeps checking off and list breadcrumbs. */
+    uint32_t checking;
+    uint32_t breadcrumbs; /* VKX_BREADCRUMBS_* */
 } VkxStartConfig;
+
+#define VKX_BREADCRUMBS_LIST 0
+#define VKX_BREADCRUMBS_OFF 1
+#define VKX_BREADCRUMBS_FULL 2
 
 #define VKX_HDR_AUTO 0
 #define VKX_HDR_ON 1
@@ -509,6 +517,9 @@ typedef struct VkxHookSwitches {
      * high|ultra), motion_blur, sharpen (preset|off|on), lod_scale (25..300, percent). An unknown key or value makes
      * vkx_hooks_bind return -2. */
     const char* preset_fields;
+    /* 0.28. At native sizes other than 3840x2160, request a separate 4K interface plane and its UI pool
+     * (default and absent: 1). Zero keeps the interface in the display buffer. */
+    int32_t interface_plane;
 } VkxHookSwitches;
 void vkx_hooks_default_switches(VkxHookSwitches* out);
 

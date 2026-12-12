@@ -106,6 +106,15 @@ fn the_title_binds_its_graphics_and_xmem_imports_to_vkx() {
         u64::from_le_bytes(at.try_into().unwrap()),
         3440 | (1440 << 32)
     );
+    // The budget assert and both UI pool sizes are placed as one rule. At 3440x1440 each size is 106 MiB.
+    let budget = placed.iter().find(|p| p.name == "graphics.native-display-buffer-budget").unwrap();
+    assert_eq!(budget.writes, 3);
+    assert_eq!(image.bytes_at(budget.sites[0], 3).unwrap(), &[0x90; 3]);
+    assert_eq!(budget.sites[1] - 1, budget.match_rva - 0x1cf);
+    assert_eq!(budget.sites[2], budget.sites[1] + 5);
+    for &site in &budget.sites[1..] {
+        assert_eq!(image.bytes_at(site, 4).unwrap(), &(106u32 << 20).to_le_bytes());
+    }
     // The slot 2 heap takes the demand-backed size (3840 MiB; Switches::all has demand_slot2 on).
     let heap = placed
         .iter()

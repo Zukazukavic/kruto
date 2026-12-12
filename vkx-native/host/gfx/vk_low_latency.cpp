@@ -47,6 +47,11 @@ bool LowLatencyNv::enable_device(VkPhysicalDevice phys, LowLatencyMode mode, std
     unavailable_logged_ = false;
     if (mode == LowLatencyMode::Off)
         return false;
+    // Reflex is NVIDIA's: another card is not asked, so it gets no gpu.reflex_unavailable warning.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(phys, &props);
+    if (props.vendorID != 0x10de)
+        return false;
     // Require specVersion >= 2 (v1 had broken sleep-semaphore / marker semantics on NVIDIA drivers) and present_id(2).
     const uint32_t ll2_ver = device_ext_spec_version(phys, VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (ll2_ver < 2u) {

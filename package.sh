@@ -29,6 +29,7 @@ die() { printf 'package.sh: %s\n' "$*" >&2; exit 1; }
 
 # NVIDIA's DLSS 5 neural rendering library is a user drop-in, never bundled: it is NVIDIA's
 # binary with no redistribution license. Refuse the file anywhere in the stage.
+[[ ! -e $STAGE/owned-addons.txt ]] || die "stale local settings in stage: rebuild first"
 if find "$STAGE" -name 'nvngx_dlssnr.dll' 2>/dev/null | grep -q .; then
     die "nvngx_dlssnr.dll is staged; the DLSS 5 library is a user drop-in, never bundled"
 fi
@@ -64,7 +65,11 @@ system_lib() {
 }
 
 # Every library the ELF files need that the tree does not hold and the system does not provide.
+# Only take generic x86-64 builds. The packager's own libraries may require AVX-512.
+sys="$ROOT/build/tar-deps"
 mkdir -p "$dir/lib/deps"
+python3 -I "$ROOT/scripts/arch-packages.py" --cache "$ROOT/build/appimage/packages" --dest "$sys" \
+    libgcc libstdc++ libgomp brotli zlib zstd sdl3 liburing libdecor openssl >"$ROOT/build/tar-deps.txt"
 declare -A own=()
 while IFS= read -r f; do own[$(basename -- "$f")]=1; done < <(find "$dir" \( -type f -o -type l \) -name '*.so*')
 for e in "${elves[@]}"; do
@@ -74,6 +79,8 @@ for e in "${elves[@]}"; do
         system_lib "$soname" && continue
         [[ -n ${own[$soname]:-} ]] && continue
         if [[ ! -e $dir/lib/deps/$soname ]]; then
+            path="$sys/usr/lib/$soname"
+            [[ -f $path ]] || die "missing generic package for $soname"
             cp -L "$path" "$dir/lib/deps/$soname"
             echo "bundled: $soname (from $path)"
         fi

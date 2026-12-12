@@ -8,37 +8,47 @@ The port has been tested on one machine with two graphics cards (see [Tested on]
 
 ## Quick start
 
-Use the release tarball. You do not need `build.sh` unless you are building from source.
+Use the release AppImage or the tarball. You do not need `build.sh` unless you are building from
+source.
+
+The AppImage includes glibc, Python, PySide6 and the Vulkan loader. Install your graphics
+driver and FUSE (`fuse3`), then download the AppImage and its `.sha256` file. Run:
+
+```sh
+sha256sum -c nativ64-linux-1.5.2-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.5.2-x86_64.AppImage
+./nativ64-linux-1.5.2-x86_64.AppImage
+```
+
+It opens the launcher. Skip to **Choose game folder** below. Every option of `run.sh` works on the AppImage
+too, for example `./nativ64-linux-1.5.2-x86_64.AppImage --self-check`.
+
+The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distribution:
 
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.5.1-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.1-x86_64.tar.zst
-   cd nativ64-linux-1.5.1-x86_64
+   sha256sum -c nativ64-linux-1.5.2-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.2-x86_64.tar.zst
+   cd nativ64-linux-1.5.2-x86_64
    ```
 
-2. Run `./run.sh` to open the launcher. **Everything is set here** — no environment variables
-   and no file to edit by hand. It opens on **Play**; Settings are sidebar pages on the left.
+2. Run `./run.sh` to open the launcher. It opens on **Play**. Use the sidebar for settings.
    - On **Play**, click **Choose game folder…** and pick the folder that contains
      `MicrosoftGame.config`. The launcher remembers it (it writes `game_dir` to
      `~/.config/nativ64-launcher/config.toml` for you).
-   - Choose the **Engine** and a profile for your card and screen, then **Load**. The default
-     engine is **vkx** on NVIDIA and **larp** on AMD (see [Two engines](#two-engines)). The
-     launcher starts on NVIDIA even on an AMD-only machine: set **Graphics card** to **AMD**
-     and load an AMD profile first.
+   - Choose a profile for your card and screen, then **Load**. The launcher defaults to **vkx**
+     on GeForce RTX 50-series cards and **larp** on everything else. If you already chose an
+     engine on **Play**, the launcher keeps your choice. See [Two engines](#two-engines).
    - **Prepare** (Settings > Advanced) builds the shader cache ahead of play — optional, and it
      reduces first-run stutter. Prepare again after changing cards.
    - **Saves** (Settings > Advanced) imports saves from a Wine prefix.
-   - Graphics card, upscaler, render scale, frame cap and the offline add-ons are under
-     **Settings**.
+   - Choose your graphics card, upscaler, render scale and frame cap in **Settings**.
    - Press **Play**.
 
    Optionally run `./run.sh --self-check` first: it lists the NVIDIA and AMD cards it found and
    checks the package without reading any game files. One vendor is enough.
 
-The edition's offline add-ons are on by default; `run.sh` seeds the IDs file on first start.
-To play without them, choose **Base game only** under **Settings > Advanced > Add-ons**.
 DLSS 5 neural rendering needs your own `nvngx_dlssnr.dll` drop-in; see
 [DLSS 5 neural rendering](#dlss-5-neural-rendering-drop-in).
 
@@ -53,8 +63,8 @@ flowchart TD
     loader --> title["Title code<br/>as a Linux process"]
     title --> host["System services<br/>sound, input, files, threads"]
     title --> engine{"Engine"}
-    engine -->|"vkx (NVIDIA default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
-    engine -->|"larp (AMD, fallback)"| larp["larp<br/>Xbox D3D12 to D3D12"]
+    engine -->|"vkx (GeForce RTX 50 default)"| vkx["vkx<br/>console D3D12 straight to Vulkan"]
+    engine -->|"larp (all other cards)"| larp["larp<br/>Xbox D3D12 to D3D12"]
     larp --> vkd3d["vkd3d-proton<br/>D3D12 to Vulkan"]
     vkx --> gpu["Vulkan driver and GPU"]
     vkd3d --> gpu
@@ -71,9 +81,8 @@ its version of Direct3D 12 and its GPU.
 3. **Renderer.** The title draws with the console's Direct3D 12 and ships shaders compiled for
    the console's AMD GPU. Two renderers handle this. **vkx** (in `vkx-native/`, donated by the
    shared port's author) translates the console's commands and shaders straight to Vulkan; it
-   is the default on NVIDIA and uses the custom shader pack. **larp** (in `larp-native/`), a
-   fork of the VIctory renderer, turns them into standard Direct3D 12; it is the default on AMD
-   and the fallback. nativ64 links both. See [Two engines](#two-engines).
+   is the default on GeForce RTX 50-series cards. **larp** (in `larp-native/`) turns them into
+   standard Direct3D 12. It is the default elsewhere. See [Two engines](#two-engines).
 4. **Direct3D 12 on Vulkan (larp).** [vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)
    is built as an ordinary Linux library with a few patches of ours (`patches/vkd3d-proton/`)
    and turns Direct3D 12 into Vulkan. vkx skips this step and draws Vulkan directly.
@@ -86,7 +95,7 @@ The Python and Qt launcher loads presets, prepares the shader cache and starts r
 
 The port has two renderers. Choose the engine on **Play**; the choice is saved.
 
-- **vkx** (default on NVIDIA) is a direct-Vulkan renderer adapted from a C++ port its author
+- **vkx** (default on GeForce RTX 50-series cards) is a direct-Vulkan renderer adapted from a C++ port its author
   donated. It runs the title's console D3D12 without vkd3d-proton and uses the custom shader
   pack in `lib/vkx-shaders/`. It needs an NVIDIA card; the launcher offers it only with a
   vkx-capable runner and an NVIDIA card, and falls back to larp otherwise. **It currently
@@ -96,12 +105,17 @@ The port has two renderers. Choose the engine on **Play**; the choice is saved.
   Under vkx, **Settings > Graphics > vkx** holds the engine's options: Shaders (Custom /
   Translated), DLSS and ray reconstruction, Neural rendering (DLSS 5), HDR, FOV and the game
   settings. F9 steps the performance overlay; a corner indicator shows shaders building.
-- **larp** (default on AMD, and the fallback) turns the console's D3D12 into standard D3D12
+- **larp** (default on all other cards) turns the console's D3D12 into standard D3D12
   and runs it on vkd3d-proton. Its profiles are the NVIDIA/AMD presets below. Most of this
   guide's settings (upscaler, render scale, holds, pipeline options) are larp's.
 
-A launcher upgraded from before 1.5.0 on an NVIDIA card moves to vkx automatically, because
-older launchers never saved an engine choice. Pick larp explicitly to stay on it.
+If the launcher cannot identify the model, it starts on larp. You can still select vkx on
+other NVIDIA cards. If you previously selected vkx on an RTX 30 or 40 and see a black screen,
+choose **larp** on Play and load an NVIDIA profile.
+
+At resolutions other than 3840x2160, vkx draws menus and the HUD at 4K and scales them to fit.
+If the interface disappears, turn off **4K interface** under **Graphics > vkx**. To try HDR on
+a Wayland desktop, set **HDR** to **On**. Auto and Off leave window selection to SDL.
 
 ### Custom shaders
 
@@ -115,25 +129,17 @@ everything.
 vkx can use NVIDIA's DLSS 5 neural rendering library. The release does not bundle
 `nvngx_dlssnr.dll`: it is NVIDIA's proprietary binary with no redistribution licence. Place
 your own copy — the unmodified 310.9.16.0 build from a game you own — in `lib/dlss-nr/` of the
-unpacked release, or in `~/.local/share/nativ64/dlss-nr/`. The runner loads only that known
+unpacked release, or in `~/.local/share/nativ64/dlss-nr/` (the only place for it with the
+AppImage, which is read-only). The runner loads only that known
 build (it checks the SHA-256) and refuses any other file. Turn on **Neural rendering** under
 Graphics > vkx, or load `vkx 1440p DLSS 5`. The Play page notes when Neural rendering is on
 and no file is found. The other DLSS features (SR, FG, ray reconstruction) use the feature
 libraries bundled in `lib/dlss/` (from the NVIDIA DLSS SDK), so they work out of the box under
 both vkx and larp — no drop-in and no system model folder needed.
 
-### Offline add-ons
-
-The edition's offline add-ons are on by default. On first start `run.sh` seeds
-`~/.config/nativ64-launcher/owned-addons.txt` with the edition's store IDs, and the offline
-store reports them owned; an existing file is never overwritten. To play without them, choose
-**Base game only** under **Settings > Advanced > Add-ons > Offline add-ons**. The switch shows
-only when the IDs file exists. Deleting the file alone does not turn the add-ons off, because
-`run.sh` seeds it again; use the setting.
-
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.5.1 in their titles. Load a hardware
+The launcher and the game window show version 1.5.2 in their titles. Load a hardware
 preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
@@ -148,8 +154,8 @@ It offers health, wanted level, weather, clock, money and vehicle controls.
 
 ## Requirements
 
-- For the release: glibc 2.44 or newer, so a rolling distribution. Building from source has
-  no such limit.
+- For the AppImage: nothing beyond the graphics driver and FUSE. For the tarball: glibc 2.44 or
+  newer, so a rolling distribution. Building from source has no such limit.
 - Your own copy of the title, unpacked: the folder that holds its `MicrosoftGame.config` and
   the executable that file names.
 - x86-64 Linux with a Wayland or Xorg session. systemd is used to cap a run's memory.
@@ -159,8 +165,8 @@ It offers health, wanted level, weather, clock, money and vehicle controls.
   ray tracing (DXR). For diagnostics only, `LARP_ALLOW_NO_RT=1` bypasses the DXR check.
   It does not bypass the mesh shader or barycentrics checks.
 - PipeWire or PulseAudio.
-- Python 3.11 or newer for the launcher, and PySide6 for its window. The command line works
-  without PySide6.
+- Tarball and source build only: Python 3.11 or newer for the launcher, and PySide6 for its
+  window. The command line works without PySide6.
   - Arch/CachyOS: `sudo pacman -S pyside6`
   - Fedora: `sudo dnf install python3-pyside6`
   - Debian/Ubuntu: `sudo apt install python3-pyside6.qtwidgets`
@@ -170,14 +176,23 @@ It offers health, wanted level, weather, clock, money and vehicle controls.
 
 ## Use the release
 
+The AppImage and the tarball hold the same port. The AppImage adds what the tarball leaves to
+your system: glibc 2.44, Python with PySide6 and the Qt libraries, and the Vulkan loader (some
+distributions ship one too old for the port's Vulkan 1.4 calls). Your graphics driver is still
+the system's. The AppImage mounts itself with FUSE when it starts. Without FUSE, start it with
+`--appimage-extract-and-run`, which unpacks it to a temporary folder first and is slower.
+
 A tarball built on the tested system needs glibc 2.44 or newer, so it runs only on rolling distributions
 such as Arch, CachyOS or openSUSE Tumbleweed. `ldd --version` shows your glibc. On anything
-older, build from source instead.
+older, use the AppImage or build from source.
 
 Follow the [quick start](#quick-start) to set up the launcher.
 
 Run everything from the unpacked folder. To update, unpack the new tarball next to the old
-one. Settings, caches and saves live in your home folder, so the new version keeps them.
+one, or download the new AppImage. Settings, caches and saves live in your home folder, so the
+new version keeps them. `--install-desktop-entry` adds the launcher to your desktop's menu;
+from the AppImage the entry starts the AppImage file, so after moving or replacing it, run
+`--install-desktop-entry` again from the new one.
 
 `--self-check` reads no game files. It checks that the binaries start, that every library
 they need is found, and that the Vulkan loader, a Vulkan driver, display libraries and the launcher
@@ -198,7 +213,7 @@ file by hand:
 game_dir = "/path/to/the/game"   # the folder with MicrosoftGame.config
 ```
 
-`run.sh` picks the first NVIDIA card and the first AMD card it finds by PCI vendor, and
+The launcher detects NVIDIA and AMD cards through Linux DRM. The command
 `./run.sh --self-check` names them. The launcher's "Graphics card" setting chooses between
 them. Leave `card_nvidia` and `card_amd` unset unless you have several cards from the
 same vendor. To pick a particular one, give part of its name in the same file:
@@ -404,17 +419,18 @@ game accepts input once they're ready. Later runs reuse the cached shaders and p
 
 ## Reporting a problem
 
-Play profiles leave diagnostics off and use `prefix-player`, a vkd3d-proton build without
-trace logging or assertions. For crash or freeze reports, load `NVIDIA diagnostics` or
-`AMD diagnostics` and try to reproduce the problem. These profiles use `prefix-diag2` and
-write larger logs. Send the run's `title.log` or use `./run.sh --zip-logs` to pack the logs
-without saves or screenshots. Load your play profile again afterwards.
+On **Play**, load `vkx diagnostics` for vkx, or `NVIDIA diagnostics` or `AMD diagnostics` for
+larp. Try to reproduce the problem. The vkx profile turns on GPU memory checking and full
+breadcrumbs, shows frame timing and writes thread stacks if the game stops responding. These
+checks slow the game down. The larp profiles use `prefix-diag2` for more detailed logs.
+
+Send the run's `title.log` or use `./run.sh --zip-logs` to pack the logs without saves or
+screenshots. Load your play profile again afterwards.
 
 ## Known issues
 
 - **vkx gives a black screen on NVIDIA RTX 30- and 40-series cards.** vkx has only been played
-  on the RTX 5090 (50-series). On a 30- or 40-series card, choose **larp** on Play (it is the
-  AMD default and the fallback) until this is fixed. See [Two engines](#two-engines).
+  on the RTX 5090 (50-series). On a 30- or 40-series card, keep **larp** selected on Play. See [Two engines](#two-engines).
 - FSR 4 (experimental) builds its fixed model pipelines during loading instead of on the
   first upscaled frame. Occasional hitches remain. Select FSR 3.1 to skip the sidecar.
 - The X11 backend has not had a game run on real Xorg. On a Wayland session, remove an
@@ -467,7 +483,7 @@ cd <its folder>
    at v310.9.16, and the FSR 3.1.6 sources from [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
    at v2.4.0. It checks both tag commits. DXC compiles the FSR shader permutations;
 8. builds the vkx renderer (`libvkx.a` from `vkx-native/` with clang, NGX from the DLSS SDK);
-9. builds `nativ64-run` with larp, vkx and the offline add-ons, and a second one with larp's
+9. builds `nativ64-run` with larp and vkx, and a second one with larp's
    diagnostics (`--no-diagnostics` skips it);
 10. builds the FSR 4 (experimental) sidecar with CMake and runs its CPU tests;
 11. stages everything with the launcher in `build/stage`, laid out as the release.
@@ -495,6 +511,13 @@ does not hold the pack. The DLSS 5 neural rendering DLL is never staged: it is a
 `./package.sh` makes the release tarball in `dist/` from `build/stage`. It bundles the
 libraries the binaries need that are not part of glibc, the graphics driver or the Vulkan
 loader, and it refuses to package a file that holds a path of the build machine.
+
+`./appimage.sh` then makes the AppImage in `dist/` from the tree `package.sh` left in
+`build/package`. It copies the build machine's glibc, Python with PySide6, the Qt libraries and
+plugins the launcher uses, and the Vulkan loader into the image. It needs `mksquashfs`
+(squashfs-tools) and Python with PySide6, and it downloads the AppImage runtime
+([type2-runtime](https://github.com/AppImage/type2-runtime)) at a pinned checksum, or takes it
+from `APPIMAGE_RUNTIME`.
 
 ## Repository layout
 

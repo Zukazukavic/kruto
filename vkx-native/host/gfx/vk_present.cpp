@@ -88,6 +88,8 @@ vk_detail::PresentPayload::~PresentPayload() {
     reserved_slots.clear();
     if (source_ref)
         source_ref->release();
+    if (interface_ref)
+        interface_ref->release();
 }
 
 void VkDeviceContext::init_present_ring_locked() {
@@ -129,6 +131,8 @@ void VkDeviceContext::release_ring_slots(std::span<const uint32_t> slots) noexce
 void VkDeviceContext::destroy_ring_slot(PresentRingSlot& slot) noexcept {
     if (slot.view != VK_NULL_HANDLE)
         vkDestroyImageView(device_, slot.view, nullptr);
+    if (slot.attachment_view != VK_NULL_HANDLE)
+        vkDestroyImageView(device_, slot.attachment_view, nullptr);
     if (slot.image != VK_NULL_HANDLE)
         vkDestroyImage(device_, slot.image, nullptr);
     if (slot.memory != VK_NULL_HANDLE)
@@ -204,6 +208,8 @@ bool VkDeviceContext::ensure_present_ring_image(uint32_t idx, uint32_t w, uint32
                     // reuse the handle and match a stale entry in PerfHudDraw::views_.
                     if (old_slot.view != VK_NULL_HANDLE)
                         vkDestroyImageView(ctx->device_, old_slot.view, nullptr);
+                    if (old_slot.attachment_view != VK_NULL_HANDLE)
+                        vkDestroyImageView(ctx->device_, old_slot.attachment_view, nullptr);
                     if (old_slot.memory != VK_NULL_HANDLE)
                         ctx->gpu_memory_.card().free(old_slot.memory);
                     if (old_slot.image != VK_NULL_HANDLE) {
@@ -384,6 +390,10 @@ int32_t VkDeviceContext::enqueue_present(const PresentRequest& req, std::functio
         payload->req = req;
         src->retain();
         payload->source_ref = src;
+        if (req.interface_plane) {
+            req.interface_plane->retain();
+            payload->interface_ref = req.interface_plane;
+        }
         payload->frame = cur_frame;
         payload->busy_base = profile_.busy_base;
         payload->last_exec_ticket = profile_.last_execute_ticket.load(std::memory_order_acquire);

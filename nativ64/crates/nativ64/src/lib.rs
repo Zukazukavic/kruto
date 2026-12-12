@@ -65,6 +65,7 @@ pub mod process;
 mod pulse;
 mod scanf;
 pub mod seh;
+pub mod sha256;
 pub mod shape_xma;
 mod slots;
 pub mod vcruntime140;
@@ -138,4 +139,34 @@ pub static TABLES: &[&[Export]] = &[
 /// Every registered export (each function appears once per module name it is known under).
 pub fn exports() -> impl Iterator<Item = &'static Export> {
     TABLES.iter().flat_map(|t| t.iter())
+}
+
+/// This program's path. The AppImage starts nativ64-run through its own glibc loader, so
+/// `/proc/self/exe` (`std::env::current_exe`) names the loader there; its start script sets
+/// `NATIV64_SELF_EXE` to the runner's place in the release. An absolute `NATIV64_SELF_EXE` wins.
+pub fn self_exe() -> Option<std::path::PathBuf> {
+    self_exe_with(std::env::var_os("NATIV64_SELF_EXE"))
+}
+
+fn self_exe_with(var: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    match var.map(std::path::PathBuf::from) {
+        Some(p) if p.is_absolute() => Some(p),
+        _ => std::env::current_exe().ok(),
+    }
+}
+
+#[cfg(test)]
+mod self_exe_tests {
+    use super::self_exe_with;
+    use std::path::Path;
+
+    #[test]
+    fn an_absolute_setting_names_the_runner_and_anything_else_is_ignored() {
+        let own = std::env::current_exe().ok();
+        let set = self_exe_with(Some("/opt/x/nativ64-run".into()));
+        assert_eq!(set.as_deref(), Some(Path::new("/opt/x/nativ64-run")));
+        assert_eq!(self_exe_with(Some("relative/nativ64-run".into())), own);
+        assert_eq!(self_exe_with(Some("".into())), own);
+        assert_eq!(self_exe_with(None), own);
+    }
 }

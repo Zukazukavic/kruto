@@ -43,7 +43,7 @@
 //! `LARP_FRAME_GENERATOR` (larp's MVFG; vkx's frame generation is DLSS's). The launcher has no
 //! Reflex setting: vkx's default (on) stays.
 
-use crate::device::{Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud};
+use crate::device::{BREADCRUMB_MODES, Dlss, HDR_MODES, HUD_CORNERS, HUD_LEVELS, Hud};
 use crate::patches::Switches;
 use std::ffi::{CString, c_char};
 
@@ -63,8 +63,12 @@ pub struct Settings {
     pub rr_pretransp: bool,
     pub display: Option<(u32, u32)>,
     pub ultrawide: bool,
+    /// Keep the interface in the display buffer instead of requesting a separate plane.
+    pub interface_plane_off: bool,
     pub graphics_preset: Option<String>,
     pub checking: bool,
+    /// GPU hang trace detail, in [`BREADCRUMB_MODES`] order.
+    pub breadcrumbs: u32,
     /// F7 takes two frames' passes into a capture folder, the draws under the screen's centre one
     /// by one (`NATIV64_VKX_CAPTURE`, vkx.h 0.26).
     pub capture: bool,
@@ -358,6 +362,8 @@ pub fn from_env_at(
     s.hud.level = pick("NATIV64_VKX_HUD", &HUD_LEVELS, &mut s.notes);
     s.hud.corner = pick("NATIV64_VKX_HUD_CORNER", &HUD_CORNERS, &mut s.notes);
     s.hud.compile_notice = get("NATIV64_VKX_BUILD_NOTICE").as_deref().map(str::trim) != Some("off");
+    s.breadcrumbs = pick("NATIV64_VKX_BREADCRUMBS", &BREADCRUMB_MODES, &mut s.notes);
+    s.interface_plane_off = pick("NATIV64_VKX_INTERFACE_PLANE", &["on", "off"], &mut s.notes) == 1;
     s.hdr = pick("NATIV64_VKX_HDR", &HDR_MODES, &mut s.notes);
     s
 }
@@ -383,10 +389,23 @@ fn pipeline_cache_dir(get: &impl Fn(&str) -> Option<String>) -> Option<std::path
 }
 
 impl Settings {
+    /// Settings shared by the play and shader-prepare devices. In particular, checking changes
+    /// the translator's sampler instrumentation, which is part of the pipeline cache key.
+    pub fn device_base(&self) -> crate::device::Config {
+        crate::device::Config {
+            device_name: self.device_name.clone(),
+            shader_overrides: self.shader_overrides.clone(),
+            checking: self.checking,
+            breadcrumbs: self.breadcrumbs,
+            ..Default::default()
+        }
+    }
+
     /// The observation rules' switches: their host's defaults, with the launcher's settings on top.
     pub fn switches(&self) -> Switches {
         let mut sw = Switches::default();
         sw.checking = i32::from(self.checking);
+        sw.interface_plane = i32::from(!self.interface_plane_off);
         sw.dlss_sr = i32::from(self.dlss.sr != 0);
         sw.dlss_rr_capture = i32::from(self.dlss.rr);
         sw.dlss_rr_pretransp_capture = i32::from(self.rr_pretransp);
@@ -484,6 +503,7 @@ impl Settings {
                     .as_ref()
                     .map_or(String::new(), |p| format!(" nr_dll {}", p.display()))
             ),
+            format!("GPU breadcrumbs {}", BREADCRUMB_MODES[self.breadcrumbs as usize]),
             format!(
                 "rules: display {} ultrawide {} preset {} checking {} reflex {} viewport {} dlss_sr {} rr_capture {} hudless {} pretransp {}",
                 self.display
@@ -874,6 +894,36 @@ mod tests {
         let s = env(&[("NATIV64_VKX_CAPTURE", "on"), ("LARP_RESOLUTION", "3440x1440")]);
         assert!(s.capture);
         assert_eq!(s.capture_watch().as_deref(), Some("3440x1440:1720,720:4"));
+    }
+
+    #[test]
+    fn interface_plane_defaults_on_and_off_preserves_native_display() {
+        let var = "NATIV64_VKX_INTERFACE_PLANE";
+        assert_eq!(env(&[]).switches().interface_plane, 1);
+        for (value, wanted) in [("on", 1), ("off", 0)] {
+            let sw = env(&[(var, value), ("LARP_RESOLUTION", "5120x1440")]).switches();
+            assert_eq!(sw.interface_plane, wanted);
+            assert_eq!((sw.display_width, sw.display_height, sw.ultrawide), (5120, 1440, 1));
+        }
+        let s = env(&[(var, "maybe")]);
+        assert_eq!(s.switches().interface_plane, 1);
+        assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_INTERFACE_PLANE=maybe")));
+    }
+
+    #[test]
+    fn breadcrumbs_use_only_the_launcher_setting() {
+        let var = "NATIV64_VKX_BREADCRUMBS";
+        let base = env(&[("GFX_BREADCRUMBS", "full")]).device_base();
+        assert_eq!((base.breadcrumbs, base.checking, base.read_env), (0, false, false));
+        for (value, mode) in [("list", 0), ("off", 1), ("full", 2)] {
+            let s = env(&[(var, value), ("NATIV64_VKX_CHECKING", "on")]);
+            let base = s.device_base();
+            assert_eq!((base.breadcrumbs, base.checking, base.read_env), (mode, true, false));
+            assert!(s.lines().contains(&format!("GPU breadcrumbs {value}")));
+        }
+        let s = env(&[(var, "maybe")]);
+        assert_eq!(s.breadcrumbs, 0);
+        assert!(s.notes.iter().any(|n| n.contains("NATIV64_VKX_BREADCRUMBS=maybe")));
     }
 
     #[test]

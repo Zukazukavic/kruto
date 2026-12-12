@@ -796,6 +796,12 @@ static_assert(offsetof(D3D12XboxPresentPlaneParams, src_rect) == 0x18);
 static_assert(offsetof(D3D12XboxPresentPlaneParams, dst_rect) == 0x20);
 static_assert(offsetof(D3D12XboxPresentPlaneParams, color_space) == 0x28);
 
+// SDR gives the picture first. Only swap when the second plane alone carries HDR10.
+inline constexpr uint32_t kPresentHdr10 = 0xc;
+inline uint32_t present_picture_plane(uint32_t count, const D3D12XboxPresentPlaneParams* planes) noexcept {
+    return count == 2 && planes[0].color_space != kPresentHdr10 && planes[1].color_space == kPresentHdr10 ? 1u : 0u;
+}
+
 struct D3D12XboxPresentParams {
     uint32_t reserved[6]; // +0x00..0x17
     uint32_t flags;       // +0x18: 1 when record+0x3e == 0

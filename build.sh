@@ -384,7 +384,9 @@ dxc() {
 # can point inside a checkout (LARP_FSR_SDK normally ends in Kits/FidelityFX).
 sdk_files() {
     local dest=$1 local_src=$2 url=$3 tag=$4 rev=$5; shift 5
-    [[ -f $dest/.revision && $(<"$dest/.revision") == "$rev" ]] && return
+    if [[ -f $dest/.revision && $(<"$dest/.revision") == "$rev" ]]; then
+        [[ $dest != "$BUILD/dlss" || -d $dest/lib/Linux_x86_64/rel ]] && return 0
+    fi
     local work repo
     work=$(mktemp -d "$BUILD/sdk.XXXXXX")
     if [[ -n $local_src ]]; then
@@ -519,7 +521,7 @@ larp() {
     cargo_config "$config" larp_linux_d3d12 "$RPATH_VKD3D"
     for tree in larp larp-diag; do
         [[ $tree == larp-diag && $WITH_DIAG == 0 ]] && continue
-        features=larp,vkx,owner-durables
+        features=larp,vkx
         [[ $tree == larp-diag ]] && features=larp-diagnostics
         say "nativ64-run ($features): cargo build -j $JOBS"
         (cd "$ROOT/nativ64" && cargo --config "$config" build --locked --release -j "$JOBS" \
@@ -556,8 +558,7 @@ stage_rest() {
     rm -rf "$n/launcher"
     mv "$n/launcher.new" "$n/launcher"
     install -m 755 "$ROOT/packaging/run.sh" "$STAGE/run.sh"
-    # The overlay supplies it; a pre-add-ons checkout staged for comparison has none.
-    cp "$ROOT/owned-addons.txt" "$STAGE/owned-addons.txt" 2>/dev/null || true
+    rm -f "${STAGE:?}/owned-addons.txt"
     install -m 755 "$ROOT/scripts/run-title.sh" "$STAGE/scripts/run-title.sh"
     cp "$ROOT/packaging/README.md" "$STAGE/README.md"
     cp "$ROOT/README.md" "$STAGE/GUIDE.md"

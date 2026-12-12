@@ -763,6 +763,15 @@ bool VkDeviceContext::create_swapchain(uint32_t w, uint32_t h) {
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys_, surface_, &nfmt, fmts.data());
     const bool surf_hdr10 = present_->swapchain_colorspace_ext && surface_has_hdr10_st2084(fmts);
     present_->surface_supports_hdr10.store(surf_hdr10, std::memory_order_release);
+    if (present_->surface_hdr10_said != int(surf_hdr10)) {
+        // hdr10 reports whether the surface offers HDR10 ST2084, not whether the swapchain uses it.
+        present_->surface_hdr10_said = int(surf_hdr10);
+        static constexpr const char* kHdrModes[] = {"auto", "on", "off"};
+        DIAG(gpu_present_info, "what=surface driver=%s hdr10=%d colour_space_ext=%d hdr_mode=%s screen_hdr=%d",
+             window_state_.video_driver.c_str(), int(surf_hdr10), int(present_->swapchain_colorspace_ext),
+             kHdrModes[std::min<size_t>(size_t(config_.display.hdr_mode), 2)],
+             int(present_->display_hdr_enabled.load(std::memory_order_acquire)));
+    }
     const DisplayHdrState hdr_st = display_hdr_state();
     // Keep HDR10_ST2084 when the game is presenting PQ and the surface still supports it (even if the monitor left
     // HDR mid-run, so Wayland wp_color_management_v1 can tone-map PQ -> SDR instead of treating PQ bytes as sRGB).

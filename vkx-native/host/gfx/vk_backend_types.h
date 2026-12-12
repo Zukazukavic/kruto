@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <span>
+#include <string>
 
 #include "diag/frame_spec.h"
 #include "gfx/perf_hud_draw.h"
@@ -300,6 +301,7 @@ struct DeviceProcs {
 struct WindowState {
     bool sdl_initialized = false;
     SDL_Window* window = nullptr;
+    std::string video_driver = "none";
     VkExtent2D native_display_mismatch_reported{};
     bool hdr_pq_to_sdr_active = false;
     float last_hdr_max_nits = 1000.0f;

@@ -284,6 +284,12 @@ extern "C" __attribute__((ms_abi)) void fake_sf_get_display_rect(void*, int32_t*
     *b = g_sf_rect[3];
 }
 
+extern "C" __attribute__((ms_abi)) uint32_t fake_sf_switch_table(void* self) {
+    auto* di = static_cast<FakeDisplayInfo*>(self);
+    di->vtbl = g_di_vtable;
+    return di->h;
+}
+
 void test_scaleform_init_viewport() {
     using namespace host::app;
     FakeDisplayInfo di{g_di_vtable, 3440u, 1440u, 0, 0};
@@ -341,7 +347,41 @@ void test_scaleform_init_viewport() {
     const bool ok16_9 =
         approx(read_f(desc, 0x00), 0.0f) && approx(read_f(desc, 0x10), 1920.0f) && approx(read_f(desc, 0x18), 1920.0f);
 
-    host::test::report("ultrawide_scaleform_init_viewport", uw_ok && fallback_ok && ok16_9);
+    // 4. The interface plane on a 3440x1440 display: the service is its 3840x2160 buffer, which is the buffer.
+    ultrawide_layout_configure(3440u, 1440u, true);
+    di.w = 3840u;
+    di.h = 2160u;
+    g_sf_rect[0] = 0;
+    g_sf_rect[1] = 0;
+    g_sf_rect[2] = 3840;
+    g_sf_rect[3] = 2160;
+    ultrawide_scaleform_init_viewport(desc.data(), 4u);
+    const bool plane_ok = approx(read_f(desc, 0x00), 0.0f) && approx(read_f(desc, 0x04), 0.0f) &&
+                          approx(read_f(desc, 0x10), 3840.0f) && approx(read_f(desc, 0x14), 2160.0f) &&
+                          approx(read_f(desc, 0x18), 3840.0f) && approx(read_f(desc, 0x1c), 2160.0f);
+
+    host::test::report("ultrawide_scaleform_init_viewport", uw_ok && fallback_ok && ok16_9 && plane_ok);
+
+    ultrawide_layout_configure(5120u, 1440u, true);
+    ultrawide_scaleform_init_viewport(desc.data(), 5u);
+    host::test::report("scaleform_5120_plane", approx(read_f(desc, 0), 0.0f) && approx(read_f(desc, 0x10), 3840.0f) &&
+                       approx(read_f(desc, 0x14), 2160.0f) && approx(read_f(desc, 0x18), 3840.0f));
+    // The previous display-sized behaviour does not depend on the render service dimensions.
+    ultrawide_layout_configure(5120u, 1440u, false);
+    g_sf_rect[0] = 1280;
+    g_sf_rect[2] = 3840;
+    g_sf_rect[3] = 1440;
+    ultrawide_scaleform_init_viewport(desc.data(), 6u);
+    host::test::report("scaleform_5120_in_picture", approx(read_f(desc, 0), 1280.0f) &&
+                       approx(read_f(desc, 0x10), 5120.0f) && approx(read_f(desc, 0x18), 2560.0f));
+    // Height installs the real table; the stale width slot would return height.
+    void* initial[6] = {nullptr, nullptr, nullptr, nullptr, reinterpret_cast<void*>(&fake_di_get_h),
+                        reinterpret_cast<void*>(&fake_sf_switch_table)};
+    di = {initial, 5120u, 1440u};
+    ultrawide_layout_configure(5120u, 1440u, true);
+    ultrawide_scaleform_init_viewport(desc.data(), 7u);
+    host::test::report("scaleform_reload_vtable", di.vtbl == g_di_vtable && approx(read_f(desc, 0), 1280.0f) &&
+                       approx(read_f(desc, 0x10), 5120.0f));
 }
 
 // ------------------------------------------------------------------ 5. Scaleform apply viewport & scale mode

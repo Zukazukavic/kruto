@@ -4,7 +4,7 @@
 //! Any other file is refused with a log line naming its hash. The import check stays: an import
 //! that neither vkx's thunks nor nativ64 provide refuses the load too.
 //!
-//! The hash comes from the host OpenSSL (`SHA256` of libcrypto), as larp's source check does.
+//! The hash is `nativ64::sha256`, the one larp's source check uses.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,15 +57,7 @@ pub fn allow_for_tests(hash: [u8; 32]) {
 
 /// SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    #[link(name = "crypto")]
-    unsafe extern "C" {
-        fn SHA256(input: *const u8, len: usize, out: *mut u8) -> *mut u8;
-    }
-    let mut digest = [0; 32];
-    // SAFETY: OpenSSL reads `len` bytes and writes 32.
-    let out = unsafe { SHA256(bytes.as_ptr(), bytes.len(), digest.as_mut_ptr()) };
-    assert!(!out.is_null(), "libcrypto SHA256 failed");
-    digest
+    nativ64::sha256::sha256(bytes)
 }
 
 pub fn hex(h: &[u8; 32]) -> String {

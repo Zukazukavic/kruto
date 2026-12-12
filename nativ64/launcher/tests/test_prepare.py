@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -168,6 +169,21 @@ class Stamp(TempHome):
         self.assertEqual(prep.shader_state(binary, dict(stamp, binary_size="1")), "earlier-build")
         self.assertEqual(prep.shader_state(binary, dict(stamp, host="AMD"), "NVIDIA"), "other-card")
         self.assertEqual(prep.shader_state(binary, stamp, "NVIDIA", "AMD"), "other-card")
+
+    def test_an_appimage_runner_is_the_same_in_every_mount(self):
+        """The AppImage mounts at a new /tmp/.mount_* folder each start; a stamp of the same
+        runner in an earlier mount still counts, a runner elsewhere does not."""
+        same = prep.same_binary
+        now = Path("/tmp/.mount_nativ6Ab12Cd/app/nativ64/target/larp/release/nativ64-run")
+        before = "/tmp/.mount_nativ6Zz99Yy/app/nativ64/target/larp/release/nativ64-run"
+        self.assertTrue(same(str(now), now, ""))
+        self.assertTrue(same(before, now, "/tmp/.mount_nativ6Ab12Cd"))
+        self.assertFalse(same(before, now, ""), "not in an AppImage: the path must match")
+        self.assertFalse(same("/opt/release/app/nativ64/target/larp/release/nativ64-run", now,
+                              "/tmp/.mount_nativ6Ab12Cd"), "the same tail outside a mount")
+        self.assertFalse(same(before.replace("/larp/", "/larp-diag/"), now, "/tmp/.mount_nativ6Ab12Cd"))
+        self.assertFalse(same(None, now, "/tmp/.mount_nativ6Ab12Cd"))
+        self.assertFalse(same(before, Path("/elsewhere/nativ64-run"), "/tmp/.mount_nativ6Ab12Cd"))
 
     def test_the_hint_follows_the_binary(self):
         b = self.root / "nativ64-run"

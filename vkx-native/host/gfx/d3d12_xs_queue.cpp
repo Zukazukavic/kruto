@@ -192,26 +192,42 @@ GFX_MS_ABI int32_t queue_present_x(XsCommandQueue* self, uint32_t count, const D
         }
         return kS_OK;
     }
-    if (count > 1)
-        stopf(CALLER,
-              "PresentX with %u planes: composing a second plane (0x142484707..0x14248475d) is not "
-              "implemented",
-              count);
-    const auto& p = planes[0];
-    if (p.resource_count != 1 || !p.pp_resources || !p.pp_resources[0])
-        stopf(CALLER, "PresentX plane with %u resources", p.resource_count);
-    XsResource* r = as_resource(p.pp_resources[0]);
-    Image* img = r && r->kind == ResourceKind::Texture ? ensure_placed_image(r, CALLER) : nullptr;
-    if (!img)
-        stopf(CALLER, "PresentX of a buffer");
+    // One plane, or two: the picture and the interface, which the title draws into a 3840x2160 buffer of its own
+    // where its video settings ask for that (preset_overrides.h interface_plane_wanted). The picture is the first,
+    // except under HDR, where the title gives the interface first (sRGB) and the picture second (HDR10).
+    if (count > 2)
+        stopf(CALLER, "PresentX with %u planes (one or two are read)", count);
+    const uint64_t caller = CALLER;
+    auto plane_image = [&](const D3D12XboxPresentPlaneParams& p) {
+        if (p.resource_count != 1 || !p.pp_resources || !p.pp_resources[0])
+            stopf(caller, "PresentX plane with %u resources", p.resource_count);
+        XsResource* r = as_resource(p.pp_resources[0]);
+        Image* img = r && r->kind == ResourceKind::Texture ? ensure_placed_image(r, caller) : nullptr;
+        if (!img)
+            stopf(caller, "PresentX of a buffer");
+        if (__builtin_expect(placed_census_enabled(), 0))
+            ctx.placed_census().on_exposure(*img, kCensusExpResCopyRead, 0u, 0u);
+        return img;
+    };
+    const uint32_t base = present_picture_plane(count, planes);
+    const auto& p = planes[base];
+    Image* img = plane_image(p);
     PresentRequest req;
     req.source = img;
     req.color_space = p.color_space;
-    if (__builtin_expect(placed_census_enabled(), 0))
-        ctx.placed_census().on_exposure(*img, kCensusExpResCopyRead, 0u, 0u);
     req.src_rect = p.src_rect ? *p.src_rect : D3D12Rect{0, 0, int32_t(img->width), int32_t(img->height)};
     if (p.dst_rect)
         std::memcpy(req.dst_rect, p.dst_rect, sizeof req.dst_rect);
+    if (count == 2) {
+        const auto& ip = planes[1u - base];
+        Image* ui = plane_image(ip);
+        req.interface_plane = ui;
+        req.interface_color_space = ip.color_space;
+        req.interface_src_rect =
+            ip.src_rect ? *ip.src_rect : D3D12Rect{0, 0, int32_t(ui->width), int32_t(ui->height)};
+        if (ip.dst_rect)
+            std::memcpy(req.interface_dst_rect, ip.dst_rect, sizeof req.interface_dst_rect);
+    }
     const uint64_t t_pres0 = track ? xs_mono_ns() : 0;
     const uint64_t ensure_ns = track ? (t_pres0 - t0) : 0;
     FramePacingPolicy* pacing = self->dev->pacing;

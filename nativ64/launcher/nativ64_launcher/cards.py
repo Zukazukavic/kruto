@@ -83,13 +83,20 @@ class DetectedCards:
                 names[vendor] = best[0].model
         return names
 
+    def geforce_rtx_50(self, name: str) -> bool:
+        """Only default to vkx if the selected filter identifies 50-series GeForce cards."""
+        matches = [d for d in self.devices if d.vendor == "nvidia" and
+                   (name == LABELS["nvidia"] or name.casefold() in f"nvidia {d.model}".casefold())]
+        return bool(matches) and all(re.search(r"\bGeForce\s+RTX\s+50[0-9]{2}\b", d.model, re.I)
+                                     for d in matches)
+
     def amd_addresses(self, name: str) -> list[str]:
         matches = [d for d in self.devices if d.vendor == "amd" and d.render
                    and (name == LABELS["amd"] or name in d.pci_name)]
         return [d.address for d in _preferred(matches)]
 
 
-def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
+def detect_cards(drm: Path, ids_file: Path, *, nvidia_gpus: Path | None = None) -> DetectedCards:
     """One snapshot for the vendor default, Vulkan name filters and AMD PCI selection."""
     try:
         nodes = sorted(drm.iterdir(), key=lambda p: (not p.name.startswith("renderD"), p.name))
@@ -113,6 +120,16 @@ def detect_cards(drm: Path, ids_file: Path) -> DetectedCards:
         brand, description = _pci_names(ids, vid, _number(dev / "device"))
         match = re.search(r"\[([^]]+)\]", description)
         model = match[1].partition("/")[0].strip() if match else ""
+        # A distribution's pci.ids may predate the card. Match the driver's name by PCI address.
+        if vendor == "nvidia" and nvidia_gpus is not None:
+            try:
+                info = (nvidia_gpus / dev.name / "information").read_text(errors="replace")
+            except OSError:
+                info = ""
+            for line in info.splitlines():
+                if line.startswith("Model:"):
+                    model = line.partition(":")[2].strip().removeprefix("NVIDIA ") or model
+                    break
         # Use the PCI device's APU designation, not boot_vga (the firmware's display
         # choice) or a VRAM cutoff (APUs can reserve several GiB of system memory).
         integrated = False

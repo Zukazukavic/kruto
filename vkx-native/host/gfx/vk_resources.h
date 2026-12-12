@@ -457,6 +457,9 @@ template <typename Fn> inline void RtPoolBacking::for_each_overlapping_member(co
     for_each_overlapping_range_member(target->memory_offset, target->memory_bytes, false, target, std::forward<Fn>(fn));
 }
 
+// The UNORM sibling of an sRGB colour target (for UAVs or reading encoded values), otherwise unchanged.
+VkFormat unorm_view_format(VkFormat format);
+
 struct ViewKey {
     VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
     VkFormat format = VK_FORMAT_UNDEFINED;

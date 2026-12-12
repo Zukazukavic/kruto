@@ -76,3 +76,12 @@ under the NVIDIA RTX SDKs licence above.
 
 No game files, console system files or anything extracted from them are part of this
 repository or of the release.
+
+## The AppImage's system components
+
+The AppImage holds the tarball's files plus components from Arch Linux packages that a tarball
+leaves to the system: glibc (LGPL-2.1-or-later), Python (PSF-2.0), Qt 6 and PySide6
+(LGPL-3.0-only), the Khronos Vulkan loader (Apache-2.0), SDL3 (Zlib), ICU, HarfBuzz, FreeType,
+fontconfig, GLib, libxcb, Wayland, xkbcommon, OpenSSL and the other libraries they load. The
+image keeps each package's licence files in its `licenses/` folder; `--appimage-extract` unpacks
+them. Their source code is Arch Linux's, at the versions BUILD-INFO inside the image lists.

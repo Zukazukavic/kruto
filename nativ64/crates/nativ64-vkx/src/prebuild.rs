@@ -221,10 +221,8 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
         window: device::Window::Headless,
         title: "nativ64 prepare".into(),
         pipeline_cache: Some(cache),
-        shader_overrides: settings.shader_overrides.clone(),
-        device_name: settings.device_name.clone(),
         prebuild: true,
-        ..Default::default()
+        ..settings.device_base()
     };
     if let Err(e) = device::start(&config) {
         say(&format!("prepare: refused {e}"));
@@ -280,7 +278,7 @@ pub fn run(args: &[String], settings: &crate::settings::Settings) -> u8 {
     if code == FAILED {
         say(&format!("prepare: failed pipeline {}", s.why()));
     }
-    let binary = std::env::current_exe().unwrap_or_default();
+    let binary = nativ64::self_exe().unwrap_or_default();
     let stamp = stamp_file(&dir);
     if let Err(e) = std::fs::write(&stamp, stamp_text(&binary, &host, word, &s)) {
         say(&format!("prepare: note the stamp {} was not written: {e}", stamp.display()));

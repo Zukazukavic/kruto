@@ -80,6 +80,8 @@ pub struct Switches {
     pub fov_scale_pct: i32,
     /// Per-setting overrides on top of the preset, `key=value` joined by `,` (null: none).
     pub preset_fields: *const c_char,
+    /// vkx.h 0.28: request a separate 4K interface plane at other native display sizes.
+    pub interface_plane: i32,
 }
 
 // SAFETY: `graphics_preset` points at a 'static string or is null; the rest are plain values.
@@ -111,6 +113,7 @@ impl Default for Switches {
             fov_deg: 0,
             fov_scale_pct: 100,
             preset_fields: std::ptr::null(),
+            interface_plane: 0,
         };
         // SAFETY: `s` is a `VkxHookSwitches` with its size set.
         unsafe { vkx_hooks_default_switches(&mut s) };
