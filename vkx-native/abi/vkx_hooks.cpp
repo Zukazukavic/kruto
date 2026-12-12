@@ -1535,9 +1535,9 @@ extern "C" int32_t vkx_hooks_wire_sink(void) {
             dev_heap < gm.card().properties().memoryHeapCount ? gm.card().properties().memoryHeaps[dev_heap].size : 0;
         const uint64_t boot_budget = gm.card().device_heap().budget;
         const bool enable_live = live && host::gfx::memory::game_budgets_has_used_ptr();
-        const auto cb = enable_live ? host::gfx::memory::boot_budgets_for_card(total_vram, boot_budget,
-                                                                               host::mem::stats().title_budget_bytes)
-                                    : host::gfx::memory::static_budgets_for_card(boot_budget, 0);
+        const uint64_t title_budget = host::mem::stats().title_budget_bytes;
+        const auto cb = enable_live ? host::gfx::memory::boot_budgets_for_card(total_vram, boot_budget, title_budget)
+                                    : host::gfx::memory::static_budgets_for_card(boot_budget, 0, title_budget);
         host::gfx::memory::set_game_budgets(cb.budgets);
         if (!enable_live)
             gm.set_sized_for_budget(boot_budget);

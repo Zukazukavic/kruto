@@ -273,18 +273,15 @@ struct CardBudgets {
 // loading: its movie thread requests a frame plane from the same pool (0x143a15850 polls 0x144e7ac10 until the
 // streamer places it) while the loading screen waits for the movie, and a pool full of world data never makes room
 // (windowed runs at a ~1.6 GiB derived pool stalled 2 in 8; at the floor 0 in 8). A card short of the floor pages.
-// derived_pool keeps the unfloored figure for the report.
+// Both static and live pools leave 7 GiB of XMem for other allocations, subject to the Series S floor.
+// At or below 11 GiB of XMem both use that floor. Static derived_pool reports the raw VRAM calculation.
 inline constexpr uint64_t kFixedCardBytes = 7168ull << 20, kCardMarginBytes = 1024ull << 20;
-CardBudgets static_budgets_for_card(uint64_t budget_bytes, uint64_t extra_fixed_bytes = 0) noexcept;
+CardBudgets static_budgets_for_card(uint64_t budget_bytes, uint64_t extra_fixed_bytes,
+                                    uint64_t title_budget_bytes) noexcept;
 
-// Boot-time streaming page-pool sizing for a PC discrete GPU under live DynamicBudgetController (unconditionally on
-// when all four memory.budgets* patches and mem_page_pool_used bind; 0 VRAM consumed at boot, and
-// DynamicBudgetController steers the active working set once streaming starts):
-//   - >= 20 GiB VRAM: min(10 GiB, total_vram * 5 / 8), capped by <= 12 GiB (2x VA headroom in 24 GiB arena) and
-//                     title_budget_bytes - 7 GiB when title_budget_bytes > 11 GiB
-//   - >= 10 GiB VRAM (incl. 16 GiB RTX 5080): Series X page pool (6,236 MiB)
-//   - <  10 GiB VRAM: Series S page pool (3,977 MiB)
-// All four category budgets are derived via scale_category_budgets(boot_page_pool).
+// With live control, VRAM sets the initial ceiling: 10 GiB on cards with >= 20 GiB, the Series X pool
+// on cards with >= 10 GiB, otherwise the Series S pool. Scale all four categories from the XMem-limited
+// pool. DynamicBudgetController can shrink the working set but cannot exceed that boot allocation.
 CardBudgets boot_budgets_for_card(uint64_t total_vram_bytes, uint64_t boot_budget_bytes,
                                   uint64_t title_budget_bytes = 0x360000000ull) noexcept;
 

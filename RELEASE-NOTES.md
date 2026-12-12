@@ -1,5 +1,19 @@
 # Release notes
 
+## 1.5.4
+
+- Fixed a vkx startup allocation failure reported in #9 on an RTX 5070 Ti with 16 GB of system
+  RAM. vkx now sizes the streaming pool to fit the game's memory budget, even when the graphics
+  card has room for a larger pool. No settings change is needed.
+- The allocation that failed in #9 now passes in a test using the reported memory limits. We
+  still recommend 32 GB of system RAM for gameplay.
+- Fixed **Prepare** on NVIDIA laptops where **Play** found the GPU but larp could not match its
+  name in the PCI database. If you added `NATIV64_GPU="RTX 4070"` to **Extra variables** for
+  this problem, you can remove it.
+
+The reporter for #4 confirmed that 1.5.3 restored the full Settings menu on an RTX 5080.
+The RTX 30- and 40-series black screen in #6 is separate. Use **larp** if you encounter it.
+
 ## 1.5.3
 
 - Both engines can show PlayStation button prompts. Under **Settings > Controls**, you can also

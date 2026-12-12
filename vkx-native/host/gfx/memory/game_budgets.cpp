@@ -19,6 +19,15 @@ constexpr uint64_t align_down_64k(uint64_t v) noexcept {
     return v & ~(kPageBytes - 1);
 }
 
+// The whole physical pool counts against XMem before live VRAM feedback starts. Leave 7 GiB
+// for other title allocations on every card, but never shrink below the loading-safe minimum.
+constexpr uint64_t fit_boot_pool(uint64_t pool, uint64_t title_budget_bytes) noexcept {
+    constexpr uint64_t reserve = 7ull << 30;
+    if (title_budget_bytes <= (11ull << 30))
+        return kSeriesSBudgets.page_pool;
+    return std::max(kSeriesSBudgets.page_pool, align_down_64k(std::min(pool, title_budget_bytes - reserve)));
+}
+
 // The function's stores, in its order (offsets from its start, read at 0x1424796ed..0x142479746): each is
 // REX, 89 (register) or C7 (imm32), a rip-relative ModRM, then the displacement.
 enum Store : int {
@@ -248,7 +257,8 @@ GameBudgets scale_category_budgets(uint64_t page_pool, uint64_t floor_squeeze_tr
     return out;
 }
 
-CardBudgets static_budgets_for_card(uint64_t budget_bytes, uint64_t extra_fixed_bytes) noexcept {
+CardBudgets static_budgets_for_card(uint64_t budget_bytes, uint64_t extra_fixed_bytes,
+                                    uint64_t title_budget_bytes) noexcept {
     constexpr uint64_t fixed = kFixedCardBytes + kCardMarginBytes;
     constexpr uint64_t page = kPageBytes;
     const uint64_t available = budget_bytes - std::min(budget_bytes, fixed);
@@ -257,34 +267,19 @@ CardBudgets static_budgets_for_card(uint64_t budget_bytes, uint64_t extra_fixed_
     // In static card mode only the page pool changes (category budgets stay at Series S, matching ab02a7a5).
     const uint64_t pool = left / (page / 8 * 9) * page;
     GameBudgets budgets = kSeriesSBudgets;
-    budgets.page_pool = std::clamp(pool, kSeriesSBudgets.page_pool, kSeriesXBudgets.page_pool);
-    return {budgets, 0, budget_bytes, pool, pool > kSeriesSBudgets.page_pool};
+    budgets.page_pool = fit_boot_pool(std::min(pool, kSeriesXBudgets.page_pool), title_budget_bytes);
+    return {budgets, 0, budget_bytes, pool, budgets.page_pool > kSeriesSBudgets.page_pool};
 }
 
 CardBudgets boot_budgets_for_card(uint64_t total_vram_bytes, uint64_t boot_budget_bytes,
                                   uint64_t title_budget_bytes) noexcept {
-    constexpr uint64_t k10GiB = 10ull << 30;
-    constexpr uint64_t k11GiB = 11ull << 30;
-    constexpr uint64_t k12GiB = 12ull << 30;
-    constexpr uint64_t k20GiB = 20ull << 30;
-    constexpr uint64_t k7GiB = 7ull << 30;
-
     const uint64_t vram = total_vram_bytes ? total_vram_bytes : boot_budget_bytes;
-    uint64_t boot_pool = kSeriesSBudgets.page_pool;
-    if (vram >= k20GiB) {
-        boot_pool = std::min<uint64_t>(k10GiB, static_cast<uint64_t>((__uint128_t(vram) * 5) / 8));
-        boot_pool = std::min<uint64_t>(boot_pool, k12GiB);
-        if (title_budget_bytes > k11GiB) {
-            boot_pool = std::min<uint64_t>(boot_pool, title_budget_bytes - k7GiB);
-        } else {
-            boot_pool = std::min<uint64_t>(boot_pool, kSeriesSBudgets.page_pool);
-        }
-    } else if (vram >= k10GiB) {
-        boot_pool = kSeriesXBudgets.page_pool;
-    } else {
-        boot_pool = kSeriesSBudgets.page_pool;
-    }
-    boot_pool = std::max(align_down_64k(boot_pool), kSeriesSBudgets.page_pool);
+    uint64_t card_pool = kSeriesSBudgets.page_pool;
+    if (vram >= (20ull << 30))
+        card_pool = 10ull << 30;
+    else if (vram >= (10ull << 30))
+        card_pool = kSeriesXBudgets.page_pool;
+    const uint64_t boot_pool = fit_boot_pool(card_pool, title_budget_bytes);
     const GameBudgets budgets = scale_category_budgets(boot_pool);
     return {budgets, total_vram_bytes, boot_budget_bytes, boot_pool, boot_pool > kSeriesSBudgets.page_pool};
 }

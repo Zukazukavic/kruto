@@ -15,22 +15,22 @@ The AppImage includes glibc, Python, PySide6 and the Vulkan loader. Install your
 driver and FUSE (`fuse3`), then download the AppImage and its `.sha256` file. Run:
 
 ```sh
-sha256sum -c nativ64-linux-1.5.3-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.5.3-x86_64.AppImage
-./nativ64-linux-1.5.3-x86_64.AppImage
+sha256sum -c nativ64-linux-1.5.4-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.5.4-x86_64.AppImage
+./nativ64-linux-1.5.4-x86_64.AppImage
 ```
 
 It opens the launcher. Skip to **Choose game folder** below. Every option of `run.sh` works on the AppImage
-too, for example `./nativ64-linux-1.5.3-x86_64.AppImage --self-check`.
+too, for example `./nativ64-linux-1.5.4-x86_64.AppImage --self-check`.
 
 The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distribution:
 
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.5.3-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.3-x86_64.tar.zst
-   cd nativ64-linux-1.5.3-x86_64
+   sha256sum -c nativ64-linux-1.5.4-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.4-x86_64.tar.zst
+   cd nativ64-linux-1.5.4-x86_64
    ```
 
 2. Run `./run.sh` to open the launcher. It opens on **Play**. Use the sidebar for settings.
@@ -139,7 +139,7 @@ both vkx and larp — no drop-in and no system model folder needed.
 
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.5.3 in their titles. Load a hardware
+The launcher and the game window show version 1.5.4 in their titles. Load a hardware
 preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.

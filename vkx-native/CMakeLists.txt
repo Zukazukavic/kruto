@@ -268,6 +268,11 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_hooks_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# Streaming pool sizing and XMem admission at boot, without a device.
+add_executable(vkx_boot_pool_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/boot_pool_test.cpp)
+target_include_directories(vkx_boot_pool_test PRIVATE ${H})
+target_link_libraries(vkx_boot_pool_test PRIVATE vkx)
+
 # SDL backend preference without opening a window.
 add_executable(vkx_hdr_wayland_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/hdr_wayland_test.cpp)
 target_link_libraries(vkx_hdr_wayland_test PRIVATE vkx)

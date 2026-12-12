@@ -156,7 +156,7 @@ pub struct Host {
     /// The card's PCI vendor, when the run's card is known (one card, or the one
     /// `VKD3D_FILTER_DEVICE_NAME` names, which `preinit` sets from `NATIV64_GPU`).
     pub vendor: Option<u16>,
-    /// The card's name in `pci.ids`.
+    /// The selected card's name, as matched against the run's filter.
     pub name: String,
     /// An AMD card (`larp-gpu` `host.rs`: `VendorId == 0x1002`).
     pub amd: bool,
@@ -176,7 +176,7 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 const AMD: u16 = 0x1002;
 
-/// A render node's card: its PCI vendor and its name (`pci.ids`: vendor, then device).
+/// A render node's PCI identity and the name used to select it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
     pub vendor: u16,
@@ -190,18 +190,18 @@ impl Host {
         let prime = std::env::var("DRI_PRIME").ok();
         let address = prime.as_deref().and_then(prime_address);
         let filter = std::env::var("VKD3D_FILTER_DEVICE_NAME").or_else(|_| std::env::var("NATIV64_GPU")).ok();
+        // A PCI-address DRI_PRIME ending in ! exposes just that card to Vulkan.
+        let filter = filter.as_deref().filter(|f| !f.is_empty() && address.is_none());
         Host::of(
-            &cards(address.as_deref()),
-            // A PCI-address DRI_PRIME ending in ! exposes just that card to Vulkan.
-            filter.as_deref().filter(|f| !f.is_empty() && address.is_none()),
+            &cards(address.as_deref(), filter),
+            filter,
             // (`LARP_HOST_WAVE` is its other name, as larp-gpu's host.rs takes it)
             std::env::var("LARP_HOST_MAX_WAVE").or_else(|_| std::env::var("LARP_HOST_WAVE")).ok().as_deref(),
             std::env::var("LARP_VIEW_HEAP").ok().as_deref(),
         )
     }
 
-    /// `filter`: vkd3d-proton's, a part of the card's name (its Vulkan name; the `pci.ids` name
-    /// holds the model as well).
+    /// `filter`: vkd3d-proton's substring of the Vulkan device name.
     pub fn of(cards: &[Card], filter: Option<&str>, max_wave: Option<&str>, view_heap: Option<&str>) -> Host {
         let chosen: Vec<&Card> = cards.iter().filter(|c| filter.is_none_or(|f| c.name.contains(f))).collect();
         let rdna2 = |c: &Card| larp_gpu::native_rdna2(c.vendor.into(), c.device.into());
@@ -259,29 +259,42 @@ fn prime_address(prime: &str) -> Option<String> {
     parts.next().is_none().then(|| format!("{domain}:{bus}:{slot}.{function}"))
 }
 
-/// The cards of `/sys/class/drm/renderD*`, named from `pci.ids`.
-fn cards(address: Option<&str>) -> Vec<Card> {
+/// The cards of `/sys/class/drm/renderD*`, without opening a Vulkan device.
+fn cards(address: Option<&str>, filter: Option<&str>) -> Vec<Card> {
     let ids = ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"]
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
+    render_cards(Path::new("/sys/class/drm"), Path::new("/proc/driver/nvidia/gpus"), &ids, address, filter)
+}
+
+fn render_cards(drm: &Path, nvidia: &Path, ids: &str, address: Option<&str>, filter: Option<&str>) -> Vec<Card> {
     let hex = |path: &Path| {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         u16::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
     };
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return out };
+    let Ok(entries) = std::fs::read_dir(drm) else { return out };
     let mut nodes: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     nodes.sort();
     for node in nodes.iter().filter(|n| n.file_name().is_some_and(|f| f.to_string_lossy().starts_with("renderD"))) {
         let (Some(vendor), Some(device)) = (hex(&node.join("device/vendor")), hex(&node.join("device/device"))) else {
             continue;
         };
-        if let Some(address) = address {
-            let path = node.join("device").canonicalize().ok();
-            if path.as_deref().and_then(Path::file_name) != Some(address.as_ref()) { continue; }
+        let path = node.join("device").canonicalize().ok();
+        let slot = path.as_deref().and_then(Path::file_name);
+        if address.is_some_and(|a| slot != Some(a.as_ref())) { continue; }
+        let mut name = pci_name(ids, vendor, device);
+        // The launcher uses NVIDIA's Model field. pci.ids may call a "Laptop GPU" a
+        // "Max-Q / Mobile" instead. Only consult the driver for this render node's PCI slot.
+        if vendor == 0x10de && filter.is_some_and(|f| !name.contains(f))
+            && let Some(slot) = slot
+            && let Ok(info) = std::fs::read_to_string(nvidia.join(slot).join("information"))
+            && let Some(model) = info.lines().find_map(|line| line.strip_prefix("Model:"))
+        {
+            name = model.trim().to_owned();
         }
-        out.push(Card { vendor, device, name: pci_name(&ids, vendor, device) });
+        out.push(Card { vendor, device, name });
     }
     out
 }
@@ -1200,6 +1213,42 @@ mod tests {
         assert!(parse(&a("--pipelines used")).is_err());
         assert!(parse(&a("--jobs 0")).is_err());
         assert!(parse(&a("--validate")).is_err());
+    }
+
+    #[test]
+    fn laptop_uses_the_driver_model_of_its_own_render_node() {
+        let dir = std::env::temp_dir().join(format!("nativ64-prepare-cards-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let drm = dir.join("drm");
+        let nvidia = dir.join("gpus");
+        let ids = "8086  Intel\n\ta7a0  Iris Xe\n10de  NVIDIA Corporation\n\t2820  AD106M [GeForce RTX 4070 Max-Q / Mobile]\n";
+        let laptop = "GeForce RTX 4070 Laptop GPU";
+        for (index, address, vendor, device) in [(128, "0000:00:02.0", "8086", "a7a0"), (129, "0000:01:00.0", "10de", "2820")] {
+            let node = drm.join(format!("renderD{index}"));
+            let pci = dir.join(address);
+            std::fs::create_dir_all(&node).unwrap();
+            std::fs::create_dir(&pci).unwrap();
+            std::fs::write(pci.join("vendor"), vendor).unwrap();
+            std::fs::write(pci.join("device"), device).unwrap();
+            std::os::unix::fs::symlink(pci, node.join("device")).unwrap();
+        }
+        let select = |name| Host::of(&render_cards(&drm, &nvidia, ids, None, Some(name)), Some(name), None, None);
+        assert_eq!(select(laptop).vendor, None);
+        assert_eq!(select("RTX 4070").vendor, Some(0x10de));
+        for (address, model) in [("0000:01:00.0", laptop), ("0000:02:00.0", "GeForce RTX 4080 Laptop GPU")] {
+            let gpu = nvidia.join(address);
+            std::fs::create_dir_all(&gpu).unwrap();
+            std::fs::write(gpu.join("information"), format!("Model:\t NVIDIA {model}\nIRQ: 42\n")).unwrap();
+        }
+        let target = select(laptop);
+        assert_eq!(target.vendor, Some(0x10de));
+        assert!(target.name.contains(laptop)); // The launcher's cache stamp checks the same filter.
+        assert_eq!(select("RTX 4080").vendor, None);
+        assert_eq!(select("Max-Q").vendor, Some(0x10de));
+        assert_eq!(select("Iris Xe").vendor, Some(0x8086));
+        let pinned = render_cards(&drm, &nvidia, ids, Some("0000:00:02.0"), None);
+        assert_eq!(Host::of(&pinned, None, None, None).vendor, Some(0x8086));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
