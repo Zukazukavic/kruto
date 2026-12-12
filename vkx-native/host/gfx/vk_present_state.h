@@ -17,6 +17,7 @@
 
 #include "gfx/interface_plane_draw.h"
 #include "gfx/perf_hud_draw.h"
+#include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_present_timing.h"
 #include "gfx/vk_swapchain_maint.h"
@@ -84,6 +85,24 @@ struct VkDeviceContext::PresentState {
     std::thread worker_thread;
     std::atomic<uint32_t> worker_tid{0};
     mutable std::mutex config_mutex;
+
+    // Run-log diagnostics (present_diag.h), owned by gfx_present: skipped presents and the picture sample.
+    PresentSkipLog skip_log;
+    struct PictureSampler {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        void* map = nullptr;
+        bool unavailable = false; // the buffer could not be made: no samples this run
+        uint64_t accepted = 0;    // real frames that reached the display stage
+        int last_lit = -1;        // the last sample's verdict (-1: none yet)
+        struct Pending {
+            bool on = false;
+            uint64_t frame = 0;
+            VkFormat format = VK_FORMAT_UNDEFINED;
+            uint32_t width = 0, height = 0;
+            PresentSkip skipping = PresentSkip::none;
+        } pending[kDisplaySlots];
+    } picture;
 
     const char* surface_maint_ext = nullptr;
     SwapchainMaintenance swapchain_maint;

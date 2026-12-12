@@ -727,10 +727,6 @@ fn redrawn(
 
 /// `movie` with PlayStation symbols in the known icons, the lettering of
 /// L1, R1, L2, R2, L3 and R3 drawn with `glyph`'s outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws the symbols")
-)]
 pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
@@ -879,6 +875,18 @@ mod tests {
 
     fn look(movie: &[u8], id: u16) -> Option<ShapeLook> {
         Movie::parse(movie).unwrap().shape_look(id)
+    }
+
+    #[test]
+    fn checked_symbols_require_complete_glyphs_and_a_readable_movie() {
+        let style = super::super::Style::PlayStation;
+        let original = title_like();
+        let drawn = style.checked_redraw(&original, &square).unwrap();
+        assert_eq!(drawn, playstation(&original, &square).unwrap());
+        assert_ne!(drawn, original);
+        assert!(super::super::same_movie(&original, &drawn));
+        assert_eq!(style.checked_redraw(&original, &|_| None), Err(Refusal::NothingDrawn));
+        assert_eq!(style.checked_redraw(b"invalid", &square), Err(Refusal::NotIconMovie));
     }
 
     #[test]

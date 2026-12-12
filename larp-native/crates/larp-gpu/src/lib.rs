@@ -54,6 +54,8 @@ mod buffer_trace;
 mod poolheap;
 /// Reads of the alias pool's textures the console would answer otherwise (`LARP_POOL_CHECK=1`).
 mod poolcheck;
+/// Title targets still made at a stock render size under native render (armed by the host).
+pub mod nativesize;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.

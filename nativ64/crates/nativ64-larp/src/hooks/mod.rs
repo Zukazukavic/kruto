@@ -60,6 +60,7 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         skipped("menu_focus", &why);
         skipped("map_input", &why);
         skipped("prompts", &why);
+        if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
         return;
     }
     let series_s = matches!(nativ64::console::current(), nativ64::console::Model::SeriesS);
@@ -72,12 +73,15 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
             Ok(n) => {
                 hle::settings::apply_native_radar();
                 eprintln!("nativ64-larp: hook set native_output: placed (0 detours, 0 replaced, {n} patches), native SDR {}x{}, legacy UI 3840x2160", size.0, size.1);
+                arm_native_size_check(p, size);
             }
             Err(why) => fatal("native_output", Err(why)),
         }
     } else if scale == temporal::Scale::Native {
         if let Err(why) = temporal::install(p, range_source_matches) {
             scale_note = format!("unchanged (native TAA2 patch refused: {why})");
+        } else {
+            arm_native_size_check(p, resolution.unwrap_or((3840, 2160)));
         }
     }
     eprintln!("nativ64-larp: title render scale {scale_note}");
@@ -101,8 +105,21 @@ pub(crate) fn install(p: &mut Patcher, check: Result<(), String>, range_source_m
         Ok(n) => eprintln!("nativ64-larp: title fence wait wakes on fence publish ({n} sleep calls redirected)"),
         Err(why) => eprintln!("nativ64-larp: title fence wait unchanged ({why})"),
     }
+    pad_effects(p, range_source_matches);
     let base = p.base() as usize;
     loader::with_patcher(p, || install_remaining(base, range_source_matches, cheat_digest, check_only, resolution, series_s));
+}
+
+/// Native render (the TAA2 scale at 1.0) above 2560x1440 smears (issue #3) and at or below it
+/// does not: larp then logs each title target still made at a stock render size, with the title
+/// code that made it (`larp_gpu::nativesize`).
+fn arm_native_size_check(p: &Patcher, output: (u32, u32)) {
+    if larp_gpu::nativesize::arm(output.0, output.1, p.base() as usize, p.size()) {
+        eprintln!(
+            "nativ64-larp: native render at {}x{}: title targets at a stock render size are logged (larp: native render: ...)",
+            output.0, output.1
+        );
+    }
 }
 
 fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Option<[u8; 32]>, check_only: bool, resolution: Option<(u32, u32)>, series_s: bool) {
@@ -210,11 +227,54 @@ fn install_remaining(base: usize, range_source_matches: bool, cheat_digest: Opti
             }
         }
     }
-    match input_gate(std::env::var("LARP_PROMPTS").as_deref() == Ok("keys"), range_source_matches, true) {
-        Err(why) => skipped("prompts", why),
-        Ok(()) => done("prompts", prompts::install(base, hash), QUIET),
-    }
+    install_prompts(base, range_source_matches);
     RAN.store(true, std::sync::atomic::Ordering::Release);
+}
+
+fn prompt_style() -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    match std::env::var("LARP_PROMPTS").as_deref() {
+        Ok("keys") => Some(Style::KeyCaps),
+        Ok("playstation") => Some(Style::PlayStation),
+        _ => None,
+    }
+}
+
+fn install_prompts(base: usize, reviewed: bool) {
+    let Some(style) = prompt_style() else { return skipped("prompts", "not requested") };
+    match input_gate(true, reviewed, true) {
+        Err(why) => skipped("prompts", why),
+        Ok(()) => done("prompts", prompts::install(base, table_key(), style), QUIET),
+    }
+}
+
+pub(crate) fn input_requested() -> bool {
+    prompt_style().is_some() || nativ64::gameinput::pad_effects::requested()
+}
+
+/// The renderer-independent input hooks run after vkx's own rules.
+pub(crate) fn install_vkx_sets(p: &mut Patcher, check: Result<(), String>, reviewed: bool) {
+    if let Err(why) = check {
+        if nativ64::gameinput::pad_effects::requested() { skipped("pad-effects", &why); }
+        skipped("prompts", &why);
+        return;
+    }
+    pad_effects(p, reviewed);
+    let base = p.base() as usize;
+    loader::with_patcher(p, || install_prompts(base, reviewed));
+}
+
+/// The title's trigger effects and light bar to a DualSense ([`nativ64::gameinput::pad_effects`]).
+fn pad_effects(p: &mut Patcher, range_source_matches: bool) {
+    if !nativ64::gameinput::pad_effects::requested() { return; }
+    if !range_source_matches {
+        skipped("pad-effects", "source PE SHA-256 does not match 1.0.2.1");
+        return;
+    }
+    match nativ64::gameinput::pad_effects::place(p) {
+        Ok(what) => eprintln!("nativ64-larp: hook set pad-effects: {what}"),
+        Err(why) => skipped("pad-effects", &why),
+    }
 }
 
 // Called only after check_build accepts the mapped image. A request by itself never

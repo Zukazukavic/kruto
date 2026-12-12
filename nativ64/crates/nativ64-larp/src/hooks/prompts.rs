@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use super::promptfont::Fonts;
 use larp_formats::gfx;
-use larp_game::prompts::{Refusal, checked_key_caps};
+use larp_game::prompts::{Refusal, Style};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -70,6 +70,7 @@ type AssignString = unsafe extern "win64" fn(*mut UiString, *const c_char);
 
 /// The title's own functions, published at load time before guest execution.
 struct Title {
+    style: Style,
     build_address: BuildAddress,
     assign_string: AssignString,
 }
@@ -164,7 +165,7 @@ fn map_control(input: nativ64::gameinput::pad::PadControl) -> larp_core::pad::Pa
     )
 }
 
-pub(super) fn install(base: usize, hash: &str) -> Result<&'static str, String> {
+pub(super) fn install(base: usize, hash: &str, style: Style) -> Result<&'static str, String> {
     let table = larp_game::identify(hash).ok_or("no prompt table for build")?.key_prompts;
     let builder = base + ADDRESS_BUILDER;
     let assign = base + table.string_assign.0 as usize;
@@ -174,20 +175,23 @@ pub(super) fn install(base: usize, hash: &str) -> Result<&'static str, String> {
     crate::loader::movie_pointer(base + table.movie_address_builder.0 as usize, builder, assign, movie_address as *const () as usize)
         .map_err(|e| e.to_string())?;
     // Loader is single-threaded here; no guest can enter until the provider returns.
-    let keys = nativ64::gameinput::pad::prompt_keys()
-        .into_iter()
-        .map(|(control, keys)| (map_control(control), keys.into_iter().filter_map(nativ64::gameinput::bindings::virtual_key).collect()))
-        .collect();
-    larp_game::prompts::use_bound_keys(keys);
+    if style == Style::KeyCaps {
+        let keys = nativ64::gameinput::pad::prompt_keys()
+            .into_iter()
+            .map(|(control, keys)| (map_control(control), keys.into_iter().filter_map(nativ64::gameinput::bindings::virtual_key).collect()))
+            .collect();
+        larp_game::prompts::use_bound_keys(keys);
+    }
     // SAFETY: mapped image and exact function identities checked by movie_pointer.
     let title = unsafe {
         Title {
+            style,
             build_address: std::mem::transmute::<usize, BuildAddress>(builder),
             assign_string: std::mem::transmute::<usize, AssignString>(assign),
         }
     };
     assert!(TITLE.set(title).is_ok());
-    Ok("keyboard key caps")
+    Ok(if style == Style::PlayStation { "PlayStation symbols" } else { "keyboard key caps" })
 }
 
 /// A movie in memory, as the title's address text names it:
@@ -277,7 +281,7 @@ fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(style: Style, original: Box<[u8]>) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| kept.drawn.iter().find(|drawn| drawn.original == original).map(|drawn| drawn.redrawn);
     {
         let kept = kept();
@@ -295,7 +299,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match checked_key_caps(&original, &glyph) {
+    let warning = match style.checked_redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -308,7 +312,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             let redrawn: &'static [u8] = Box::leak(drawn);
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
-            tracing::info!(bytes = redrawn.len(), "prompts: keyboard labels drawn");
+            tracing::info!(bytes = redrawn.len(), ?style, "prompts: button labels drawn");
             return Some(redrawn);
         }
         Err(Refusal::NotIconMovie) => return None,
@@ -330,9 +334,9 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// # Safety
 ///
 /// `memory` names bytes the title holds readable for this call.
-unsafe fn keep(memory: &InMemory) {
+unsafe fn keep(memory: &InMemory, style: Style) {
     // SAFETY: forwarded from the caller.
-    let redrawn = copy_of(memory).and_then(redrawn);
+    let redrawn = copy_of(memory).and_then(|bytes| redrawn(style, bytes));
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(redrawn) = redrawn else {
@@ -366,7 +370,7 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
     if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!("prompts: the title loads the icon movie with key caps");
+        tracing::info!(style = ?title.style, "prompts: the title loaded the redrawn icon movie");
     }
 }
 
@@ -400,7 +404,7 @@ unsafe extern "win64" fn movie_address(this: *mut c_void, out: *mut UiString, lo
     };
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
-        Request::HandedOver => unsafe { keep(&memory) },
+        Request::HandedOver => unsafe { keep(&memory, title.style) },
         Request::LoadedByAMovie => serve(title, out, name, &memory),
     }
 }
@@ -511,7 +515,7 @@ mod tests {
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
         m.address = other.as_ptr().addr();
         assert_eq!(&*super::copy_of(&m).unwrap(), &other);
-        unsafe { super::keep(&m) };
+        unsafe { super::keep(&m, super::Style::KeyCaps) };
         assert!(super::served(&m).is_none());
     }
 

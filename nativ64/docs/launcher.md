@@ -26,7 +26,7 @@ To add it to the desktop menu, run it once with `--install-desktop-entry`. That 
 `$XDG_DATA_HOME/applications`). In a packaged installation, use
 `./run.sh --install-desktop-entry` so the shortcut can use the same startup script.
 
-The launcher and game windows both show `nativ64 launcher 1.5.2`. To rename only the game
+The launcher and game windows both show `nativ64 launcher 1.5.3`. To rename only the game
 window, set `NATIV64_WINDOW_TITLE="My window"` under "Extra variables".
 
 The window has a sidebar on the left. Under Game are Play and Settings. Under
@@ -106,11 +106,19 @@ With the default direct bindings, hold Shift and move to sprint. In a bindings f
 See [Direct mouse and keyboard prompts](library.md#direct-mouse-and-keyboard-prompts)
 for the button each mode sends. A PC bindings file still takes precedence.
 
-Choose **Button prompts > Keyboard** (`LARP_PROMPTS=keys`) to show the bound keys on
-static pad icons. Stock (`xbox`) keeps the Xbox icons. This choice is independent of
-the camera. The labels do not change with the action or the last device used.
+Under **Button prompts**, choose **Keyboard** for the keys bound at startup or **PlayStation**
+for PlayStation symbols. **Stock** keeps the Xbox icons. Both engines use this setting for
+static icons only. Switching controllers does not change the icons.
 
 ## Controllers
+
+On a DualSense or DualSense Edge, set **DualSense adaptive triggers** or **DualSense light bar**
+to **Game controlled** in Settings > Controls. Both are optional. By default the triggers stay
+plain and the launcher leaves the light bar alone. A fixed colour overrides game colours.
+Game-controlled lighting resets to dim blue on a normal exit.
+
+These options need write access to the selected pad's `hidraw` device. They work independently
+of **Gamepad rumble** and **Button prompts**.
 
 Click **Detect controllers** on Play or under Settings > Controls. The list shows each
 pad's name, vendor and product IDs, and input backend. It marks the pad Automatic would try first. Choose a pad to save it for Play.

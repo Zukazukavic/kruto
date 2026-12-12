@@ -185,6 +185,8 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
         for (k, _) in std::env::vars() {
             if k.starts_with("LARP_")
                 || k.starts_with("NATIV64_VKX_")
+                || k.starts_with("NATIV64_DS_")
+                || k == "NATIV64_PAD"
                 || k == "NATIV64_GPU"
                 || k == "NATIV64_WINDOW"
             {
@@ -207,7 +209,19 @@ fn the_runner_starts_vkx_memory_before_the_image_and_binds_to_vkx() {
     };
     let run = |backend: &str| run_with(backend, &[]);
     let (vkx, vkx_err) = run("vkx");
-    let (larp, _) = run("larp");
+    let (larp, larp_err) = run("larp");
+    for (backend, stock) in [("larp", &larp_err), ("vkx", &vkx_err)] {
+        assert!(!stock.contains("hook set pad-effects:"), "{stock}");
+        for (style, expected) in [("keys", "keyboard key caps"), ("playstation", "PlayStation symbols")] {
+            let (_, log) = run_with(backend, &[("LARP_PROMPTS", style), ("NATIV64_DS_TRIGGERS", "1"),
+                                              ("NATIV64_DS_LIGHTBAR", "title")]);
+            assert!(log.lines().any(|l| l.contains("hook set prompts:") && l.contains(expected)), "{log}");
+            assert!(log.contains("hook set pad-effects: DualSense triggers and light bar"), "{log}");
+        }
+        let (_, log) = run_with(backend, &[("NATIV64_DS_LIGHTBAR", "title")]);
+        assert!(log.contains("hook set pad-effects: DualSense light bar"), "{log}");
+        assert!(!log.contains("adaptive triggers on"), "{log}");
+    }
     let unresolved = |text: &str| -> Vec<String> {
         text.lines()
             .filter(|l| l.trim_start().starts_with("unresolved: "))

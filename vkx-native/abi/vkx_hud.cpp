@@ -272,3 +272,14 @@ extern "C" int32_t vkx_hud_test_present(uint32_t frames, uint32_t width, uint32_
     img->release();
     return done;
 }
+
+// Tests (not in vkx.h): marks the window hidden (1) or shown (0) as SDL's minimized/hidden/occluded events do, so the
+// next presents take the hidden-window path (images released, not presented; gpu.present_skipped). 0, or -1 before
+// vkx_start.
+extern "C" int32_t vkx_window_test_hidden(int32_t hidden) {
+    auto* dev = host::gfx::started() ? host::gfx::active_device() : nullptr;
+    if (!dev)
+        return -1;
+    dev->set_window_hidden_for_test(hidden != 0);
+    return 0;
+}

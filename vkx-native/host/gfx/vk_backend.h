@@ -857,8 +857,13 @@ class VkDeviceContext {
         return f == VK_FORMAT_D16_UNORM_S8_UINT && !caps_.d16s8 ? VK_FORMAT_D24_UNORM_S8_UINT : f;
     }
     bool d16s8_standin() const noexcept { return !caps_.d16s8; }
-    // Packed 16-bit color RT/UAV stand-in format (R8G8B8A8_UNORM when the device lacks render/storage support).
+    // Packed 16-bit color RT/UAV stand-in format (R8G8B8A8_UNORM when the device lacks render/storage support);
+    // VK_FORMAT_A8_UNORM stays A8 where the card has kA8RenderTargetFeatures for it, else R8_UNORM.
     VkFormat render_format(VkFormat f) const;
+    // The VkFormat an image of `desc` is held in on this card (prepare_image): its DXGI format's, a render target's as
+    // its pipelines draw it (map_dxgi_render_target_format), widened by render_format for render targets and
+    // unordered access.
+    VkFormat held_image_format(const D3D12ResourceDesc& desc) const;
     bool format_supports_blend(VkFormat f) const;
 
     // ---- recordings (any recording thread; per-thread frame-recycled VkCommandPools)
@@ -1186,6 +1191,14 @@ class VkDeviceContext {
     bool is_gpu_quiescent_locked() const noexcept;
     void drain_faults_if_quiescent();
     void refresh_window_hdr_state() noexcept;
+    // gfx.window_state (present_diag.h): the window as created, then each change of what reaches the screen.
+    void log_window_created(bool visible, int32_t pixel_w, int32_t pixel_h, VkExtent2D latched, uint64_t wait_ns,
+                            bool still_pending);
+    void log_window_change(const char* event, bool hidden);
+    // gpu.present_picture (present_diag.h), on gfx_present: the sample buffer made on first use, a slot's sample read
+    // once its display slot's last submission has finished.
+    bool ensure_picture_sampler() noexcept;
+    void read_picture_sample(uint32_t display_slot) noexcept;
     bool create_swapchain(uint32_t w, uint32_t h);
     void destroy_swapchain();
     bool create_offscreen_target(uint32_t w, uint32_t h);

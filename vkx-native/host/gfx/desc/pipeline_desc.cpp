@@ -503,6 +503,35 @@ bool dxgi_format_has_stencil(uint32_t dxgi) noexcept {
     return dxgi == 20u || dxgi == 45u || dxgi == 19u || dxgi == 44u || dxgi == 118u;
 }
 
+VkFormat map_dxgi_render_target_format(uint32_t dxgi) noexcept {
+    return dxgi == 65u ? VK_FORMAT_A8_UNORM : map_dxgi_format_strict(dxgi);
+}
+
+VkFormat a8_render_target_format(VkFormatFeatureFlags2 a8_optimal_features) noexcept {
+    return (a8_optimal_features & kA8RenderTargetFeatures) == kA8RenderTargetFeatures ? VK_FORMAT_A8_UNORM
+                                                                                        : VK_FORMAT_R8_UNORM;
+}
+
+bool vk_format_holds_dxgi_bytes(VkFormat held, uint32_t dxgi) noexcept {
+    return held == map_dxgi_format_strict(dxgi) || (dxgi == 65u && held == VK_FORMAT_A8_UNORM);
+}
+
+std::array<VkComponentSwizzle, 4> srv_channel_base(uint32_t dxgi, VkFormat view_format) noexcept {
+    constexpr VkComponentSwizzle R = VK_COMPONENT_SWIZZLE_R, G = VK_COMPONENT_SWIZZLE_G, B = VK_COMPONENT_SWIZZLE_B,
+                                 A = VK_COMPONENT_SWIZZLE_A, Z = VK_COMPONENT_SWIZZLE_ZERO,
+                                 O = VK_COMPONENT_SWIZZLE_ONE;
+    if (view_format == VK_FORMAT_A8_UNORM) {
+        if (dxgi == 60u || dxgi == 61u)
+            return {A, Z, Z, O};
+        return {R, G, B, A};
+    }
+    if (dxgi == 65u)
+        return {Z, Z, Z, R};
+    if (dxgi == 22u || dxgi == 47u || dxgi == 120u)
+        return {Z, R, Z, O};
+    return {R, G, B, A};
+}
+
 uint32_t dxgi_format_bytes_per_block(uint32_t dxgi, uint32_t* out_block_dim) noexcept {
     uint32_t dim = 1;
     uint32_t bpb = 4;
@@ -852,7 +881,7 @@ void map_graphics_pipeline_desc(GraphicsPipelineDesc& out, uint64_t caller_rip) 
     out.vk_color_format_count = out.d3d_rt_formats.num_render_targets;
     for (uint32_t i = 0; i < out.vk_color_format_count; ++i) {
         const uint32_t fmt = out.d3d_rt_formats.rt_formats[i];
-        VkFormat vkf = map_dxgi_format_strict(fmt);
+        VkFormat vkf = map_dxgi_render_target_format(fmt);
         if (fmt != 0 && vkf == VK_FORMAT_UNDEFINED)
             stop_bad_pso("rtv_format", "unknown RTV DXGI_FORMAT", fmt, caller_rip);
         out.vk_color_formats[i] = vkf;

@@ -15,22 +15,22 @@ The AppImage includes glibc, Python, PySide6 and the Vulkan loader. Install your
 driver and FUSE (`fuse3`), then download the AppImage and its `.sha256` file. Run:
 
 ```sh
-sha256sum -c nativ64-linux-1.5.2-x86_64.AppImage.sha256
-chmod +x nativ64-linux-1.5.2-x86_64.AppImage
-./nativ64-linux-1.5.2-x86_64.AppImage
+sha256sum -c nativ64-linux-1.5.3-x86_64.AppImage.sha256
+chmod +x nativ64-linux-1.5.3-x86_64.AppImage
+./nativ64-linux-1.5.3-x86_64.AppImage
 ```
 
 It opens the launcher. Skip to **Choose game folder** below. Every option of `run.sh` works on the AppImage
-too, for example `./nativ64-linux-1.5.2-x86_64.AppImage --self-check`.
+too, for example `./nativ64-linux-1.5.3-x86_64.AppImage --self-check`.
 
 The tarball needs glibc 2.44 or newer, Python 3.11 and PySide6 from your distribution:
 
 1. Download the tarball and its `.sha256` file into the same folder. Check and unpack it:
 
    ```sh
-   sha256sum -c nativ64-linux-1.5.2-x86_64.tar.zst.sha256
-   tar -xf nativ64-linux-1.5.2-x86_64.tar.zst
-   cd nativ64-linux-1.5.2-x86_64
+   sha256sum -c nativ64-linux-1.5.3-x86_64.tar.zst.sha256
+   tar -xf nativ64-linux-1.5.3-x86_64.tar.zst
+   cd nativ64-linux-1.5.3-x86_64
    ```
 
 2. Run `./run.sh` to open the launcher. It opens on **Play**. Use the sidebar for settings.
@@ -139,7 +139,7 @@ both vkx and larp — no drop-in and no system model folder needed.
 
 ## Launcher and in-game controls
 
-The launcher and the game window show version 1.5.2 in their titles. Load a hardware
+The launcher and the game window show version 1.5.3 in their titles. Load a hardware
 preset on Play, or choose each setting yourself in Settings. The Help page opens the local guide.
 F9 shows frame rate, frame time, GPU load and memory. F10 opens larp's settings and
 releases the mouse. Turn on Cheats in the launcher to add the single-player cheats page.
@@ -274,11 +274,11 @@ presets enable the driver's Smooth Motion. The AMD presets leave it off.
 
 ### Why there is no 4K native profile
 
-Native render smears textures across the screen once the game draws more than 2560x1440.
-At 4K the game normally draws 2560x1440 and upscales, and that looks right. Native 4K draws
-3840x2160 and smears, with or without Smooth Motion. The cause isn't known yet. The likely
-one is a buffer in the game that stays sized for a 2560x1440 render. For sharper 4K,
-use `NVIDIA 4K DLSS` or `AMD 4K FSR`. Both draw 2560x1440, inside the limit.
+Native rendering above 2560x1440 can smear textures, with or without Smooth Motion.
+At 4K the game normally draws 2560x1440 and upscales. Some players still see faint ghosting
+at that setting. The cause is unknown. To help track it down, larp logs render targets that
+match the lower resolution when native rendering is on. For 4K, try `NVIDIA 4K DLSS` or
+`AMD 4K FSR`.
 
 Ultrawide hits the same problem. The game draws ultrawide at full resolution, so 3440x1440
 and 5120x1440 go over the limit and smear. 2560x1080 stays under it but hasn't been played
@@ -347,9 +347,10 @@ Turn on **Direct mouse camera** in the launcher (`LARP_MNK=1`). Click the window
 the mouse, and press F10 to let it go. Mouse movement turns the camera and picks a slot on
 the weapon wheel. Hold Shift while moving to sprint. In a vehicle, the movement keys are gas,
 brake and steering. Menus get a pointer: click an item to pick it, scroll to move through a
-list. On the pause map, drag to pan and scroll to zoom around the pointer. **Button prompts
-> Keyboard** (`LARP_PROMPTS=keys`) shows the bound keys on the static button icons.
-Animated prompts keep the controller icons.
+list. On the pause map, drag to pan and scroll to zoom around the pointer.
+
+Both engines support **Button prompts**. Choose **Keyboard** for the bound keys or
+**PlayStation** for PlayStation symbols. Animated prompts keep their original icons.
 
 ### Controllers
 
@@ -359,6 +360,11 @@ pad without erasing your preference. Run `./run.sh --list-pads` to see which bac
 found each pad. `--detect-controllers` lists selection keys; `--controller KEY` saves one.
 Automatic tries SDL3 or SDL2, then Linux joystick and event devices. If a Steam Controller
 moves the desktop pointer, choose a gamepad layout in Steam.
+
+For a DualSense or DualSense Edge, open Settings > Controls. Set **DualSense adaptive
+triggers** or **DualSense light bar** to **Game controlled**. Neither is on by default.
+They need write access to the selected pad's `hidraw` device. You can also choose a fixed
+light bar colour. Game-controlled lighting resets to dim blue on normal exit.
 
 ### Import saves from a Wine prefix
 

@@ -211,6 +211,33 @@ struct ComputePipelineDesc {
 
 // Strict DXGI -> VkFormat mapping (returns VK_FORMAT_UNDEFINED if unknown).
 VkFormat map_dxgi_format_strict(uint32_t dxgi_format) noexcept;
+// The VkFormat a render target of `dxgi_format` is drawn in: map_dxgi_format_strict's, except A8_UNORM (65), whose one
+// channel is alpha on the console (the colour export writes it from .a, its write mask bit is A, its blend is the alpha
+// blend) and so is drawn in VK_FORMAT_A8_UNORM. R8_UNORM, which map_dxgi_format_strict gives for sampling, would take
+// the export's .r instead (issue #4: the settings menu's masked content vanished). VkDeviceContext::render_format holds
+// it in R8_UNORM on a card without A8 render targets.
+VkFormat map_dxgi_render_target_format(uint32_t dxgi_format) noexcept;
+// What a card's VK_FORMAT_A8_UNORM (optimal tiling) must do to hold A8_UNORM render targets: be drawn to and blended
+// into, sampled with filtering, stored to (the game's render-target pool gives a group's flags, unordered access
+// included, to all its textures: VkDeviceContext::prepare_image) and copied.
+inline constexpr VkFormatFeatureFlags2 kA8RenderTargetFeatures =
+    VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
+    VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+    VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
+// The format an A8_UNORM render target is held in, given the card's VK_FORMAT_A8_UNORM optimal-tiling features:
+// VK_FORMAT_A8_UNORM with all of kA8RenderTargetFeatures, else R8_UNORM (the alpha is then drawn as red, as before).
+VkFormat a8_render_target_format(VkFormatFeatureFlags2 a8_optimal_features) noexcept;
+// Whether an image held in `held` keeps the console's bytes of DXGI format `dxgi_format` texel for texel, so raw copies,
+// detiles and re-tiles move them unchanged: its own format, or A8_UNORM held as VK_FORMAT_A8_UNORM (one byte, as R8).
+bool vk_format_holds_dxgi_bytes(VkFormat held, uint32_t dxgi_format) noexcept;
+// Where a shader-resource view of DXGI format `dxgi_format`, made in `view_format`, finds each logical channel (R, G, B,
+// A) of the D3D format, as VkComponentSwizzle values the view's Shader4ComponentMapping then picks from:
+// - A8_UNORM in R8_UNORM (sampled textures, and render targets on a card without A8 ones): {0, 0, 0, R};
+// - A8_UNORM in VK_FORMAT_A8_UNORM: identity, the format itself reads {0, 0, 0, A};
+// - R8_UNORM / R8_TYPELESS of an A8_UNORM render target held in VK_FORMAT_A8_UNORM: {A, 0, 0, 1};
+// - G8 stencil-plane views (DXGI 22, 47, 120) held in the stencil aspect: {0, R, 0, 1};
+// - everything else: identity.
+std::array<VkComponentSwizzle, 4> srv_channel_base(uint32_t dxgi_format, VkFormat view_format) noexcept;
 bool dxgi_format_has_depth(uint32_t dxgi_format) noexcept;
 bool dxgi_format_has_stencil(uint32_t dxgi_format) noexcept;
 uint32_t dxgi_format_bytes_per_block(uint32_t dxgi_format, uint32_t* out_block_dim = nullptr) noexcept;

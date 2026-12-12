@@ -398,7 +398,7 @@ VkDeviceContext::prepare_fixup_detiles(const std::vector<std::pair<Image*, uint3
     uint64_t cold_view_buffer_fallbacks = 0;
     size_t paged_count = 0;
     for (auto [img, mask] : stale) {
-        if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+        if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
             char buf[280];
             std::snprintf(buf, sizeof buf,
                           "gpu detile of a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): raw bpe "
@@ -820,7 +820,7 @@ VkDeviceContext::prepare_fixup_detiles(const std::vector<std::pair<Image*, uint3
             uint32_t cur_tex = UINT32_MAX;
             for (const DetileOutput& o : batch.plan.outputs) {
                 const Image* img = batch.set[o.texture].first;
-                if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+                if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
                     char buf[280];
                     std::snprintf(buf, sizeof buf,
                                   "gpu detile buffer copy into a stand-in image at 0x%llx (DXGI format %u held in "

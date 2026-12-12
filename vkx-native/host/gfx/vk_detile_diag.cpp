@@ -101,7 +101,7 @@ void VkDeviceContext::prepare_detile_spot_check(PreparedFixup& out, uint32_t spo
                             !dxgi_format_has_depth(img->dxgi_format) && !dxgi_format_has_stencil(img->dxgi_format) &&
                             (img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u &&
                             img->format != VK_FORMAT_UNDEFINED &&
-                            img->format == map_dxgi_format_strict(img->dxgi_format) && !src.page_bdas.empty();
+                            vk_format_holds_dxgi_bytes(img->format, img->dxgi_format) && !src.page_bdas.empty();
             const DetileOutput* picked = nullptr;
             uint64_t picked_linear_bytes = 0;
             uint32_t sub_p0 = 0, sub_p1 = 0;

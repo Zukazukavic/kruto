@@ -1020,4 +1020,123 @@ mod tests {
         assert!(!started());
         assert!(info().is_none());
     }
+
+    /// Issue #3's run log facts on a real window: the window SDL gave (driver, fullscreen, screen),
+    /// each swapchain, and the picture sample of what vkx hands to the display. Opens a window and
+    /// uses the GPU, so it runs only in a private compositor and only when asked:
+    /// `NATIV64_VKX_WINDOW_TEST=1` (`NATIV64_VKX_WINDOW_TEST_FULLSCREEN=1` for fullscreen), with
+    /// `WAYLAND_DISPLAY` or `DISPLAY` naming that compositor, never the desktop.
+    #[test]
+    #[ignore = "opens a window and uses the GPU: NATIV64_VKX_WINDOW_TEST=1 in a private compositor"]
+    fn window_present_diagnostics() {
+        if std::env::var_os("NATIV64_VKX_WINDOW_TEST").is_none() {
+            eprintln!("skipped: set NATIV64_VKX_WINDOW_TEST=1");
+            return;
+        }
+        let _lock = crate::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fullscreen = std::env::var("NATIV64_VKX_WINDOW_TEST_FULLSCREEN").as_deref() == Ok("1");
+        // vkx's event lines go to descriptor 2 without a run folder: keep them in a file to read.
+        let log = std::env::temp_dir().join(format!("vkx-window-test-{}.log", std::process::id()));
+        let file = std::fs::File::create(&log).unwrap();
+        // SAFETY: plain descriptor duplication; descriptor 2 is restored before the test ends.
+        let saved = unsafe { libc::dup(2) };
+        assert!(saved >= 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&file), 2) }, 2);
+        crate::memory::start(&crate::memory::Config {
+            title_budget: "stock".into(),
+            trace_vm: false,
+        })
+        .unwrap();
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(crate::patches::test_bind(&pe, "stream,memory", crate::patches::Switches::default()) > 0);
+        let settings = crate::settings::from_env(|k| std::env::var(k).ok());
+        start(&Config {
+            window: Window::Visible,
+            width: 1280,
+            height: 720,
+            title: "vkx window test".into(),
+            device_name: settings.device_name.clone(),
+            fullscreen,
+            output: settings.output.clone(),
+            // The full overlay at the top left, where the sample grid's first cell lies.
+            hud: Hud { level: 3, corner: 0, compile_notice: true },
+            ..Config::default()
+        })
+        .unwrap();
+        unsafe extern "C" {
+            fn vkx_hud_test_present(frames: u32, width: u32, height: u32) -> i32;
+            fn vkx_window_test_hidden(hidden: i32) -> i32;
+        }
+        // 70 shown, 70 hidden, 70 shown: samples at 1 and 61 (shown), 121 (hidden) and 181 (shown
+        // again), each read when its display slot comes round.
+        // SAFETY: vkx is started; each call makes and releases its own image.
+        let presented = unsafe {
+            let mut n = vkx_hud_test_present(70, 1280, 720);
+            assert_eq!(vkx_window_test_hidden(1), 0);
+            n += vkx_hud_test_present(70, 1280, 720);
+            assert_eq!(vkx_window_test_hidden(0), 0);
+            n + vkx_hud_test_present(70, 1280, 720)
+        };
+        stop();
+        // SAFETY: restores the saved descriptor 2.
+        unsafe {
+            libc::dup2(saved, 2);
+            libc::close(saved);
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_file(&log);
+        let ours: Vec<&str> = text
+            .lines()
+            .filter(|l| ["gfx.window_state", "gpu.swapchain", "gpu.present_picture", "gpu.present_skipped"]
+                .iter()
+                .any(|e| l.contains(e)))
+            .collect();
+        for l in &ours {
+            eprintln!("{l}");
+        }
+        // Every frame presented, hidden or not: no acquire that timed out waiting for an image vkx
+        // itself held (each cost a second and failed its frame before the release wait).
+        assert_eq!(presented, 210, "{text}");
+        assert!(!text.contains("gpu.vulkan_error"), "{text}");
+        let created: Vec<_> = ours.iter().filter(|l| l.contains("what=created")).collect();
+        assert_eq!(created.len(), 1, "one creation line");
+        assert!(created[0].contains(&format!("fullscreen_asked={}", u32::from(fullscreen))), "{}", created[0]);
+        assert!(created[0].contains(" driver=") && created[0].contains(" sdl=3."), "{}", created[0]);
+        if fullscreen {
+            assert!(created[0].contains(" fullscreen=1"), "the compositor granted fullscreen: {}", created[0]);
+        }
+        assert!(
+            ours.iter().any(|l| l.contains("gpu.swapchain") && l.contains(" extent=")),
+            "a swapchain line"
+        );
+        let samples: Vec<_> = ours.iter().filter(|l| l.contains("gpu.present_picture")).collect();
+        assert!(samples.len() >= 4, "picture samples: {samples:?}");
+        // The overlay is drawn over a black picture: some samples lit, most black.
+        assert!(
+            samples.iter().all(|l| l.contains("lit=") && !l.contains("lit=64/64")),
+            "{samples:?}"
+        );
+        // The hidden stretch: its frames were accepted but never presented, and the log says so.
+        let skipped: Vec<_> = ours.iter().filter(|l| l.contains("gpu.present_skipped")).collect();
+        assert!(
+            skipped.iter().any(|l| l.contains("state=start reason=hidden_window")),
+            "{skipped:?}"
+        );
+        assert!(
+            skipped.iter().any(|l| l.contains("state=end reason=hidden_window skipped=70 ")),
+            "{skipped:?}"
+        );
+        assert!(
+            samples.iter().any(|l| l.contains("frame=121 ") && l.contains("skipping=hidden_window")),
+            "the sample taken while hidden says so: {samples:?}"
+        );
+        assert!(
+            samples.iter().any(|l| l.contains("frame=181 ") && l.contains("skipping=none")),
+            "{samples:?}"
+        );
+    }
 }

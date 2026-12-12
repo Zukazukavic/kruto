@@ -7,8 +7,8 @@
 //! `0x31` with its CRC). The report carries only the trigger and light bar valid flags, never
 //! the motors', so it leaves the kernel's own rumble and LEDs alone. Off unless asked:
 //! - `NATIV64_DS_LIGHTBAR=<RRGGBB>` (or `#RRGGBB`, `red`, `amber`, `magenta`, `white`, `off`):
-//!   the light bar's colour, sent once per pad found.
-//! - The trigger effects ([`start_triggers`], asked for by a title's patches): the title's own
+//!   a fixed colour. `title` follows the game's colours instead.
+//! - `NATIV64_DS_TRIGGERS=1` ([`start_triggers`]): the title's own
 //!   effects ([`set_title_triggers`]) when it built any, else the trigger levels of its
 //!   `SetRumbleState` as a trigger vibration; or a fixed test effect, or the title's
 //!   PlayStation presets as a demo.
@@ -31,6 +31,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SONY: u16 = 0x054C;
@@ -363,16 +364,19 @@ pub enum TriggerSource {
     Demo,
 }
 
+#[derive(Clone, Copy, Default)]
 struct Wanted {
     source: Option<TriggerSource>,
     lightbar: Option<[u8; 3]>,
+    /// The title's own light bar colour ([`set_title_lightbar`]); `lightbar` wins over it.
+    title_lightbar: Option<[u8; 3]>,
     hooked: Triggers,
     levels: Triggers,
     /// Bumped at every change, for the writer.
     serial: u64,
 }
 
-static WANTED: Mutex<Wanted> = Mutex::new(Wanted { source: None, lightbar: None, hooked: Triggers { left: [0; 11], right: [0; 11] }, levels: Triggers { left: [0; 11], right: [0; 11] }, serial: 0 });
+static WANTED: std::sync::LazyLock<Mutex<Wanted>> = std::sync::LazyLock::new(Mutex::default);
 
 fn wanted() -> std::sync::MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
@@ -388,9 +392,21 @@ impl Wanted {
                 left: title_presets::resistance(title_presets::VEH_BRAKE_HEAVY),
                 right: title_presets::resistance(title_presets::RIFLE_SHOTGUN_SNIPER),
             },
-            Some(TriggerSource::Title) if self.hooked != Triggers::default() => self.hooked,
-            Some(TriggerSource::Title) => self.levels,
+            Some(TriggerSource::Title) => {
+                // A released or unwritten side falls back independently. If its level
+                // is also zero, resolve_trigger_transition sends one physical release.
+                let choose = |effect: Trigger, level| match effect[0] {
+                    0 | 0x05 => level,
+                    _ => effect,
+                };
+                Triggers { left: choose(self.hooked.left, self.levels.left),
+                           right: choose(self.hooked.right, self.levels.right) }
+            }
         }
+    }
+
+    fn color(&self) -> Option<[u8; 3]> {
+        self.lightbar.or(self.title_lightbar)
     }
 
     fn changed(&mut self) {
@@ -409,9 +425,12 @@ pub fn start_triggers(source: TriggerSource) {
     eprintln!("nativ64: DualSense adaptive triggers on ({source:?})");
 }
 
-/// Whether the triggers take the title's effects (the device then says it has four motors).
+// The single host worker publishes this only after matching the selected pad's
+// HID parent and opening its output handle. Hook placement alone is not enough.
+static ACTIVE_TRIGGERS: AtomicBool = AtomicBool::new(false);
+
 pub fn title_triggers() -> bool {
-    wanted().source == Some(TriggerSource::Title)
+    ACTIVE_TRIGGERS.load(Ordering::Acquire)
 }
 
 /// The title's own effects, built for this frame (a patch reads them from the title).
@@ -420,6 +439,18 @@ pub fn set_title_triggers(t: Triggers) {
     if w.hooked != t {
         w.hooked = t;
         w.changed();
+    }
+}
+
+/// The title's own light bar colour (a patch reads it from the title), unless
+/// `NATIV64_DS_LIGHTBAR` set one.
+pub(super) fn set_title_lightbar(rgb: [u8; 3]) {
+    let mut w = wanted();
+    if w.title_lightbar != Some(rgb) {
+        w.title_lightbar = Some(rgb);
+        if w.lightbar.is_none() {
+            w.changed();
+        }
     }
 }
 
@@ -441,6 +472,7 @@ pub(super) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Ok(raw) = std::env::var("NATIV64_DS_LIGHTBAR") else { return };
+        if raw == "title" { return; }
         match parse_lightbar(&raw) {
             Some(rgb) => {
                 {
@@ -479,15 +511,15 @@ struct OpenPad {
     bt: bool,
     sent: Triggers,
     serial: Option<u64>,
+    /// The title's light bar colour was sent (not `NATIV64_DS_LIGHTBAR`'s): put back at shutdown.
+    title_lit: bool,
 }
 impl Drop for OpenPad {
     fn drop(&mut self) {
-        if self.sent != Triggers::default() {
-            let off = Triggers {
-                left: effect_off(),
-                right: effect_off(),
-            };
-            let _ = self.file.write_all(&dualsense_report(self.bt, off, None));
+        if self.sent != Triggers::default() || self.title_lit {
+            let off = resolve_trigger_transition(self.sent, Triggers::default());
+            let lightbar = self.title_lit.then_some(super::pad_effects::LIGHT_BAR_DEFAULT);
+            let _ = self.file.write_all(&dualsense_report(self.bt, off, lightbar));
         }
     }
 }
@@ -517,6 +549,7 @@ fn open_selected(selected: &Path) -> std::io::Result<Option<OpenPad>> {
                 bt,
                 sent: Triggers::default(),
                 serial: None,
+                title_lit: false,
             }));
         }
     }
@@ -532,7 +565,18 @@ pub(super) struct Output {
 }
 impl Output {
     pub fn update(&mut self, generation: u64, selected: Option<&Path>) {
-        if self.generation != generation {
+        let current = *wanted();
+        self.write_selected(generation, selected, current, open_selected);
+        ACTIVE_TRIGGERS.store(self.has_title_triggers(current), Ordering::Release);
+    }
+
+    fn has_title_triggers(&self, current: Wanted) -> bool {
+        self.pad.is_some() && current.source == Some(TriggerSource::Title)
+    }
+
+    fn write_selected(&mut self, generation: u64, selected: Option<&Path>, w: Wanted,
+                      open: impl FnOnce(&Path) -> std::io::Result<Option<OpenPad>>) {
+        if self.generation != generation || selected.is_none() && self.pad.is_some() {
             *self = Self {
                 generation,
                 ..Default::default()
@@ -541,26 +585,16 @@ impl Output {
         let Some(selected) = selected else {
             return;
         };
-        let (serial, triggers, lightbar) = {
-            let w = wanted();
-            if w.source.is_none() && w.lightbar.is_none() {
-                return;
-            }
-            if self
-                .pad
-                .as_ref()
-                .is_some_and(|p| p.serial == Some(w.serial))
-            {
-                return;
-            }
-            if self.retry.is_some_and(|t| t > Instant::now()) {
-                return;
-            }
-            (w.serial, w.triggers(), w.lightbar)
-        };
+        if w.source.is_none() && w.color().is_none() {
+            return;
+        }
+        if self.pad.as_ref().is_some_and(|p| p.serial == Some(w.serial)) ||
+            self.retry.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
         if self.pad.is_none() {
             self.retry = Some(Instant::now() + Duration::from_secs(2));
-            match open_selected(selected) {
+            match open(selected) {
                 Ok(Some(pad)) => self.pad = Some(pad),
                 Ok(None) => return,
                 Err(e) => {
@@ -574,11 +608,18 @@ impl Output {
         }
         self.retry = None;
         let pad = self.pad.as_mut().unwrap();
+        let triggers = w.triggers();
+        let lightbar = w.color();
         let out = resolve_trigger_transition(pad.sent, triggers);
+        if out == Triggers::default() && lightbar.is_none() {
+            pad.serial = Some(w.serial);
+            return;
+        }
         match pad.file.write_all(&dualsense_report(pad.bt, out, lightbar)) {
             Ok(()) => {
                 pad.sent = triggers;
-                pad.serial = Some(serial);
+                pad.serial = Some(w.serial);
+                pad.title_lit = w.lightbar.is_none() && lightbar.is_some();
                 self.warned = false;
             }
             Err(e) => {
@@ -608,14 +649,59 @@ mod tests {
     }
 
     #[test]
+    fn only_a_selected_writable_dualsense_activates_and_replays_on_reconnect() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+        let mut output = Output::default();
+        let path = Some(Path::new("selected"));
+        let w = Wanted { source: Some(TriggerSource::Title),
+                         hooked: Triggers { left: vibration(0.7), ..Default::default() },
+                         title_lightbar: Some([10, 20, 30]), ..Default::default() };
+        output.write_selected(1, path, Wanted::default(), |_| panic!("off must not open HID"));
+        output.write_selected(1, path, w, |_| Ok(None)); // non-Sony
+        assert!(!output.has_title_triggers(w));
+        for (generation, bt) in [(2, false), (4, true)] {
+            let (file, mut peer) = UnixStream::pair().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            output.write_selected(generation, path, w, |_| Ok(Some(OpenPad {
+                file: std::fs::File::from(OwnedFd::from(file)), bt,
+                sent: Triggers::default(), serial: None, title_lit: false,
+            })));
+            assert!(output.has_title_triggers(w));
+            assert!(!output.has_title_triggers(Wanted { source: None, ..w }));
+            let mut bytes = vec![0; if bt { 78 } else { 48 }];
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, dualsense_report(bt, w.hooked, w.title_lightbar));
+            output.write_selected(generation + 1, None, w, |_| panic!("disconnected"));
+            assert!(!output.has_title_triggers(w));
+            peer.read_exact(&mut bytes).unwrap();
+            let release = Triggers { left: effect_off(), ..Default::default() };
+            assert_eq!(bytes, dualsense_report(bt, release, Some(super::super::pad_effects::LIGHT_BAR_DEFAULT)));
+        }
+    }
+
+    #[test]
+    fn teardown_puts_back_the_light_bar_after_the_titles_colour() {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+        let (file, mut peer) = UnixStream::pair().unwrap();
+        drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
+            sent: Triggers::default(), serial: Some(1), title_lit: true });
+        let mut bytes = [0; 48];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes[0], 0x02);
+        assert_eq!(bytes[1], 0, "light-only mode leaves triggers untouched");
+        assert_eq!(bytes[2] & 0x04, 0x04, "light bar control");
+        assert_eq!(&bytes[45..48], &super::super::pad_effects::LIGHT_BAR_DEFAULT);
+    }
+
+    #[test]
     fn teardown_releases_effects_on_the_open_handle() {
         use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
         let (file, mut peer) = UnixStream::pair().unwrap();
         drop(OpenPad { file: std::fs::File::from(OwnedFd::from(file)), bt: false,
-            sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1) });
+            sent: Triggers { left: vibration(0.5), ..Default::default() }, serial: Some(1), title_lit: false });
         let mut bytes = [0; 48];
         peer.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes.as_slice(), dualsense_report(false, Triggers { left: effect_off(), right: effect_off() }, None));
+        assert_eq!(bytes.as_slice(), dualsense_report(false, Triggers { left: effect_off(), right: [0; 11] }, None));
     }
 
     #[test]
@@ -736,13 +822,24 @@ mod tests {
 
     #[test]
     fn the_source_chooses_the_effects() {
-        let mut w = Wanted { source: None, lightbar: None, hooked: Triggers::default(), levels: Triggers::default(), serial: 0 };
+        let mut w = Wanted::default();
         w.levels = Triggers { left: vibration(0.5), right: [0; 11] };
         assert_eq!(w.triggers(), Triggers::default(), "off: nothing");
         w.source = Some(TriggerSource::Title);
         assert_eq!(w.triggers(), w.levels, "no effect of the title's: the levels");
-        w.hooked = Triggers { left: [0; 11], right: effect_off() };
-        assert_eq!(w.triggers(), w.hooked, "the title's effects first");
+        w.hooked = Triggers { left: effect_off(), right: vibration(0.75) };
+        let active = w.triggers();
+        assert_eq!(active.left, w.levels.left);
+        assert_eq!(active.right, w.hooked.right);
+        w.hooked.right = effect_off();
+        assert_eq!(w.triggers(), w.levels, "released triggers restore the levels");
+        assert_eq!(resolve_trigger_transition(active, w.triggers()).right, effect_off());
+        w.levels.right = vibration(0.25);
+        assert_eq!(w.triggers().right, w.levels.right);
+        w.title_lightbar = Some([1, 2, 3]);
+        assert_eq!(w.color(), w.title_lightbar);
+        w.lightbar = Some([0, 0, 0]);
+        assert_eq!(w.color(), w.lightbar, "fixed black wins over title colours");
         w.source = Some(TriggerSource::Test);
         assert_eq!(w.triggers().left[0], 0x21);
         w.source = Some(TriggerSource::Demo);

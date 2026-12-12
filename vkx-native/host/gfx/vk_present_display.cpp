@@ -1,4 +1,5 @@
 #include "diag/diag.h"
+#include <SDL3/SDL_video.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <utility>
 
 #include "gfx/gfx_auditor.h"
+#include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_internal.h"
@@ -36,6 +38,76 @@ void VkDeviceContext::drain_hidden_releases(bool wait_all) {
         if (present_->swapchain != VK_NULL_HANDLE && !device_lost_.load(std::memory_order_acquire))
             (void)present_->swapchain_maint.release_image(present_->swapchain, idx);
     }
+}
+
+bool VkDeviceContext::ensure_picture_sampler() noexcept {
+    auto& pic = present_->picture;
+    if (pic.map)
+        return true;
+    if (pic.unavailable || !device_)
+        return false;
+    pic.unavailable = true; // until it is made: one attempt per run
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = VkDeviceSize(kPictureSampleBytes) * PresentState::kDisplaySlots;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    gpu_memory_.card().share_between_queues(bci);
+    if (vkCreateBuffer(device_, &bci, nullptr, &pic.buffer) != VK_SUCCESS) {
+        pic.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device_, pic.buffer, &req);
+    uint32_t mt = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mt == UINT32_MAX)
+        mt = find_memory_type(req.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = mt;
+    if (mt == UINT32_MAX ||
+        gpu_memory_.card().allocate(memory::MemClass::Internal, ai, &pic.memory) != VK_SUCCESS) {
+        pic.memory = VK_NULL_HANDLE;
+        vkDestroyBuffer(device_, pic.buffer, nullptr);
+        pic.buffer = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(device_, pic.buffer, pic.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, pic.memory, 0, VK_WHOLE_SIZE, 0, &pic.map) != VK_SUCCESS) {
+        pic.map = nullptr;
+        vkDestroyBuffer(device_, pic.buffer, nullptr);
+        gpu_memory_.card().free(pic.memory);
+        pic.buffer = VK_NULL_HANDLE;
+        pic.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    pic.unavailable = false;
+    return true;
+}
+
+void VkDeviceContext::read_picture_sample(uint32_t display_slot) noexcept {
+    auto& pic = present_->picture;
+    auto& p = pic.pending[display_slot];
+    if (!p.on)
+        return;
+    p.on = false;
+    if (!pic.map || device_lost_.load(std::memory_order_acquire))
+        return;
+    const auto* texels = static_cast<const uint8_t*>(pic.map) + size_t(display_slot) * kPictureSampleBytes;
+    const PictureSample s = classify_picture_sample(texels, kPictureSamples, p.format);
+    if (!s.read)
+        return;
+    const int lit = s.lit > 0 ? 1 : 0;
+    // Two sites, each limited on its own: the steady samples, and the turns between black and lit.
+    DIAG(gpu_present_picture, "frame=%llu lit=%u/%u max=%.3f mean=%.3f size=%ux%u format=%d skipping=%s",
+         static_cast<unsigned long long>(p.frame), s.lit, kPictureSamples, double(s.max_value), double(s.mean_value),
+         p.width, p.height, int(p.format), present_skip_name(p.skipping));
+    if (pic.last_lit != -1 && lit != pic.last_lit)
+        DIAG(gpu_present_picture, "frame=%llu became=%s lit=%u/%u max=%.3f skipping=%s",
+             static_cast<unsigned long long>(p.frame), lit ? "lit" : "black", s.lit, kPictureSamples,
+             double(s.max_value), present_skip_name(p.skipping));
+    pic.last_lit = lit;
 }
 
 void VkDeviceContext::drain_present_worker() {
@@ -233,8 +305,10 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
             present_->timing.clear_query_for_retry();
     };
 
-    DisplaySlot& dslot = present_->display_slots[present_->display_cursor++ % PresentState::kDisplaySlots];
+    const uint32_t dslot_index = present_->display_cursor++ % PresentState::kDisplaySlots;
+    DisplaySlot& dslot = present_->display_slots[dslot_index];
     wait_present_timeline(dslot.serial);
+    read_picture_sample(dslot_index); // the slot's last submission (and its sample copy) has finished
     const uint64_t wait_slot_ns = ps_lap();
 
     uint64_t recreate_ns = 0;
@@ -255,7 +329,12 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
             swapchain_needs_recreate_.store(false, std::memory_order_release);
         }
     } else {
-        drain_hidden_releases(/*wait_all=*/false);
+        // Images acquired for a hidden (or untransferable) frame go back only through this release. Waiting for every
+        // pending one before acquiring again keeps them from piling up: with releases still pending, the acquire
+        // below could reach the swapchain's limit and wait for an image only this thread can release, timing out
+        // after a second with the frame failed (issue #3's window test: about 20 of 70 hidden frames). Nothing
+        // waits when no release is pending.
+        drain_hidden_releases(/*wait_all=*/true);
         present_->swapchain_maint.reap();
         const bool surf_hdr10 = present_->surface_supports_hdr10.load(std::memory_order_acquire);
         const bool req_hdr10 = should_request_hdr10_swapchain(item.color_space, config_.display.hdr_mode, surf_hdr10);
@@ -361,7 +440,26 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
         return;
     }
 
+    // gpu.present_skipped: one line where a run of frames that never reach the display starts, one where it ends.
+    auto note_skip = [&](PresentSkip why) {
+        if (item.is_generated)
+            return;
+        const PresentSkipLog::Change c = present_->skip_log.note(why);
+        if (c.ended)
+            DIAG(gpu_present_skipped, "state=end reason=%s skipped=%llu frame=%llu",
+                 present_skip_name(c.ended_reason), static_cast<unsigned long long>(c.ended_count),
+                 static_cast<unsigned long long>(present_frame));
+        if (c.started) {
+            const uint64_t wf = window_state_.window ? uint64_t(SDL_GetWindowFlags(window_state_.window)) : 0;
+            DIAG(gpu_present_skipped, "state=start reason=%s frame=%llu flags=%s swapchain=%ux%u",
+                 present_skip_name(c.reason), static_cast<unsigned long long>(present_frame),
+                 window_flag_names(wf).c_str(), present_->swapchain_extent.width,
+                 present_->swapchain_extent.height);
+        }
+    };
+
     if (surface_minimized) {
+        note_skip(PresentSkip::zero_surface);
         dlss_->fg_metering_active = false;
         if (item.write_q0_serial > 0 && !device_lost_.load(std::memory_order_acquire))
             wait_queue_serial(0, item.write_q0_serial);
@@ -414,11 +512,29 @@ void VkDeviceContext::display_present_on_worker(DisplayItem& item) {
     const bool skip_present = release_instead_of_present || skip_present_untransferable;
     if (skip_present)
         dlss_->fg_metering_active = false;
+    if (surface_ != VK_NULL_HANDLE)
+        note_skip(hidden_release ? PresentSkip::hidden_window
+                  : skip_present ? PresentSkip::untransferable
+                                 : PresentSkip::none);
 
     vkResetCommandBuffer(dslot.cmd, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(dslot.cmd, &bi);
+    // gpu.present_picture: a sparse copy of the composed picture (the ring image is in TRANSFER_SRC_OPTIMAL, as for
+    // the copy to the swapchain below), read when this display slot comes round again.
+    if (!item.is_generated && picture_sample_due(++present_->picture.accepted) && ensure_picture_sampler()) {
+        VkBufferImageCopy regions[kPictureSamples];
+        const uint32_t n = picture_sample_regions(ring.width, ring.height, ring.format,
+                                                  VkDeviceSize(dslot_index) * kPictureSampleBytes, regions);
+        if (n) {
+            vkCmdCopyImageToBuffer(dslot.cmd, ring.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   present_->picture.buffer, n, regions);
+            cmd_copy_to_host_barrier(dslot.cmd);
+            present_->picture.pending[dslot_index] = {true, present_frame, ring.format, ring.width, ring.height,
+                                                      present_->skip_log.current()};
+        }
+    }
     if (!skip_present && (exact_copy || can_blit)) {
         const VkPipelineStageFlags2 dst_stage = can_blit ? VK_PIPELINE_STAGE_2_BLIT_BIT : VK_PIPELINE_STAGE_2_COPY_BIT;
         cmd_image_barrier(dslot.cmd,

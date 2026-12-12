@@ -131,7 +131,8 @@ class RunnerReadsTheSwitches(unittest.TestCase):
         runner = (root / "crates/nativ64-loader/src/bin/nativ64-run.rs").read_text()
         # Read elsewhere: nativ64's own (input, sound, threads, windows) or a variable the
         # environment hands to the driver.
-        elsewhere = {"NVPRESENT_ENABLE_SMOOTH_MOTION", "LARP_DSP_GAIN", "LARP_DSP_CONVOLVE"}
+        # LARP_PROMPTS: larp's button-prompt hook, placed under vkx too (nativ64-larp).
+        elsewhere = {"NVPRESENT_ENABLE_SMOOTH_MOTION", "LARP_DSP_GAIN", "LARP_DSP_CONVOLVE", "LARP_PROMPTS"}
         for s in TABLE.for_engine("vkx"):
             if not s.var or s.var in elsewhere or not s.var.startswith(("NATIV64_VKX_", "LARP_")):
                 continue
@@ -279,6 +280,24 @@ class Compose(EngineHome):
         self.assertEqual(env["NATIV64_GPU"], self.paths.card_name("nvidia"), "vkx's device: the NVIDIA card")
         # The larp values are still saved.
         self.assertEqual(self.c.store.values()["LARP_FRAME_RATE"], "60")
+
+    def test_prompts_and_dualsense_choices_survive_engine_changes(self):
+        prompts, triggers, light = "LARP_PROMPTS", "NATIV64_DS_TRIGGERS", "NATIV64_DS_LIGHTBAR"
+        for engine in ("larp", "vkx"):
+            self.c.set_engine(engine)
+            env = self.c.compose(RUN).environ({triggers: "1"})
+            self.assertNotIn(prompts, env)
+            self.assertNotIn(light, env)
+            self.assertEqual(env[triggers], "0")
+        for style in ("keys", "playstation", "xbox"):
+            for trigger, colour in (("0", "title"), ("1", "title"), ("1", "FF0080"), ("0", "off")):
+                selected = {prompts: style, triggers: trigger, light: colour}
+                self.c.store.set_many(selected)
+                for engine in ("larp", "vkx"):
+                    self.c.set_engine(engine)
+                    env = self.c.compose(RUN).environ({})
+                    self.assertEqual({k: env[k] for k in selected}, selected)
+                    self.assertNotIn("NATIV64_RUMBLE", env)
 
     def test_vkx_interface_defaults_on_and_can_be_switched_off(self):
         var = "NATIV64_VKX_INTERFACE_PLANE"

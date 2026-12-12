@@ -391,6 +391,18 @@ EV(gfx_audit_dump, "gfx.audit_dump", I, "-", "The opt-in graphics auditor wrote 
 EV(gfx_capture_burst, "gfx.capture_burst", I, "-", "Interactive F9 bug-capture burst armed for consecutive backbuffer and intermediate-pass frames.", "-")
 EV(gfx_diag_barriers, "gfx.diag_barriers", I, "-", "Interactive F10 diagnostic conservative-barriers mode toggled (ALL_COMMANDS full barriers).", "-")
 EV(gfx_window_input, "gfx.window_input", I, "-", "The window's keyboard reaching vkx: its first key, focus changes, each F9 and what became of it.", "-")
+EV(gfx_window_state, "gfx.window_state", I, "-",
+   "The window SDL gave vkx: once at creation (what=created: SDL version, video driver, fullscreen asked and granted, its screen and mode) and at each change that decides what reaches the screen (hidden or shown, fullscreen entered or left, another screen).",
+   "hidden=1 makes vkx release swapchain images instead of presenting them (gpu.present_skipped). fullscreen_wait_ms= and wait= say how long vkx waited for the compositor's fullscreen size and whether it came.")
+EV(gpu_swapchain, "gpu.swapchain", I, "-",
+   "A swapchain was created: its size, format, colour space, present mode and image count, with the window's pixel size and flags at that moment.",
+   "The line's n= (from the second on) counts the swapchains of the run. A size that differs from window_px= or a size change on every line points at resize churn.")
+EV(gpu_present_skipped, "gpu.present_skipped", W, "-",
+   "vkx stopped handing accepted frames to the display (state=start) or handed them over again (state=end, skipped= frames in between). The frame counters keep counting these frames.",
+   "reason=hidden_window: SDL reported the window hidden, minimized or occluded (flags= at the start). reason=untransferable: the picture's format or colour space does not fit the swapchain (gpu.frame_dropped present_mismatch).")
+EV(gpu_present_picture, "gpu.present_picture", I, "-",
+   "A sparse sample (8x8 texels) of the picture vkx hands to the display, after vkx's own overlay: about once a second, written for the first samples, then at powers of two and whenever it turns black or lit.",
+   "lit= counts samples whose colour is not black. lit=0 with presents running means the frames themselves are black (the title drew nothing visible), not that the display dropped them; lit>0 with a black screen points at presentation (see gpu.present_skipped, gpu.swapchain, gfx.window_state).")
 EV(gpu_texture_mip_stall, "gpu.texture_mip_stall", W, "-",
    "A streamed texture's mip-residency upgrade stayed unresolved past the stall threshold (default 120 presents).",
    "va=, img=, resident_rank=, requested_rank=, cap_rank=, unresolved_presents= name the stalled texture; inspect slot-70 streaming / DirectStorage queues.")

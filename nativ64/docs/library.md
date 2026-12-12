@@ -112,10 +112,16 @@ wheel around.
 `NATIV64_RUMBLE=1` (off by default, and never with `NATIV64_PAD=off`) sends the title's
 `SetRumbleState` motor levels to the pad as kernel force feedback: one `FF_RUMBLE` effect on
 the event node of js0, set from a thread of ours (`src/gameinput/rumble.rs`). A pad without
-force feedback or a node that cannot be opened for writing is one log line. A DualSense's
-light bar (`NATIV64_DS_LIGHTBAR=RRGGBB`) and adaptive triggers (asked for by a title's patches)
-go to its `/dev/hidraw*` node in Sony's output report, without the motor flags
-(`src/gameinput/playstation.rs`). Reading callbacks are stored and never fire.
+force feedback or a node that cannot be opened for writing is one log line.
+
+On either engine, `NATIV64_DS_TRIGGERS=1` enables game-controlled DualSense triggers.
+`NATIV64_DS_LIGHTBAR=title` follows the game's colours and resets to dim blue on normal
+exit. Use `NATIV64_DS_LIGHTBAR=RRGGBB` for a fixed colour instead. Neither option is on by
+default. The input hook checks the mapped build, source file and original handler before
+reading effects. `NATIV64_PAD_EFFECTS_LOG=1` logs trigger changes. Only the selected, writable
+DualSense advertises trigger motors. Each released trigger falls back to its own
+`SetRumbleState` level. The writer sends effects through `/dev/hidraw*` without setting
+the motor flags. Reading callbacks are stored and never fire.
 
 ### Direct mouse and keyboard prompts
 
@@ -143,7 +149,8 @@ and `HoldA` holds A. Without `SprintMode`, a custom sprint key still presses A.
 For a ground driver, forward and back become gas and brake. Left and right steer, and
 the interact key sounds the horn. These rules do not apply to a passenger or pilot.
 
-Set `LARP_PROMPTS=keys` to request key labels for supported static pad icons. If the icon
+Set `LARP_PROMPTS=keys` to request key labels for supported static pad icons, or
+`LARP_PROMPTS=playstation` for PlayStation symbols. Both engines support both styles. If the icon
 movie cannot be redrawn, the game keeps its original icons. A label names a button, not its current action. Animated prompts stay stock. Reconnecting a pad does not change
 the labels. Restart to change maps or prompt style.
 

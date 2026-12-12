@@ -150,7 +150,7 @@ class Window(TempHome):
                     self.assertGreaterEqual(b.width(), b.sizeHint().width(), (nav.tabText(i), b.text()))
 
     def test_window_title(self):
-        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.2")
+        self.assertEqual(self.w.windowTitle(), "nativ64 launcher 1.5.3")
 
     def test_choose_game_folder_writes_config_and_rechecks(self):
         game = self.root / "picked"

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <utility>
 
+#include "gfx/present_diag.h"
 #include "gfx/vk_backend.h"
 #include "gfx/vk_dlss_state.h"
 #include "gfx/vk_present_state.h"
@@ -692,6 +693,47 @@ void VkDeviceContext::refresh_window_hdr_state() noexcept {
     present_->display_hdr_max_nits.store(max_nits, std::memory_order_release);
 }
 
+void VkDeviceContext::log_window_created(bool visible, int32_t pixel_w, int32_t pixel_h, VkExtent2D latched,
+                                         uint64_t wait_ns, bool still_pending) {
+    SDL_Window* const w = window_state_.window;
+    if (!w)
+        return;
+    const int v = SDL_GetVersion();
+    const SDL_WindowFlags wf = SDL_GetWindowFlags(w);
+    const SDL_DisplayID did = SDL_GetDisplayForWindow(w);
+    const char* name = did ? SDL_GetDisplayName(did) : nullptr;
+    const SDL_DisplayMode* dm = did ? SDL_GetCurrentDisplayMode(did) : nullptr;
+    int screens = 0;
+    if (SDL_DisplayID* list = SDL_GetDisplays(&screens))
+        SDL_free(list);
+    const bool fullscreen = (wf & SDL_WINDOW_FULLSCREEN) != 0;
+    window_state_.fullscreen_said = fullscreen;
+    window_state_.display_said = did;
+    const std::string& asked = config_.output_name;
+    const char* match = asked.empty() ? "-" : (name && asked == name) ? "yes" : "no";
+    const char* wait = !(visible && config_.display.fullscreen) ? "none" : still_pending ? "timed_out" : "done";
+    DIAG_ALWAYS(gfx_window_state,
+                "what=created sdl=%d.%d.%d driver=%s visible=%u fullscreen_asked=%u fullscreen=%u flags=%s "
+                "window_px=%dx%d latched=%ux%u fullscreen_wait_ms=%.0f wait=%s screen=\"%s\" screens=%d "
+                "mode=%dx%d@%.2f density=%.2f output_asked=\"%s\" output_match=%s",
+                SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v),
+                window_state_.video_driver.c_str(), unsigned(visible), unsigned(config_.display.fullscreen),
+                unsigned(fullscreen), window_flag_names(wf).c_str(), pixel_w, pixel_h, latched.width, latched.height,
+                double(wait_ns) / 1e6, wait, quoted_field(name).c_str(), screens, dm ? dm->w : 0, dm ? dm->h : 0,
+                dm ? double(dm->refresh_rate) : 0.0, dm ? double(dm->pixel_density) : 0.0,
+                quoted_field(asked.c_str()).c_str(), match);
+}
+
+void VkDeviceContext::log_window_change(const char* event, bool hidden) {
+    if (!window_state_.window)
+        return;
+    // Reads only (the present worker calls it from create_swapchain while the pumping thread may call it too).
+    const SDL_WindowFlags wf = SDL_GetWindowFlags(window_state_.window);
+    DIAG(gfx_window_state, "what=%s hidden=%u fullscreen=%u flags=%s window_px=%ux%u", event, unsigned(hidden),
+         unsigned((wf & SDL_WINDOW_FULLSCREEN) != 0), window_flag_names(wf).c_str(),
+         window_pixel_w_.load(std::memory_order_acquire), window_pixel_h_.load(std::memory_order_acquire));
+}
+
 DisplayHdrState VkDeviceContext::display_hdr_state() const noexcept {
     DisplayHdrState st{};
     const HdrMode mode = config_.display.hdr_mode;
@@ -896,8 +938,9 @@ bool VkDeviceContext::create_swapchain(uint32_t w, uint32_t h) {
     dlss_->fg_metering_active = false;
     if (window_state_.window) {
         const SDL_WindowFlags wf = SDL_GetWindowFlags(window_state_.window);
-        window_hidden_.store((wf & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) != 0,
-                             std::memory_order_release);
+        const bool hidden = (wf & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) != 0;
+        if (window_hidden_.exchange(hidden, std::memory_order_acq_rel) != hidden)
+            log_window_change("swapchain_flags", hidden);
     }
     if (present_->timing_ok) {
         VkPresentStageFlagsEXT stages = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
@@ -916,6 +959,22 @@ bool VkDeviceContext::create_swapchain(uint32_t w, uint32_t h) {
         }
     } else {
         display_target_vrr_.store(false, std::memory_order_release);
+    }
+    {
+        char surface_extent[32];
+        if (surface_extent_authoritative)
+            std::snprintf(surface_extent, sizeof surface_extent, "%ux%u", caps.currentExtent.width,
+                          caps.currentExtent.height);
+        else
+            std::snprintf(surface_extent, sizeof surface_extent, "any");
+        const SDL_WindowFlags wf = window_state_.window ? SDL_GetWindowFlags(window_state_.window) : 0;
+        DIAG(gpu_swapchain,
+             "extent=%ux%u surface_extent=%s format=%d colour_space=%d mode=%s images=%u timing=%u "
+             "transfer_src=%u window_px=%ux%u flags=%s",
+             next_extent.width, next_extent.height, surface_extent, int(chosen.format),
+             int(chosen.colorSpace), present_mode_name(pm), ni, unsigned(present_->timing_ok),
+             unsigned(present_->swapchain_transfer_src), window_pixel_w_.load(std::memory_order_acquire),
+             window_pixel_h_.load(std::memory_order_acquire), window_flag_names(wf).c_str());
     }
     return true;
 }
@@ -1028,19 +1087,58 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
         }
         if (config_.on_window_event)
             config_.on_window_event(&ev);
+        // gfx.window_state: the event's name, for the changes that decide what reaches the screen.
+        auto event_name = [](uint32_t type) -> const char* {
+            switch (type) {
+            case SDL_EVENT_WINDOW_MINIMIZED:
+                return "minimized";
+            case SDL_EVENT_WINDOW_HIDDEN:
+                return "hidden";
+            case SDL_EVENT_WINDOW_OCCLUDED:
+                return "occluded";
+            case SDL_EVENT_WINDOW_RESTORED:
+                return "restored";
+            case SDL_EVENT_WINDOW_SHOWN:
+                return "shown";
+            case SDL_EVENT_WINDOW_EXPOSED:
+                return "exposed";
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+                return "enter_fullscreen";
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                return "leave_fullscreen";
+            default:
+                return "other";
+            }
+        };
         if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || ev.type == SDL_EVENT_WINDOW_RESIZED ||
             ev.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || ev.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
             ev.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
             refresh_window_pixels();
             swapchain_needs_recreate_.store(true, std::memory_order_release);
+            const bool fullscreen = (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_FULLSCREEN) != 0;
+            if (fullscreen != window_state_.fullscreen_said) {
+                window_state_.fullscreen_said = fullscreen;
+                log_window_change(event_name(ev.type), window_hidden_.load(std::memory_order_acquire));
+            }
         } else if (ev.type == SDL_EVENT_WINDOW_HDR_STATE_CHANGED || ev.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) {
             const bool prev_hdr = present_->display_hdr_enabled.load(std::memory_order_acquire);
             refresh_window_hdr_state();
             if (prev_hdr != present_->display_hdr_enabled.load(std::memory_order_acquire))
                 swapchain_needs_recreate_.store(true, std::memory_order_release);
+            if (const SDL_DisplayID did = SDL_GetDisplayForWindow(window_state_.window);
+                did != 0 && did != window_state_.display_said) {
+                window_state_.display_said = did;
+                const char* name = SDL_GetDisplayName(did);
+                const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(did);
+                DIAG(gfx_window_state, "what=screen screen=\"%s\" mode=%dx%d@%.2f density=%.2f hdr=%u",
+                     quoted_field(name).c_str(), dm ? dm->w : 0, dm ? dm->h : 0, dm ? double(dm->refresh_rate) : 0.0,
+                     dm ? double(dm->pixel_density) : 0.0,
+                     unsigned(present_->display_hdr_enabled.load(std::memory_order_acquire)));
+            }
         } else if (ev.type == SDL_EVENT_WINDOW_MINIMIZED || ev.type == SDL_EVENT_WINDOW_HIDDEN ||
                    ev.type == SDL_EVENT_WINDOW_OCCLUDED) {
-            window_hidden_.store(true, std::memory_order_release);
+            if (!window_hidden_.exchange(true, std::memory_order_acq_rel))
+                log_window_change(event_name(ev.type), true);
             SDL_EnableScreenSaver();
         } else if (ev.type == SDL_EVENT_WINDOW_RESTORED || ev.type == SDL_EVENT_WINDOW_SHOWN ||
                    ev.type == SDL_EVENT_WINDOW_EXPOSED) {
@@ -1048,6 +1146,7 @@ void VkDeviceContext::pump_window_events(int wait_timeout_ms) {
             if (was_hidden) {
                 refresh_window_pixels();
                 swapchain_needs_recreate_.store(true, std::memory_order_release);
+                log_window_change(event_name(ev.type), false);
             }
             if ((SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_INPUT_FOCUS) != 0)
                 SDL_DisableScreenSaver();

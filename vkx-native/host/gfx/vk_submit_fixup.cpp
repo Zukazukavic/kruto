@@ -1571,7 +1571,7 @@ void VkDeviceContext::destroy_tex_staging_pool() {
 }
 
 void VkDeviceContext::refresh_guest_image_locked(Image* img, VkCommandBuffer cmd, Retire& entry) {
-    if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+    if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
         char buf[280];
         std::snprintf(buf, sizeof buf,
                       "cpu detile of a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): raw bpe "
@@ -1735,7 +1735,7 @@ bool VkDeviceContext::enqueue_direct_image_uploads(const vk_detail::DirectImageU
             return false;
         if (img->type == VK_IMAGE_TYPE_3D ? (r.layer != 0) : (r.layer >= std::max(1u, img->layers)))
             return false;
-        if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+        if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
             char buf[280];
             std::snprintf(buf, sizeof buf,
                           "direct image upload into a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): "
@@ -1890,7 +1890,7 @@ bool VkDeviceContext::enqueue_direct_linear_texture_upload(Image* img, const voi
         return false;
     if (img->xg_desc.layout != kXgLayoutLinear && img->xg_desc.layout != kXgLayoutRowMajor)
         return false;
-    if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+    if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
         char buf[280];
         std::snprintf(buf, sizeof buf,
                       "direct linear upload into a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): raw "

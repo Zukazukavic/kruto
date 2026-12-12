@@ -1,5 +1,27 @@
 # Release notes
 
+## 1.5.3
+
+- Both engines can show PlayStation button prompts. Under **Settings > Controls**, you can also
+  let the game control the adaptive triggers and light bar on a DualSense or DualSense Edge.
+  Each option is independent and off by default. The effects need write access to the selected
+  controller's `hidraw` device. Thanks to deadkid15 for the controller changes in PR #5.
+- On GPUs that support native A8 render targets, vkx now writes alpha correctly when drawing
+  the Settings menu. This addresses missing menu content reported in #4.
+- vkx now releases pending swapchain images before requesting another one when the window is
+  hidden. This fixes a timeout when minimizing or hiding the window. The log now records window
+  state, skipped frames and a brightness sample to help diagnose black screens.
+- Both engines now handle a startup crash on CPUs that cannot execute the game's `CLWB`
+  cache write-back instructions.
+
+### Still open
+
+- The fullscreen black screen and native 4K ghosting in #3 are still under investigation.
+  For ghosting above 2560x1440, try a 4K DLSS or FSR preset instead of native rendering.
+  The larp log now identifies render targets that still use a lower resolution.
+- For a black screen with vkx on RTX 30- or 40-series cards, select **larp** on Play.
+  This release does not fix #6.
+
 ## 1.5.2
 
 - **Engine selection.** The launcher now defaults to vkx only on detected GeForce RTX 50-series

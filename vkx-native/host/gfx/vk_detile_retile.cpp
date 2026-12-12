@@ -56,7 +56,7 @@ void VkDeviceContext::set_cpu_read_retile_hook_for_test(std::function<void()> ho
 }
 
 RetileReadback VkDeviceContext::prepare_retile_readback(Image* img, uint32_t mip_mask) {
-    if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+    if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
         char buf[280];
         std::snprintf(buf, sizeof buf,
                       "re-tile readback of a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): raw bpe "
@@ -172,7 +172,7 @@ RetileReadback VkDeviceContext::prepare_retile_readback(Image* img, uint32_t mip
 void VkDeviceContext::record_retile_copy(Image* img, const RetileReadback& r, VkCommandBuffer cmd) {
     if (r.outputs.empty() || r.staging.buffer == VK_NULL_HANDLE)
         return;
-    if (__builtin_expect(img->format != map_dxgi_format_strict(img->dxgi_format), 0)) {
+    if (__builtin_expect(!vk_format_holds_dxgi_bytes(img->format, img->dxgi_format), 0)) {
         char buf[280];
         std::snprintf(buf, sizeof buf,
                       "re-tile copy out of a stand-in image at 0x%llx (DXGI format %u held in VkFormat %d): raw bpe "

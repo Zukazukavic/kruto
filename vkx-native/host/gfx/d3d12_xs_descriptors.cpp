@@ -493,7 +493,12 @@ VkFormat view_format(const SrvImageMeta& img, uint32_t dxgi) {
     if (f == VK_FORMAT_UNDEFINED)
         stopf(0, "a view of DXGI format %u", dxgi);
     if (f == map_dxgi_format_strict(img.dxgi_format))
-        return img.format; // the image's own format (a depth view of the D16S8 stand-in, a held render target)
+        // The image's own format (a depth view of the D16S8 stand-in, a held render target; an R8_UNORM or A8_UNORM view
+        // of an A8_UNORM render target held as VK_FORMAT_A8_UNORM, whose channel apply_srv_swizzle moves to where the
+        // view's format reads it).
+        return img.format;
+    // Any other view of a render target held in another format, VK_FORMAT_A8_UNORM included: that format is alone in
+    // its compatibility class (8-bit alpha), so no view of another format can be made of it.
     if (!(img.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && img.format != map_dxgi_format_strict(img.dxgi_format))
         stopf(0,
               "a view of DXGI format %u of a render target of DXGI format %u held in VkFormat %d on this card "
@@ -548,18 +553,12 @@ ViewKey whole_view(Image* img) {
     return k;
 }
 
-// Applies D3D12 Shader4ComponentMapping and format-specific logical channel bases (A8_UNORM held in R8_UNORM has
-// logical {0,0,0,R}; G8 stencil-plane SRVs DXGI 22/47/120 held in VK_IMAGE_ASPECT_STENCIL_BIT have logical {0,R,0,1})
-// onto a sampled ViewKey's VkComponentMapping. Identity mapping stays all-zero so views share entries cleanly.
+// Applies D3D12 Shader4ComponentMapping and format-specific logical channel bases (srv_channel_base: A8_UNORM held in
+// R8_UNORM has logical {0,0,0,R}, R8_UNORM of an A8_UNORM render target held in VK_FORMAT_A8_UNORM {A,0,0,1}; G8
+// stencil-plane SRVs DXGI 22/47/120 held in VK_IMAGE_ASPECT_STENCIL_BIT have logical {0,R,0,1}) onto a sampled
+// ViewKey's VkComponentMapping. k.format is the view's format. Identity mapping stays all-zero so views share entries.
 void apply_srv_swizzle(ViewKey& k, uint32_t dxgi_fmt, uint32_t mapping) {
-    const std::array<VkComponentSwizzle, 4> base =
-        dxgi_fmt == 65u ? std::array<VkComponentSwizzle, 4>{VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
-                                                            VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R}
-        : (dxgi_fmt == 22u || dxgi_fmt == 47u || dxgi_fmt == 120u)
-            ? std::array<VkComponentSwizzle, 4>{VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R,
-                                                VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE}
-            : std::array<VkComponentSwizzle, 4>{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
-                                                VK_COMPONENT_SWIZZLE_A};
+    const std::array<VkComponentSwizzle, 4> base = srv_channel_base(dxgi_fmt, k.format);
     const uint32_t m = mapping ? mapping : 0x1688u; // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
     bool non_id = false;
     uint8_t out[4]{};

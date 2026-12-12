@@ -38,10 +38,6 @@ pub enum Style {
 
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "only the Windows hook redraws the movie")
-    )]
     pub(crate) fn redraw(
         self,
         movie: &[u8],
@@ -492,19 +488,25 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// Redraw keyboard labels using host-provided outlines. The caller must keep the
-/// stock movie on error. Unlike a partial preview, a missing glyph refuses the
-/// whole substitution. Reparse before exposing any replacement to the title.
+/// Keep the keyboard-only entry point for existing callers.
 pub fn checked_key_caps(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
-    let missing = std::cell::Cell::new(false);
-    let drawn = key_caps(movie, &|c| {
-        let shape = glyph(c);
-        if shape.is_none() { missing.set(true); }
-        shape
-    })?;
-    if missing.get() { return Err(Refusal::NothingDrawn); }
-    if !same_movie(movie, &drawn) { return Err(Refusal::Unreadable); }
-    Ok(drawn)
+    Style::KeyCaps.checked_redraw(movie, glyph)
+}
+
+impl Style {
+    /// Reject the whole redraw if a glyph is missing or the movie fails to reparse.
+    /// The caller keeps the original movie on refusal.
+    pub fn checked_redraw(self, movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
+        let missing = std::cell::Cell::new(false);
+        let drawn = self.redraw(movie, &|c| {
+            let shape = glyph(c);
+            if shape.is_none() { missing.set(true); }
+            shape
+        })?;
+        if missing.get() { return Err(Refusal::NothingDrawn); }
+        if !same_movie(movie, &drawn) { return Err(Refusal::Unreadable); }
+        Ok(drawn)
+    }
 }
 
 fn same_movie(original: &[u8], drawn: &[u8]) -> bool {

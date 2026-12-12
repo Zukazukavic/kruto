@@ -497,7 +497,7 @@ void Translator::clear_dsv(const CmdClearDsv* c) {
 // render to in its own format, VkDeviceContext::render_format): its bytes are not the console's, so a raw copy of them
 // would need a conversion that is not built.
 bool held_in_standin(const Image* img) {
-    return img->format != map_dxgi_format_strict(img->dxgi_format);
+    return !vk_format_holds_dxgi_bytes(img->format, img->dxgi_format);
 }
 
 void Translator::copy_buffer_image(const CmdCopyBufferImage* c, bool to_image) {

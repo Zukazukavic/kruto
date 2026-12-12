@@ -1246,6 +1246,17 @@ bool vk_formats_view_compatible(VkFormat image_format, VkFormat view_format,
 }
 
 bool VkDeviceContext::image_view_compatible(const Image& im, const D3D12ResourceDesc& want) const {
+    // An A8_UNORM render target is held in VK_FORMAT_A8_UNORM where the card can (held_image_format), and that format is
+    // alone in its compatibility class. A render target `want` must be held as the image is, for its pipelines draw in
+    // that format; a sampled one reads it through an A8_UNORM view, or an R8_UNORM one through srv_channel_base.
+    if (im.format == VK_FORMAT_A8_UNORM || ((want.flags & 1u) && want.format == 65u)) {
+        if (want.flags & 1u) {
+            if (held_image_format(want) != im.format)
+                return false;
+        } else if (want.format != 65u && want.format != 60u && want.format != 61u) {
+            return false;
+        }
+    }
     if (image_desc_matches_for_sharing(im.xg_desc, want))
         return true;
     // P0-05: Another format the image's bytes can be viewed as: same extent, mips, samples and layout; neither a depth

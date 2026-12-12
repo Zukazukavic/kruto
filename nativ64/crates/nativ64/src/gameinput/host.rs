@@ -795,6 +795,7 @@ pub fn init_host_pad() -> impl Drop {
                     watch.as_ref().map_or(-1, AsRawFd::as_raw_fd),
                 );
             }
+            sony.update(host.generation(), None);
         })
         .map_err(|e| {
             ACTIVE.store(false, Ordering::Release);

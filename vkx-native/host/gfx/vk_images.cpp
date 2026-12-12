@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -282,6 +283,13 @@ VkFormat uint_format_of_size(uint32_t bytes) {
 VkFormat VkDeviceContext::render_format(VkFormat f) const {
     constexpr VkFormatFeatureFlags2 both =
         VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+    if (f == VK_FORMAT_A8_UNORM) { // an A8_UNORM render target (map_dxgi_render_target_format)
+        const VkFormat held = a8_render_target_format(format_features(VK_FORMAT_A8_UNORM));
+        static std::atomic<bool> told{false};
+        if (held != VK_FORMAT_A8_UNORM && !told.exchange(true, std::memory_order_relaxed))
+            DIAG(gpu_degraded, "what=a8_render_targets_in_r8 reason=no_a8_attachment_features");
+        return held;
+    }
     if ((format_features(f) & both) == both)
         return f;
     VkFormat wide = VK_FORMAT_UNDEFINED;
@@ -452,14 +460,22 @@ bool VkDeviceContext::check_image_format_properties(const VkImageCreateInfo& ici
            ici.mipLevels <= ifp.maxMipLevels && ici.arrayLayers <= ifp.maxArrayLayers;
 }
 
+VkFormat VkDeviceContext::held_image_format(const D3D12ResourceDesc& game_desc) const {
+    const uint32_t dxgi = depth_held_format(game_desc.format, game_desc.flags);
+    // A render target is held in the format its pipelines draw in (A8_UNORM as A8: map_dxgi_render_target_format).
+    VkFormat format = device_format((game_desc.flags & 1u) ? map_dxgi_render_target_format(dxgi)
+                                                            : map_dxgi_format_strict(dxgi));
+    if (game_desc.flags & 5u) // a render target or unordered access: held where the card cannot do both in its own format
+        format = render_format(format);
+    return format;
+}
+
 bool VkDeviceContext::prepare_image(const D3D12ResourceDesc& game_desc, Image& img, VkImageCreateInfo& ici,
                                     VkImageFormatListCreateInfo& fmt_list, std::string& why) const {
     char buf[256];
     D3D12ResourceDesc desc = game_desc;
     desc.format = depth_held_format(game_desc.format, game_desc.flags);
-    VkFormat format = device_format(map_dxgi_format_strict(desc.format));
-    if (desc.flags & 5u) // a render target or unordered access: held where the card cannot do both in its own format
-        format = render_format(format);
+    const VkFormat format = held_image_format(game_desc);
     if (format == VK_FORMAT_UNDEFINED) {
         std::snprintf(buf, sizeof buf, "DXGI format %u has no Vulkan format", desc.format);
         why = buf;
@@ -575,7 +591,7 @@ bool VkDeviceContext::prepare_image(const D3D12ResourceDesc& game_desc, Image& i
         ici.flags |= VK_IMAGE_CREATE_ALIAS_SINGLE_LAYER_DESCRIPTOR_BIT_KHR;
     const FormatMetrics fm = format_metrics(desc.format);
     const bool compressed = fm.is_bc;
-    const bool standin_widened = !is_depth && format != map_dxgi_format_strict(desc.format);
+    const bool standin_widened = !is_depth && !vk_format_holds_dxgi_bytes(format, desc.format);
     const VkImageCreateFlags base_geom_flags = ici.flags;
     const VkImageUsageFlags base_usage = usage;
 

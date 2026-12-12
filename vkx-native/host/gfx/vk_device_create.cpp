@@ -149,6 +149,8 @@ bool VkDeviceContext::create_instance_and_device() {
                     pw = 0;
                     ph = 0;
                 }
+                uint64_t fs_wait_ns = 0;
+                bool fs_pending = false;
                 if (mode == WindowMode::Visible && config_.display.fullscreen) {
                     if (const SDL_DisplayID did = SDL_GetDisplayForWindow(window_state_.window)) {
                         if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(did); dm && dm->w > 0 && dm->h > 0) {
@@ -161,7 +163,8 @@ bool VkDeviceContext::create_instance_and_device() {
                     // the compositor delivers the fullscreen xdg_toplevel.configure. Pump/wait briefly (bounded to 300
                     // ms) so we latch the real fullscreen pixel extent when configure is pending.
                     constexpr uint64_t kFullscreenWaitBudgetNs = 300'000'000ull;
-                    const uint64_t deadline_ns = SDL_GetTicksNS() + kFullscreenWaitBudgetNs;
+                    const uint64_t wait_start_ns = SDL_GetTicksNS();
+                    const uint64_t deadline_ns = wait_start_ns + kFullscreenWaitBudgetNs;
                     while (fullscreen_configure_pending(
                         (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_FULLSCREEN) != 0, pw, ph, initial_dm_w,
                         initial_dm_h, config_.width, config_.height)) {
@@ -180,6 +183,10 @@ bool VkDeviceContext::create_instance_and_device() {
                             break;
                         SDL_Delay(10);
                     }
+                    fs_wait_ns = SDL_GetTicksNS() - wait_start_ns;
+                    fs_pending = fullscreen_configure_pending(
+                        (SDL_GetWindowFlags(window_state_.window) & SDL_WINDOW_FULLSCREEN) != 0, pw, ph, initial_dm_w,
+                        initial_dm_h, config_.width, config_.height);
                 }
                 const VkExtent2D init_px =
                     resolve_initial_window_pixel_extent(mode == WindowMode::Visible, config_.display.fullscreen, pw, ph,
@@ -188,6 +195,7 @@ bool VkDeviceContext::create_instance_and_device() {
                     window_pixel_w_.store(init_px.width, std::memory_order_release);
                     window_pixel_h_.store(init_px.height, std::memory_order_release);
                 }
+                log_window_created(mode == WindowMode::Visible, pw, ph, init_px, fs_wait_ns, fs_pending);
                 refresh_window_hdr_state();
                 uint32_t n = 0;
                 const char* const* e = SDL_Vulkan_GetInstanceExtensions(&n);

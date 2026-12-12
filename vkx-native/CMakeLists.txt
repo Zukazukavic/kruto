@@ -275,6 +275,14 @@ if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_hdr_wayland_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
+# The black-screen run-log diagnostics (present_diag.h): names, skipped-present runs, the picture sample. No device.
+add_executable(vkx_present_diag_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/present_diag_test.cpp)
+target_include_directories(vkx_present_diag_test PRIVATE ${H})
+target_link_libraries(vkx_present_diag_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_present_diag_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
 # PresentX interface failures with test Vulkan entry points, no device.
 add_executable(vkx_interface_plane_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/interface_plane_test.cpp)
 target_include_directories(vkx_interface_plane_test PRIVATE ${G}/translator/include ${CMAKE_CURRENT_SOURCE_DIR}/shim/app ${H}/app)
@@ -286,6 +294,14 @@ target_include_directories(vkx_custom_shader_skip_test PRIVATE ${H})
 target_link_libraries(vkx_custom_shader_skip_test PRIVATE vkx)
 if(VKX_DLSS_SDK_DIR)
     target_link_libraries(vkx_custom_shader_skip_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
+endif()
+
+# A8_UNORM render targets (issue #4): drawn, held and read back as the console does, without a device.
+add_executable(vkx_a8_render_target_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/a8_render_target_test.cpp)
+target_include_directories(vkx_a8_render_target_test PRIVATE ${H})
+target_link_libraries(vkx_a8_render_target_test PRIVATE vkx)
+if(VKX_DLSS_SDK_DIR)
+    target_link_libraries(vkx_a8_render_target_test PRIVATE ${VKX_DLSS_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a)
 endif()
 
 # Their handler tests for the groups vkx places (tests/handlers, ported by tools/port_handler_tests.py), against the

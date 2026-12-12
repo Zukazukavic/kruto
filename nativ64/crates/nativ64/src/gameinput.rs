@@ -89,6 +89,7 @@ mod sdl;
 pub mod mnk;
 pub mod menumouse;
 pub mod pad;
+pub mod pad_effects;
 pub mod playstation;
 mod rumble;
 
@@ -969,21 +970,24 @@ const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 const DEVICE_SLOTS: usize = 21;
 type DeviceObject = ComObject<Table<DEVICE_SLOTS>, DeviceInfo>;
 
-/// The virtual gamepad: made once, with a reference of its own so a title's last release of the
-/// reference it was handed does not free it.
-static DEVICE: LazyLock<usize> = LazyLock::new(|| {
+fn pad_info(rumble_motors: u32) -> DeviceInfo {
     let mut id = [0u8; 32];
     id[..7].copy_from_slice(b"nativ64");
     id[31] = 1;
-    let info = DeviceInfo {
+    DeviceInfo {
         size: size_of::<DeviceInfo>() as u32,
         id,
         root_id: id,
         supported_input: KIND_GAMEPAD,
-        // Low and high frequency; and the triggers when a DualSense takes the title's effects.
-        rumble_motors: if playstation::title_triggers() { 0xF } else { 0x3 },
+        rumble_motors,
         ..DeviceInfo::default()
-    };
+    }
+}
+
+/// The virtual gamepad: made once, with a reference of its own so a title's last release of the
+/// reference it was handed does not free it.
+static DEVICE: LazyLock<usize> = LazyLock::new(|| {
+    let info = pad_info(0x3);
     let device = DeviceObject::create(&DEVICE_VTBL, &[], info);
     // SAFETY: just made.
     unsafe { add_ref(device) };
@@ -1014,8 +1018,15 @@ extern "win64" fn unsupported<const WHICH: u8, const SLOT: usize>(_: *mut c_void
 }
 
 extern "win64" fn device_info(this: Device) -> *const DeviceInfo {
-    // SAFETY: the device object.
-    unsafe { &(*this).data }
+    // Keep both snapshots immutable: a guest can retain the previous pointer
+    // across a hotplug. Only a selected, writable DualSense gets trigger motors.
+    static WITH_TRIGGERS: LazyLock<DeviceInfo> = LazyLock::new(|| pad_info(0xF));
+    if playstation::title_triggers() {
+        &*WITH_TRIGGERS
+    } else {
+        // SAFETY: the device object.
+        unsafe { &(*this).data }
+    }
 }
 extern "win64" fn device_status(_: Device) -> u32 {
     STATUS_CONNECTED

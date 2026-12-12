@@ -2643,6 +2643,15 @@ fn hand_out_resource(
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
             drop(object_changed(resource.data() as u64));
+            crate::nativesize::target_made(
+                desc.dimension,
+                desc.width,
+                desc.height,
+                desc.format,
+                desc.flags,
+                desc.mip_levels,
+                desc.depth_or_array_size,
+            );
         }
     }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:

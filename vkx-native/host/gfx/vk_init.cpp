@@ -1051,6 +1051,15 @@ void VkDeviceContext::shutdown() {
         if (profile_.metrics.pool)
             vkDestroyQueryPool(device_, profile_.metrics.pool, nullptr);
         profile_.metrics.reset();
+        if (auto& pic = present_->picture; pic.buffer || pic.memory) {
+            if (pic.map)
+                vkUnmapMemory(device_, pic.memory);
+            if (pic.buffer)
+                vkDestroyBuffer(device_, pic.buffer, nullptr);
+            if (pic.memory)
+                gpu_memory_.card().free(pic.memory);
+            pic = {};
+        }
         if (present_->display_pool)
             vkDestroyCommandPool(device_, present_->display_pool, nullptr);
         present_->display_pool = VK_NULL_HANDLE;

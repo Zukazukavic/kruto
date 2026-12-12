@@ -664,16 +664,17 @@ choices = [
 
 [[switch]]
 var = "LARP_PROMPTS"
-engines = ["larp"]
+engines = ["larp", "vkx"]
 group = "console"
 page = "controls"
 section = "Keyboard and mouse"
 label = "Button prompts"
-description = "Keyboard shows keys for pad buttons using the active bindings at startup. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
+description = "Keyboard shows keys for pad buttons using the active bindings at startup. PlayStation shows cross, circle, square, triangle, L1/R1/L2/R2, the touchpad and Options. Animated prompts stay unchanged. Does not switch with the controller or require the direct mouse camera."
 default = ""
 choices = [
   { value = "", label = "Use environment (normally stock)" },
   { value = "xbox", label = "Stock" }, { value = "keys", label = "Keyboard" },
+  { value = "playstation", label = "PlayStation" },
 ]
 
 [[switch]]
@@ -782,16 +783,30 @@ choices = [
 ]
 
 [[switch]]
+var = "NATIV64_DS_TRIGGERS"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense adaptive triggers"
+description = "Let the game control L2 and R2 on the selected DualSense or DualSense Edge. Requires write access to the pad's hidraw device. Gamepad rumble is separate."
+default = "0"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "Game controlled" },
+]
+
+[[switch]]
 var = "NATIV64_DS_LIGHTBAR"
 group = "console"
 page = "controls"
 section = "Controller"
 label = "DualSense light bar"
-description = "A colour for a DualSense's light bar, as RRGGBB or a name. Type a colour in the box. Needs write access to the pad's hidraw node, which Steam's udev rules give."
+description = "Let the game set the light bar, choose a fixed colour or type RRGGBB. Requires write access to the selected pad's hidraw device. Game controlled resets to dim blue on exit."
 default = ""
 free = true
 choices = [
   { value = "", label = "As the pad has it" },
+  { value = "title", label = "Game controlled" },
   { value = "red", label = "Red" },
   { value = "amber", label = "Amber" },
   { value = "magenta", label = "Magenta" },
