@@ -57,13 +57,20 @@ fi
 if [[ $DO_TAG -eq 1 ]]; then
     # Tag on the current HEAD and push everything.
     command -v gh >/dev/null || die "gh is needed to create the release"
+    repo=$(gh repo view --json nameWithOwner -q .nameWithOwner)
     git fetch origin
+
+    # A clone by tag (or a detached checkout) has no branch to push: make one.
     BRANCH=$(git rev-parse --abbrev-ref HEAD)
+    if [[ $BRANCH == "HEAD" ]]; then
+        BRANCH="release/$TAG"
+        git switch -c "$BRANCH"
+    fi
     [[ $BRANCH != "main" ]] || die "do not tag main directly: run this from a release branch"
 
     git add -A
     git commit -m "release: $VERSION" --allow-empty || true
-    git push origin "$BRANCH"
+    git push -u origin "$BRANCH"
 
     if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
         git tag -a "$TAG" -m "nativ64 $VERSION"
@@ -73,24 +80,30 @@ if [[ $DO_TAG -eq 1 ]]; then
     fi
 
     # The GitHub release with both artifacts attached (source archives are added by GitHub too).
-    gh release create "$TAG" \
-        --repo "$(gh repo view --json nameWithOwner -q .nameWithOwner)" \
-        --title "nativ64 $VERSION" \
-        --notes "nativ64 $VERSION: native Linux port of GTA VI with the reworked launcher.
+    # If the release already exists, upload the assets to it instead of failing to recreate it.
+    notes="$ROOT/.release-notes.md"
+    cat >"$notes" <<EOF
+nativ64 $VERSION: native Linux port of GTA VI with the reworked launcher.
 
 Artifacts:
-- $NAME.AppImage — the launcher, backend and compatibility layer bundled (glibc, Python, PySide6, Vulkan loader and every library included).
-- $NAME.tar.zst — the portable source/portable tree.
+- $NAME.AppImage — the launcher, backend and compatibility layer bundled (glibc, Python, PySide6, the Vulkan loader and every library).
+- $NAME.tar.zst — the portable tree.
 
-Run the AppImage directly, or unpack the tarball and run ./run.sh." \
-        "$DIST/$NAME.AppImage" "$DIST/$NAME.tar.zst" \
-        "$DIST/$NAME.AppImage.sha256" 2>/dev/null || \
-        gh release create "$TAG" --title "nativ64 $VERSION" \
-            --notes "nativ64 $VERSION." "$DIST/$NAME.AppImage" "$DIST/$NAME.tar.zst"
+Run the AppImage directly, or unpack the tarball and run ./run.sh.
+EOF
+    if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+        echo "release $TAG exists; uploading artifacts"
+        gh release upload "$TAG" --repo "$repo" \
+            "$DIST/$NAME.AppImage" "$DIST/$NAME.tar.zst" "$DIST/$NAME.AppImage.sha256"
+    else
+        gh release create "$TAG" --repo "$repo" \
+            --title "nativ64 $VERSION" --notes-file "$notes" \
+            "$DIST/$NAME.AppImage" "$DIST/$NAME.tar.zst" "$DIST/$NAME.AppImage.sha256"
+    fi
+    rm -f "$notes"
 
     echo "==> released $TAG: $NAME.AppImage"
-    gh release view "$TAG" --repo "$(gh repo view --json nameWithOwner -q .nameWithOwner)" \
-        --json url,name -q '.url + " (" + .name + ")"'
+    gh release view "$TAG" --repo "$repo" --json url,name -q '.url + " (" + .name + ")"'
 else
     echo "==> built $NAME.AppImage and $NAME.tar.zst (no tag/release)"
 fi
