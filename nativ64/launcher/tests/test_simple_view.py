@@ -174,7 +174,8 @@ class SimpleWindow(TempHome):
         self.assertIs(self.w.tabs.currentWidget(), page)
         self.assertEqual(self.w.tabs.tabText(0), "Play")
         self.assertEqual([self.w.tabs.tabText(i) for i in range(self.w.tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Help"])
+                         ["Play", "Graphics", "Wrapper", "Settings",
+                          "Prepare", "History", "Saves", "Help"])
         self.assertEqual(self.w.page_title.text(), "Play")
         page.shader_details.click()
         self.assertIs(self.w.tabs.currentWidget(), self.w.prepare_page)
@@ -245,7 +246,7 @@ class SimpleWindow(TempHome):
     def test_sidebar_switches_pages_and_skips_group_headings(self):
         nav = self.w.tabs.nav
         headings = [nav.item(r).text() for r in range(nav.count()) if not nav.item(r).flags()]
-        self.assertEqual(headings, ["Game", "Maintenance", "About"])
+        self.assertEqual(headings, ["Launch", "Maintenance", "About"])
         row = next(r for r in range(nav.count()) if nav.item(r).text() == "Saves")
         nav.setCurrentRow(row)
         self.assertIs(self.w.tabs.currentWidget(), self.w.saves)

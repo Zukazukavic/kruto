@@ -168,7 +168,8 @@ class Window(TempHome):
         self.assertIsNone(self.w.menuWidget())  # menuBar() would create one.
         tabs = self.w.tabs
         self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
-                         ["Play", "Settings", "Prepare", "History", "Saves", "Help"])
+                         ["Play", "Graphics", "Wrapper", "Settings",
+                          "Prepare", "History", "Saves", "Help"])
         tabs.setCurrentIndex(tabs.count() - 1)
         labels = tabs.currentWidget().findChildren(QtWidgets.QLabel)
         text = "\n".join(label.text() for label in labels)

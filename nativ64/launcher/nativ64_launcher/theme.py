@@ -9,38 +9,45 @@ import tempfile
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 
-# Base, from darkest to lightest.
-BASE = "#120d1a"  # window and page background
-SIDEBAR = "#0c0812"
-CARD = "#1e1629"
-CARD_HOVER = "#271d35"
-FIELD = "#2a2038"  # inputs and secondary buttons
-LINE = "#33264a"  # separators and borders
-TEXT = "#f4eefa"
-SUBTEXT = "#b4a6c8"
-MUTED = "#7d6f92"  # disabled text
+# Material Design 3 base, from darkest to lightest. The window is the deepest tone; cards lift
+# above it as dense matte Surface Containers (no blur).
+BASE = "#0D0B14"       # window and page background
+SIDEBAR = "#0D0B14"    # the frosted sidebar's own tone (translucent over the content)
+CARD = "#171220"       # Surface Container (low): the matte card
+CARD_HOVER = "#1E1830"  # Surface Container (medium): inputs, hovered rows
+FIELD = "#261E3C"      # Surface Container (high): fields, selected rows
+LINE = "#322A48"       # separators and borders
+EDGE = "#4A3D66"       # the 1 px light edge of the frosted surfaces
 
-# Accents.
-PINK = "#ff3d8b"
-ORANGE = "#ff8c42"
-YELLOW = "#ffd23f"
-TEAL = "#2de2e6"
-PURPLE = "#9b5cff"
-GREEN = "#7ee2a8"
-RED = "#ff5c7a"
+TEXT = "#F4EEFB"
+SUBTEXT = "#B6A9D0"
+MUTED = "#80749A"      # disabled text
+
+# Accents: the Vieux-City sunset.
+PINK = "#FF2A85"
+PINK_HI = "#FF5C9E"
+ORANGE = "#FF8A3D"
+ORANGE_HI = "#FFA466"
+YELLOW = "#FFD23F"
+TEAL = "#2DE2E6"
+PURPLE = "#9B5CFF"
+GREEN = "#7EE2A8"
+RED = "#FF5C7A"
 
 # The warning card.
-DANGER_BG = "#2b1120"
-DANGER_LINE = "#7c2645"
-DANGER_TEXT = "#ff7d98"
-DANGER_BUTTON = "#4a1830"
+DANGER_BG = "#2A111F"
+DANGER_LINE = "#7C2645"
+DANGER_TEXT = "#FF8098"
+DANGER_BUTTON = "#45162F"
 
-# Buttons and fields are pills: half their height, which the padding and the 10.5 pt font set
-# at about 34 px for buttons and 32 px for fields. A larger radius than half the height draws badly.
-BUTTON_RADIUS = 16
-FIELD_RADIUS = 15
+# Radii (px). Large cards 20, nested controls 12, and a capsule for primary actions and
+# active-tab indicators (a radius larger than half the height makes the capsule).
+CARD_RADIUS = 20
+BUTTON_RADIUS = 12
+FIELD_RADIUS = 12
+PILL_RADIUS = 999  # capsule
 
 STYLE = f"""
 QWidget {{
@@ -59,10 +66,14 @@ QToolTip {{
     padding: 4px;
 }}
 
-/* Sidebar */
+/* Sidebar: frosted glass, the one blurred surface besides the CSD bar (translucent, 1 px edge) */
+QFrame#frosted {{
+    background: rgba(13, 11, 20, 0.78);
+    border: none;
+}}
 QFrame#sidebar {{
-    background: {SIDEBAR};
-    border-right: 1px solid {LINE};
+    background: rgba(13, 11, 20, 0.82);
+    border-right: 1px solid {EDGE};
 }}
 QLabel#appName {{
     font-size: 15pt;
@@ -112,8 +123,8 @@ QLabel#pageTitle {{
     font-weight: 800;
 }}
 QLabel#pill {{
-    border-radius: 11px;
-    padding: 3px 12px;
+    border-radius: {PILL_RADIUS}px;
+    padding: 3px 13px;
     font-weight: 700;
     font-size: 9.5pt;
 }}
@@ -124,11 +135,98 @@ QLabel#footer {{
     color: {SUBTEXT};
 }}
 
-/* Cards and rows */
+/* The client-side-decorated (CSD) title bar: frosted, with the window controls */
+QFrame#csdBar {{
+    background: rgba(13, 11, 20, 0.74);
+    border: none;
+    border-bottom: 1px solid {EDGE};
+}}
+QLabel#csdTitle {{
+    color: {SUBTEXT};
+    font-size: 9.5pt;
+    font-weight: 600;
+}}
+QPushButton#winMin, QPushButton#winMax, QPushButton#winClose {{
+    background: transparent;
+    color: {SUBTEXT};
+    border: none;
+    border-radius: 8px;
+    padding: 2px 10px;
+    min-width: 14px;
+    min-height: 14px;
+    font-weight: 700;
+    font-size: 10pt;
+}}
+QPushButton#winMin:hover, QPushButton#winMax:hover {{ background: {CARD_HOVER}; color: {TEXT}; }}
+QPushButton#winClose:hover {{ background: {RED}; color: #2a0a12; }}
+
+/* Segmented control (pill group): the active segment is the sunset gradient */
+QFrame#segment {{ background: transparent; border: none; }}
+QPushButton#segBtn {{
+    background: {CARD_HOVER};
+    color: {SUBTEXT};
+    border: none;
+    border-radius: {PILL_RADIUS}px;
+    padding: 6px 16px;
+    font-weight: 700;
+    font-size: 10pt;
+}}
+QPushButton#segBtn:hover:!checked {{ background: {FIELD}; color: {TEXT}; }}
+QPushButton#segBtn:checked {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PINK}, stop:1 {ORANGE});
+    color: #1a0a14;
+}}
+QPushButton#segBtn:disabled {{ color: {MUTED}; background: {CARD}; }}
+
+/* Material 3 switch */
+QPushButton#mdSwitch {{
+    background: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0;
+    min-width: 46px;
+    max-width: 46px;
+    min-height: 26px;
+    max-height: 26px;
+}}
+QPushButton#mdSwitch:checked {{ background: {PINK}; }}
+QPushButton#mdSwitch::indicator {{
+    border: none;
+    border-radius: 50%;
+    width: 20px;
+    height: 20px;
+    background: #FFFFFF;
+    margin: 3px 0 3px 3px;
+}}
+QPushButton#mdSwitch:unchecked::indicator {{
+    background: {FIELD};
+    border: 1px solid {LINE};
+    margin: 3px 0 3px 23px;
+}}
+
+/* VRAM meter */
+QFrame#vramMeter {{
+    background: {CARD_HOVER};
+    border: 1px solid {LINE};
+    border-radius: {FIELD_RADIUS}px;
+}}
+QFrame#vramTrack {{
+    background: {FIELD};
+    border-radius: 6px;
+    border: none;
+}}
+QFrame#vramFill {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {GREEN}, stop:0.6 {YELLOW}, stop:1 {RED});
+    border-radius: 6px;
+    border: none;
+    min-width: 2px;
+}}
+
+/* Cards and rows: dense matte surfaces, no blur */
 QFrame#card, QGroupBox {{
     background: {CARD};
     border: 1px solid {LINE};
-    border-radius: 14px;
+    border-radius: {CARD_RADIUS}px;
 }}
 QGroupBox {{
     margin-top: 28px;
@@ -157,8 +255,9 @@ QFrame#row[first="true"] {{
     border-top: none;
 }}
 QLabel#heroTitle {{
-    font-size: 17pt;
+    font-size: 19pt;
     font-weight: 800;
+    letter-spacing: -0.3px;
 }}
 QLabel#heading {{
     font-size: 11.5pt;
@@ -174,7 +273,7 @@ QLabel#subtitle, QLabel#rowSubtitle {{
 QFrame#danger {{
     background: {DANGER_BG};
     border: 1px solid {DANGER_LINE};
-    border-radius: 14px;
+    border-radius: {CARD_RADIUS}px;
 }}
 QFrame#danger QLabel {{
     background: transparent;
@@ -230,21 +329,21 @@ QPushButton#primary {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PINK}, stop:1 {ORANGE});
     color: #1a0a14;
     border: none;
-    border-radius: 22px;
-    padding: 11px 34px;
-    font-size: 12pt;
+    border-radius: {PILL_RADIUS}px;
+    padding: 12px 38px;
+    font-size: 12.5pt;
     font-weight: 800;
 }}
 QPushButton#primary:hover {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ff5c9e, stop:1 #ffa060);
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {PINK_HI}, stop:1 {ORANGE_HI});
 }}
 QPushButton#primary:disabled {{
     background: {FIELD};
     color: {MUTED};
 }}
 QPushButton#stop {{
-    border-radius: 22px;
-    padding: 11px 24px;
+    border-radius: {PILL_RADIUS}px;
+    padding: 12px 26px;
 }}
 QPushButton#stop:disabled {{
     border: 1px solid {LINE};
@@ -345,11 +444,11 @@ QTabWidget::pane {{
     top: 6px;
 }}
 QTabBar::tab {{
-    background: {CARD};
+    background: {CARD_HOVER};
     color: {SUBTEXT};
     border: 1px solid {LINE};
-    border-radius: 14px;
-    padding: 6px 14px;
+    border-radius: {PILL_RADIUS}px;
+    padding: 7px 16px;
     margin: 0 6px 0 0;
     font-weight: 700;
 }}
@@ -692,3 +791,201 @@ class Pill(QtWidgets.QLabel):
         self.setText(text)
         self.setProperty("state", state)
         polish(self)
+
+
+class SegmentedControl(QtWidgets.QFrame):
+    """A row of pill buttons; the checked one is the active choice (the sunset gradient)."""
+
+    changed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("segment")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.buttons: list[QtWidgets.QPushButton] = []
+        self._group = QtWidgets.QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._group.buttonClicked.connect(self._clicked)
+        self._layout = QtWidgets.QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(6)
+
+    def add(self, text: str, value: str, checked: bool = False) -> QtWidgets.QPushButton:
+        b = QtWidgets.QPushButton(text)
+        b.setObjectName("segBtn")
+        b.setCheckable(True)
+        b.setProperty("value", value)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._group.addButton(b)
+        self.buttons.append(b)
+        self._layout.addWidget(b)
+        if checked:
+            b.setChecked(True)
+        return b
+
+    def _clicked(self, button: QtWidgets.QPushButton) -> None:
+        self.changed.emit(button.property("value"))
+
+    def value(self) -> str:
+        b = self._group.checkedButton()
+        return b.property("value") if b else ""
+
+    def set_value(self, value: str) -> None:
+        for b in self.buttons:
+            if b.property("value") == value:
+                b.setChecked(True)
+                return
+
+
+class MdSwitch(QtWidgets.QPushButton):
+    """The Material 3 toggle: a track that fills pink when on, a knob that slides."""
+
+    def __init__(self, checked: bool = False, parent=None):
+        super().__init__(parent)
+        self.setObjectName("mdSwitch")
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+
+class VramMeter(QtWidgets.QWidget):
+    """A live estimate of VRAM use against the card's video memory.
+
+    `estimated` is in GiB, `available` the card's video memory in GiB (None: not detected).
+    The fill is green/yellow/red by how close the estimate is to the limit.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("vramMeter")
+        self._estimated = 0.0
+        self._available: float | None = None
+        self._warn = ""
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(label("Estimated VRAM", "sectionTitle"))
+        self.badge = QtWidgets.QLabel("")
+        self.badge.setObjectName("pill")
+        self.badge.setProperty("state", "stopped")
+        self.badge.hide()
+        top.addWidget(self.badge)
+        top.addStretch(1)
+        outer.addLayout(top)
+        self.track = QtWidgets.QFrame()
+        self.track.setObjectName("vramTrack")
+        self.fill = QtWidgets.QFrame()
+        self.fill.setObjectName("vramFill")
+        h = QtWidgets.QHBoxLayout(self.track)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(self.fill)
+        h.addStretch(1)
+        outer.addWidget(self.track)
+        self.caption = label("", "subtitle")
+        self.caption.setWordWrap(True)
+        outer.addWidget(self.caption)
+
+    def set_estimate(self, estimated: float, available: float | None, warn: str = "") -> None:
+        self._estimated = max(0.0, float(estimated))
+        self._available = None if available is None else max(0.0, float(available))
+        self._warn = warn
+        if self._available:
+            ratio = self._estimated / self._available
+            if ratio >= 1.0:
+                state, text = "busy", "Over limit"
+            elif ratio >= 0.85:
+                state, text = "busy", "Close to limit"
+            else:
+                state, text = "running", "Within limit"
+            self.badge.setProperty("state", state)
+            self.badge.setText(text)
+            self.badge.show()
+            polish(self.badge)
+        else:
+            self.badge.hide()
+        limit = self._available or max(self._estimated, 1.0)
+        fraction = min(1.0, self._estimated / limit) if limit else 0.0
+        self.fill.setFixedWidth(max(4, int(self.track.width() * fraction)))
+        self.caption.setText(self._caption())
+
+    def _caption(self) -> str:
+        if self._available:
+            used = f"{self._estimated:.1f} of {self._available:.1f} GB"
+            headroom = f"{self._available - self._estimated:.1f} GB free"
+            text = f"{used} ({headroom})."
+        else:
+            text = f"{self._estimated:.1f} GB. The card's video memory was not detected."
+        if self._warn:
+            text += " " + self._warn
+        return text
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.set_estimate(self._estimated, self._available, self._warn)
+
+
+class TitleBar(QtWidgets.QFrame):
+    """The client-side-decorated (CSD) top strip: the app title on the left and the window
+    controls (minimize, maximize, close) on the right. It moves the window when dragged."""
+
+    close_requested = Signal()
+    minimize_requested = Signal()
+    maximize_requested = Signal()
+
+    def __init__(self, title: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("csdBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(38)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(14, 4, 8, 4)
+        lay.setSpacing(6)
+        self.title = QtWidgets.QLabel(title)
+        self.title.setObjectName("csdTitle")
+        lay.addWidget(self.title)
+        lay.addStretch(1)
+        self.min_btn = QtWidgets.QPushButton("–")
+        self.min_btn.setObjectName("winMin")
+        self.max_btn = QtWidgets.QPushButton("□")
+        self.max_btn.setObjectName("winMax")
+        self.close_btn = QtWidgets.QPushButton("✕")
+        self.close_btn.setObjectName("winClose")
+        for b in (self.min_btn, self.max_btn, self.close_btn):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.min_btn.clicked.connect(self.minimize_requested)
+        self.max_btn.clicked.connect(self.maximize_requested)
+        self.close_btn.clicked.connect(self.close_requested)
+        lay.addWidget(self.min_btn)
+        lay.addWidget(self.max_btn)
+        lay.addWidget(self.close_btn)
+        self._drag = None
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag = event.globalPosition().toPoint()
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            win = self.window()
+            h = win.windowHandle()
+            if h is not None and h.startSystemMove():
+                self._drag = None
+                return
+            delta = event.globalPosition().toPoint() - self._drag
+            self._drag = event.globalPosition().toPoint()
+            win.move(win.pos() + delta)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag = None
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.maximize_requested.emit()
+        super().mouseDoubleClickEvent(event)

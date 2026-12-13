@@ -13,7 +13,7 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt, Signal
 
-from . import WINDOW_TITLE, checksums, history, saves, theme, ziplogs
+from . import WINDOW_TITLE, checksums, history, saves, theme, vram, ziplogs
 from . import core as core_mod
 from . import prepare as prep
 from .core import Core, PAD_PREFERENCE, picker_rows
@@ -1423,6 +1423,187 @@ class FilesPage(QtWidgets.QWidget):
         self._show(results, text)
 
 
+# Graphics & VRAM
+
+
+# The switches the Graphics page controls. They feed both the run's environment and the VRAM
+# estimate; the estimate reacts to whatever the user picks here.
+GRAPHICS_SWITCHES = ("LARP_RESOLUTION", "LARP_UPSCALER", "LARP_UPSCALER_SCALE",
+                     "NATIV64_VKX_TEXTURE_QUALITY", "NATIV64_VKX_BVH_QUALITY",
+                     "NATIV64_VKX_SHADOW_QUALITY", "NATIV64_VKX_TERRAIN_QUALITY",
+                     "NATIV64_VKX_LOD_SCALE")
+
+
+class GraphicsPage(QtWidgets.QWidget):
+    """Graphics & VRAM: the interactive graphics config plus the live VRAM calculator."""
+
+    def __init__(self, core: Core):
+        super().__init__()
+        self.core = core
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(24, 20, 24, 16)
+        outer.setSpacing(14)
+        outer.addStretch(1)
+
+        # The live VRAM calculator: estimate, detected card memory, limit warning.
+        self.meter = theme.VramMeter()
+        outer.addWidget(self.meter)
+
+        # The graphics config: dense switch rows.
+        card = theme.Card()
+        cl = QtWidgets.QVBoxLayout(card)
+        cl.setContentsMargins(20, 18, 20, 18)
+        cl.setSpacing(8)
+        cl.addWidget(theme.label("Graphics", "sectionTitle"))
+        self.switches: dict[str, theme.MdSwitch] = {}
+        self.combos: dict[str, QtWidgets.QComboBox] = {}
+        table = core.table
+        for sid in GRAPHICS_SWITCHES:
+            switch = table.by_id(sid)
+            if switch is None:
+                continue
+            cl.addWidget(self._row(switch))
+        outer.addWidget(card)
+        outer.addStretch(1)
+        self._refresh_estimate()
+
+    def _row(self, switch) -> QtWidgets.QWidget:
+        row = QtWidgets.QFrame()
+        row.setObjectName("row")
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        h = QtWidgets.QHBoxLayout(row)
+        h.setContentsMargins(18, 10, 18, 10)
+        h.setSpacing(12)
+        text = QtWidgets.QVBoxLayout()
+        text.setSpacing(2)
+        text.addWidget(theme.label(switch.label, "rowTitle", wrap=True))
+        text.addWidget(theme.label(switch.description, "rowSubtitle", wrap=True))
+        h.addLayout(text, 1)
+        # A boolean switch (its choices are only on/off or 0/1) becomes an MD3 toggle.
+        on_off = {c.value for c in switch.choices} <= {"on", "off"} or \
+            {c.value for c in switch.choices} <= {"0", "1"}
+        if on_off:
+            truthy = {"on", "1", "true"}
+            sw = theme.MdSwitch(switch.default in truthy)
+            sw.setChecked(self.core.store.values().get(switch.id, switch.default) in truthy)
+            sw.toggled.connect(lambda on, sid=switch.id: (self._toggle(sid, on), self._refresh_estimate()))
+            self.switches[switch.id] = sw
+            h.addWidget(sw)
+        else:
+            combo = QtWidgets.QComboBox()
+            combo.setObjectName(f"cmb_{switch.id}")
+            for c in switch.choices:
+                combo.addItem(c.label + (" (default)" if c.means(switch.default) else ""), c.value)
+            cur = self.core.store.values().get(switch.id, switch.default)
+            combo.setCurrentIndex(max(0, combo.findData(cur)))
+            combo.currentIndexChanged.connect(
+                lambda _i, sid=switch.id, c=combo: (self._pick(sid, c), self._refresh_estimate()))
+            self.combos[switch.id] = combo
+            h.addWidget(combo)
+        return row
+
+    def _toggle(self, sid: str, on: bool) -> None:
+        self.core.store.set(sid, "on" if on else "off")
+
+    def _pick(self, sid: str, combo: QtWidgets.QComboBox) -> None:
+        self.core.store.set(sid, combo.currentData())
+
+    def refresh_values(self) -> None:
+        """Re-reads every control from the store (after a preset load or a reset)."""
+        values = self.core.store.values()
+        truthy = {"on", "1", "true"}
+        for sid, sw in self.switches.items():
+            sw.setChecked(values.get(sid, "") in truthy)
+        for sid, combo in self.combos.items():
+            combo.setCurrentIndex(max(0, combo.findData(values.get(sid, ""))))
+        self._refresh_estimate()
+
+    def _refresh_estimate(self) -> None:
+        values = self.core.store.values()
+        estimate = vram.estimate_gb(values, self.core.engine)
+        available = vram.available_gb(self.core.paths, self.core.store.values().get("card", ""))
+        warn = vram.warning(estimate, available)
+        self.meter.set_estimate(estimate, available, warn)
+
+
+# Wrapper & diagnostics
+
+
+class ConsolePage(QtWidgets.QWidget):
+    """Wrapper & diagnostics: the live launch log with the error filter, plus the composed
+    environment summary and the wrapper parameters."""
+
+    def __init__(self, core: Core):
+        super().__init__()
+        self.core = core
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(24, 20, 24, 16)
+        outer.setSpacing(14)
+        outer.addStretch(1)
+
+        # The live console.
+        card = theme.Card()
+        cl = QtWidgets.QVBoxLayout(card)
+        cl.setContentsMargins(20, 18, 20, 18)
+        cl.setSpacing(10)
+        cl.addWidget(theme.label("Live launch log", "sectionTitle"))
+        self.filter = QtWidgets.QCheckBox("Show only errors and warnings")
+        self.filter.setObjectName("errorFilter")
+        self.log = TextView()
+        self.log.setMinimumHeight(260)
+        self.log.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        cl.addWidget(self.log)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.filter)
+        row.addStretch(1)
+        cl.addLayout(row)
+        outer.addWidget(card)
+
+        # The composed environment summary.
+        card2 = theme.Card()
+        c2 = QtWidgets.QVBoxLayout(card2)
+        c2.setContentsMargins(20, 18, 20, 18)
+        c2.setSpacing(8)
+        c2.addWidget(theme.label("Wrapper environment", "sectionTitle"))
+        self.env_summary = TextView()
+        self.env_summary.setMinimumHeight(120)
+        self.env_summary.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.WidgetWidth)
+        c2.addWidget(self.env_summary)
+        outer.addWidget(card2)
+        outer.addStretch(1)
+
+        self.filter.toggled.connect(self._filter)
+        self._full: list[str] = []
+        self._refresh_env()
+
+    def _refresh_env(self) -> None:
+        c = self.core.compose()
+        lines = [f"engine: {c.engine}"]
+        lines += [f"{k}={v}" for k, v in sorted(c.set.items()) if k not in ("NATIV64_RUN",)]
+        lines += [f"note: {n}" for n in c.notes]
+        lines += [f"error: {e}" for e in c.errors]
+        self.env_summary.setPlainText("\n".join(lines))
+
+    def _filter(self) -> None:
+        if self.filter.isChecked():
+            kept = [ln for ln in self._full if any(k in ln.lower()
+                                                    for k in ("error", "warn", "fail", "fatal", "abort"))]
+            self.log.setPlainText("".join(kept))
+        else:
+            self.log.setPlainText("".join(self._full))
+
+    def append(self, text: str) -> None:
+        self._full.append(text)
+        self._filter()
+
+    def clear(self) -> None:
+        self._full.clear()
+        self.log.setPlainText("")
+
+    def refresh(self) -> None:
+        self._refresh_env()
+
+
 # The window
 
 
@@ -1462,6 +1643,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(WINDOW_TITLE)
         theme.apply(QtWidgets.QApplication.instance())
         self.resize(*PLAYER_SIZE)
+        # Client-side decorations: no system window frame; the top bar is the launcher's own
+        # painted strip (TitleBar) with the minimize/maximize/close buttons.
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         self.settings = SettingsPage(core)
         self.settings.detect_btn.clicked.connect(self.detect_controllers)
@@ -1488,8 +1673,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.saves = SavesPage(core, self.run_up)
         self.files = FilesPage(core, self.bridge)
         self.tabs = theme.SideNav()
-        groups = (("Game", ((self.run_page, "Play", "play", theme.PINK),
-                            (self.settings, "Settings", "gear", theme.ORANGE))),
+        self.graphics_page = GraphicsPage(core)
+        self.console_page = ConsolePage(core)
+        groups = (("Launch", ((self.run_page, "Play", "play", theme.PINK),
+                              (self.graphics_page, "Graphics", "gpu", theme.ORANGE),
+                              (self.console_page, "Wrapper", "console", theme.TEAL),
+                              (self.settings, "Settings", "gear", theme.SUBTEXT))),
                   ("Maintenance", ((self.prepare_page, "Prepare", "refresh", theme.YELLOW),
                                    (self.history, "History", "clock", theme.TEAL),
                                    (self.saves, "Saves", "save", theme.PURPLE),
@@ -1542,6 +1731,12 @@ class MainWindow(QtWidgets.QMainWindow):
         version = theme.label(WINDOW_TITLE.rsplit(" ", 1)[-1], "subtitle")
         side.addWidget(version)
 
+        # The client-side-decorated top bar: title + minimize/maximize/close.
+        self.csd_bar = theme.TitleBar(WINDOW_TITLE)
+        self.csd_bar.close_requested.connect(self.close)
+        self.csd_bar.minimize_requested.connect(self.showMinimized)
+        self.csd_bar.maximize_requested.connect(self._toggle_maximize)
+
         header = QtWidgets.QFrame()
         header.setObjectName("header")
         head = QtWidgets.QHBoxLayout(header)
@@ -1558,6 +1753,7 @@ class MainWindow(QtWidgets.QMainWindow):
         right = QtWidgets.QVBoxLayout(content)
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(0)
+        right.addWidget(self.csd_bar)
         right.addWidget(header)
         right.addWidget(self.tabs, 1)
         right.addLayout(bar)
@@ -1580,6 +1776,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_tool(self, page) -> None:
         self.tabs.setCurrentWidget(page)
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
 
     def _page_shown(self, index: int) -> None:
         self.page_title.setText(self.tabs.tabText(index))
@@ -1630,6 +1832,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.run_page.badges["Controller"].setText("saved" if pad.currentData() else "auto")
         self.run_page.controller.setText(controller)
         self.prepare_page.show_stamp()
+        if hasattr(self, "graphics_page"):
+            self.graphics_page.refresh_values()
+        if hasattr(self, "console_page"):
+            self.console_page.refresh()
 
     def show_engine_tools(self) -> None:
         """Prepare's wording, its cache-clearing buttons (larp's) and the first-run line follow the
@@ -1711,6 +1917,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.tail.poll():
                 self.run_page.log.setPlainText("\n".join(self.tail.lines))
                 self.run_page.log.verticalScrollBar().setValue(self.run_page.log.verticalScrollBar().maximum())
+                self.console_page.append("\n".join(self.tail.lines) + "\n")
             self.run_page.fps.setText(self.tail.fps or "no frame-rate line yet")
             self.run_page.folder.setText(self.rec.dir)
             self.run_page.folder_path = str(self.rec.dir)
@@ -1813,6 +2020,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.run_page.pending_log = None
         self.tail = LogTail(self.rec.log)
+        self.console_page.clear()
         self.was_running = True
         self.term_sent = False
         self.run_page.result.setText("")
