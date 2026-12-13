@@ -97,6 +97,56 @@ ivec2 sr_ray_origin_pixel(ivec2 hcell, uvec2 seed) {
     return min(ivec2(bx + ox, by + oy), ivec2(pc.render_size) - ivec2(1));
 }
 
+uint material_id_at_alpha(float alpha) {
+    return uint(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) & 31u;
+}
+
+// Try the original 3x3 first. Only a hole can use the 16 cells on the outer ring.
+// At that distance require a closer surface match and the same material class so
+// a neighbouring reflection is less likely to cross a window frame or a silhouette.
+float find_hit(ivec2 pix, ivec2 hpix, ivec2 hmax, uvec2 seed, float depth, vec3 normal, uint material_id, int radius) {
+    float best_weight = 0.0;
+    float best_hit = 0.0;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            if (radius == 2 && max(abs(dx), abs(dy)) < 2)
+                continue;
+            ivec2 nh = hpix + ivec2(dx, dy);
+            if (nh.x < 0 || nh.y < 0 || nh.x > hmax.x || nh.y > hmax.y)
+                continue;
+            float raw_hit = texelFetch(in_spec_hit, nh, 0).r;
+            float mag = abs(raw_hit);
+            if (!(mag > 0.0) || isinf(mag))
+                continue;
+            ivec2 n_orig = sr_ray_origin_pixel(nh, seed);
+            float n_depth = texelFetch(in_depth, n_orig, 0).r;
+            if (!(n_depth > 1e-7) || isinf(n_depth))
+                continue;
+            // For inverted infinite-far depth (d = near / z), |d1 - d2| / max(d1, d2) equals the exact
+            // scale-invariant relative linear depth difference |z1 - z2| / max(z1, z2).
+            float rel_depth = abs(depth - n_depth) / max(depth, n_depth);
+            if (!(rel_depth <= (radius == 1 ? 0.05 : 0.02)))
+                continue;
+            vec3 n_normal = decode_octahedral24(texelFetch(in_gbuf1, n_orig, 0).yzw);
+            float ndot = dot(normal, n_normal);
+            if (!(ndot >= (radius == 1 ? 0.85 : 0.95)))
+                continue;
+            if (radius == 2 && material_id_at_alpha(texelFetch(in_gbuf0, n_orig, 0).a) != material_id)
+                continue;
+            ivec2 dp = n_orig - pix;
+            float dist2 = float(dp.x * dp.x + dp.y * dp.y);
+            float w = (ndot * (1.0 - rel_depth * 10.0)) / (1.0 + dist2 * 0.25);
+            if (dx == 0 && dy == 0)
+                w *= 1.5;
+            if (w > best_weight) {
+                best_weight = w;
+                best_hit = mag;
+            }
+        }
+    }
+    return (best_weight > 0.0) ? clamp(best_hit, 0.0, 65504.0) : 0.0;
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     if (gid.x >= pc.render_size.x || gid.y >= pc.render_size.y)
@@ -124,7 +174,7 @@ void main() {
         diffuse_albedo = srgb_to_linear(diffuse_albedo);
     }
 
-    uint material_id = uint(clamp(g0.a, 0.0, 1.0) * 255.0 + 0.5) & 31u;
+    uint material_id = material_id_at_alpha(g0.a);
     uint mat_flags = kMaterialFlags[material_id];
 
     float roughness = clamp(1.0 - g1.x, 0.0, 1.0);
@@ -167,8 +217,7 @@ void main() {
         } else {
             // Half-resolution sr_tracing hit distance: each 2x2 full-res cell traced one seeded primary pixel.
             // Use the cell directly for its own ray-origin pixel; for the other 3 pixels in the cell, reuse a
-            // hit distance from the 3x3 half-res neighborhood only when its ray-origin pixel matches this pixel's
-            // primary surface (depth + normal) so reflections never bleed across window/curtain discontinuities.
+            // hit distance only when the donor's ray origin matches this pixel's primary surface.
             uvec2 seed = uvec2((pc.flags >> 3u) & 1u, (pc.flags >> 4u) & 1u);
             ivec2 hmax = ivec2(pc.hit_size) - ivec2(1);
             ivec2 hpix = clamp(pix >> 1, ivec2(0), hmax);
@@ -178,42 +227,9 @@ void main() {
                 float mag = abs(raw_hit);
                 hit_dist = (mag > 0.0) ? clamp(mag, 0.0, 65504.0) : 0.0;
             } else {
-                float best_weight = 0.0;
-                float best_hit = 0.0;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        ivec2 nh = hpix + ivec2(dx, dy);
-                        if (nh.x < 0 || nh.y < 0 || nh.x > hmax.x || nh.y > hmax.y)
-                            continue;
-                        float raw_hit = texelFetch(in_spec_hit, nh, 0).r;
-                        float mag = abs(raw_hit);
-                        if (mag <= 0.0)
-                            continue;
-                        ivec2 n_orig = sr_ray_origin_pixel(nh, seed);
-                        float n_depth = texelFetch(in_depth, n_orig, 0).r;
-                        if (n_depth <= 1e-7)
-                            continue;
-                        // For inverted infinite-far depth (d = near / z), |d1 - d2| / max(d1, d2) equals the exact
-                        // scale-invariant relative linear depth difference |z1 - z2| / max(z1, z2).
-                        float rel_depth = abs(depth - n_depth) / max(depth, n_depth);
-                        if (rel_depth > 0.05)
-                            continue;
-                        vec3 n_normal = decode_octahedral24(texelFetch(in_gbuf1, n_orig, 0).yzw);
-                        float ndot = dot(normal, n_normal);
-                        if (ndot < 0.85)
-                            continue;
-                        ivec2 dp = n_orig - pix;
-                        float dist2 = float(dp.x * dp.x + dp.y * dp.y);
-                        float w = (ndot * (1.0 - rel_depth * 10.0)) / (1.0 + dist2 * 0.25);
-                        if (dx == 0 && dy == 0)
-                            w *= 1.5;
-                        if (w > best_weight) {
-                            best_weight = w;
-                            best_hit = mag;
-                        }
-                    }
-                }
-                hit_dist = (best_weight > 0.0) ? clamp(best_hit, 0.0, 65504.0) : 0.0;
+                hit_dist = find_hit(pix, hpix, hmax, seed, depth, normal, material_id, 1);
+                if (hit_dist == 0.0)
+                    hit_dist = find_hit(pix, hpix, hmax, seed, depth, normal, material_id, 2);
             }
         }
     }
