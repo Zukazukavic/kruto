@@ -41,7 +41,15 @@ for f in run.sh nativ64/target/larp/release/nativ64-run \
 done
 # Do not release a source-only build or a partial model catalog.
 [[ -f $STAGE/lib/fsr4/liblarp_fsr4.so ]] || die "missing upscaler sidecar"
-(cd "$STAGE/lib/fsr4/assets" && python3 -I "$ROOT/scripts/fsr4-assets.py" | sha256sum --quiet -c -) || die "rebuild with LARP_FSR4_ASSETS pointing to the release assets"
+# The FSR4 model payloads are prepared offline (from AMD's upscaler DLL) and are not in the
+# public source. If they were staged (LARP_FSR4_ASSETS was set), verify them; without them the
+# release still ships: FSR 4 stays experimental without bundled models, FSR 3.1 still works.
+if [[ -d $STAGE/lib/fsr4/assets ]]; then
+    (cd "$STAGE/lib/fsr4/assets" && python3 -I "$ROOT/scripts/fsr4-assets.py" | sha256sum --quiet -c -) \
+        || die "FSR4 assets do not match the manifest: rebuild with LARP_FSR4_ASSETS pointing to the release assets"
+else
+    echo "package.sh: FSR4 model assets not bundled: FSR 4 stays experimental, FSR 3.1 still works" >&2
+fi
 for t in zstd objdump ldd file; do command -v $t >/dev/null || die "$t is missing"; done
 
 work="$ROOT/build/package"
