@@ -21,6 +21,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=WINDOW_TITLE)
     # Developer options are always shown now; older desktop entries may still pass the flag.
     ap.add_argument("--developer", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--state-json", action="store_true",
+                    help="print a read-only JSON snapshot of the current state (for the front-end)")
     ap.add_argument("--game-dir", help="the game folder (default: the parent of the nativ64 checkout)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--print-env", action="store_true", help="print the environment of the next run")
@@ -141,8 +143,13 @@ def main(argv: list[str] | None = None, core: Core | None = None, out=None, err=
         ap.error("import saves separately from changing settings")
     action = any([a.print_env, a.play, a.prepare, a.stop, a.history, a.presets, a.check,
                   a.list_pads, a.detect_controllers, a.install_desktop_entry,
-                  a.zip_logs is not None, a.import_saves is not None])
+                  a.zip_logs is not None, a.import_saves is not None, a.state_json])
     core = core or Core(paths.load(game=a.game_dir))
+    if a.state_json:
+        import json
+        from .state import snapshot
+        print(json.dumps(snapshot(core), indent=2, sort_keys=False))
+        return 0
     if not action and not stores:
         try:
             from .gui import run_gui
