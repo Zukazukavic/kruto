@@ -28,9 +28,8 @@ struct RtLocalShadowTileScanPushConstants {
     uint32_t tile_w = 0;
     uint32_t tile_h = 0;
     uint32_t max_slots = 0;
-    uint32_t max_extra_slots = 0;
 };
-static_assert(sizeof(RtLocalShadowTileScanPushConstants) == 16);
+static_assert(sizeof(RtLocalShadowTileScanPushConstants) == 12);
 
 struct RtLocalShadowResolvePushConstants {
     uint32_t prim_pitch = 0;
@@ -259,7 +258,7 @@ bool VkDeviceContext::ensure_rt_local_shadow_composite_pipelines_locked(uint32_t
     };
 
     if (rt_local_shadow_counters_buf_ == VK_NULL_HANDLE) {
-        if (!create_dev_buf(16u,
+        if (!create_dev_buf(sizeof(VkDispatchIndirectCommand),
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             rt_local_shadow_counters_buf_, rt_local_shadow_counters_mem_)) {
@@ -440,8 +439,8 @@ bool VkDeviceContext::record_rt_local_shadow_unpack(VkCommandBuffer cmd, Image* 
         const uint32_t sec_pitch = sec_atlas->width / 8u;
         const uint32_t dst_pitch = dst->width / 8u;
         const uint32_t atlas_rows = dst->height / 8u;
-        const uint32_t max_slots = dst_pitch * atlas_rows;
-        const uint32_t max_extra_slots = std::max(1u, max_slots / 2u);
+        // The resolve dispatch uses one workgroup per destination tile along X.
+        const uint32_t max_slots = std::min(dst_pitch * atlas_rows, max_compute_work_group_count_x());
         if (max_slots > 0 && ensure_rt_local_shadow_composite_pipelines_locked(max_slots)) {
             const uint32_t ring_idx = rt_local_shadow_composite_set_cursor_++ % kRtLocalShadowUnpackDescRing;
             const VkDescriptorSet scan_set = rt_local_shadow_scan_sets_[ring_idx];
@@ -451,7 +450,7 @@ bool VkDeviceContext::record_rt_local_shadow_unpack(VkCommandBuffer cmd, Image* 
             scan_ii[0] = {VK_NULL_HANDLE, prim_tilemap_view, VK_IMAGE_LAYOUT_GENERAL};
             scan_ii[1] = {VK_NULL_HANDLE, sec_tilemap_view, VK_IMAGE_LAYOUT_GENERAL};
             VkDescriptorBufferInfo scan_bi[2]{};
-            scan_bi[0] = {rt_local_shadow_counters_buf_, 0, 16u};
+            scan_bi[0] = {rt_local_shadow_counters_buf_, 0, sizeof(VkDispatchIndirectCommand)};
             scan_bi[1] = {rt_local_shadow_worklist_buf_, 0, VK_WHOLE_SIZE};
 
             VkDescriptorImageInfo res_ii[3]{};
@@ -504,8 +503,8 @@ bool VkDeviceContext::record_rt_local_shadow_unpack(VkCommandBuffer cmd, Image* 
             dep.pImageMemoryBarriers = pre_i;
             vkCmdPipelineBarrier2(cmd, &dep);
 
-            const uint32_t init_counters[4] = {0u, 1u, 1u, 0u};
-            vkCmdUpdateBuffer(cmd, rt_local_shadow_counters_buf_, 0, sizeof(init_counters), init_counters);
+            const VkDispatchIndirectCommand init_counters{0u, 1u, 1u};
+            vkCmdUpdateBuffer(cmd, rt_local_shadow_counters_buf_, 0, sizeof(init_counters), &init_counters);
 
             VkBufferMemoryBarrier2 cnt_ready{};
             fill_bb(cnt_ready, rt_local_shadow_counters_buf_, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
@@ -521,7 +520,7 @@ bool VkDeviceContext::record_rt_local_shadow_unpack(VkCommandBuffer cmd, Image* 
             // Sub-pass 1: scan tile maps and build active tile worklist.
             const uint32_t tw = prim_tilemap->width;
             const uint32_t th = prim_tilemap->height;
-            const RtLocalShadowTileScanPushConstants scan_pc{tw, th, max_slots, max_extra_slots};
+            const RtLocalShadowTileScanPushConstants scan_pc{tw, th, max_slots};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_local_shadow_scan_pipeline_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, rt_local_shadow_scan_layout_, 0, 1, &scan_set,
                                     0, nullptr);
